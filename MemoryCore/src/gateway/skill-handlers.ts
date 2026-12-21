@@ -21,6 +21,8 @@
  */
 
 import { randomUUID } from "node:crypto";
+import { publicSkillMetadata } from "../core/skill/skill-provenance.js";
+import { normalizeMemoryMetadata } from "../core/provenance/contract.js";
 
 import { ZodError } from "zod";
 
@@ -256,7 +258,7 @@ function parseMetadata(s: Skill): Record<string, unknown> | undefined {
   if (!raw || raw === "{}" || raw === "") return undefined;
   try {
     const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === "object" ? parsed as Record<string, unknown> : undefined;
+    return parsed && typeof parsed === "object" ? normalizeMemoryMetadata(parsed, s.content) : undefined;
   } catch {
     return undefined;
   }
@@ -300,7 +302,7 @@ export async function handleCreate(body: unknown, auth: V2AuthContext, requestId
   }
 
   try {
-    const r = await pre.core.create(pre.data);
+    const r = await pre.core.create({ ...pre.data, metadata: publicSkillMetadata(pre.data.metadata) });
     try { trace.report("skill.create", { skill_id: r.skill_id, team_id: r.team_id, agent_id: r.owner_agent_id, name: r.name }); } catch { /* noop */ }
 
     // ── 自动登记 skill 资产（asset_id === skill_id）+ 绑定到 owner agent 的 fixed-asset ──

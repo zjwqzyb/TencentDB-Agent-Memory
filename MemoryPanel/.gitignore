@@ -84,3 +84,6 @@ docs/architecture/*.md
 # Draft contributing guides live outside default commits until open-source PR
 CONTRIBUTING.md
 CONTRIBUTING_CN.md
+
+# Generated browser Office preview workers and WASM
+/web/public/task-office/

@@ -1244,6 +1244,17 @@ export class MongoMetadataStore implements IMetadataStore {
     return this.getAssetById(assetId);
   }
 
+  async compareAndSwapAssetMetadata(expected: Pick<AssetEntity, "asset_id" | "metadata_json" | "updated_at" | "status" | "visibility">, metadata: string, patch: Partial<AssetEntity> = {}): Promise<AssetEntity | null> {
+    const allowed = ["name", "description", "visibility", "status", "confidence", "expires_at", "content_ref", "version", "source_ref"] as const;
+    const fields = Object.fromEntries(allowed.filter(key => patch[key] !== undefined).map(key => [key, patch[key]]));
+    return await this.col<AssetEntity>("meta_assets").findOneAndUpdate(
+      { asset_id: expected.asset_id, metadata_json: expected.metadata_json, updated_at: expected.updated_at,
+        status: expected.status, visibility: expected.visibility } as Document,
+      { $set: { ...fields, metadata_json: metadata, updated_at: nowIso() } },
+      { returnDocument: "after", projection: { _id: 0 } },
+    ) as AssetEntity | null;
+  }
+
   async deleteAssets(assetIds: string[]): Promise<BatchDeleteResult> {
     // 物理删除 meta_assets，并级联清理绑定与 ACL。
     // 已不存在视为幂等成功（Skill 钩子/handler 双通道会二次调用）。

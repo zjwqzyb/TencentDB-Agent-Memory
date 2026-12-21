@@ -85,3 +85,17 @@ export interface TdaiL3Core {
   content: string;
   updatedAt?: string;
 }
+
+export interface TdaiL3Injection {
+  state: "legacy_unknown" | "unreviewed" | "allowed" | "quarantined" | "withdrawn" | "unavailable";
+  allowed: boolean;
+  revision: number;
+  content_sha256: string | null;
+  reason: string;
+}
+
+export interface TdaiL3InjectionRead {
+  content: string | null;
+  updatedAt?: string;
+  injection: TdaiL3Injection;
+}

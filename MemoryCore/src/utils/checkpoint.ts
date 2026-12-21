@@ -24,7 +24,7 @@
  * Writes use atomic tmp+rename to prevent corruption on crash.
  */
 
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import type { StorageAdapter } from "../core/storage/adapter.js";
 import { StoragePaths } from "../core/storage/types.js";
 
@@ -88,6 +88,8 @@ export interface Checkpoint {
   last_persona_time: string;
   request_persona_update: boolean;
   persona_update_reason: string;
+  /** Identifies each explicit request, including repeated requests with the same reason. */
+  persona_update_request_id?: string;
   memories_since_last_persona: number;
   scenes_processed: number;
 
@@ -507,13 +509,25 @@ export class CheckpointManager {
   // Persona methods (L3)
   // ============================
 
-  async markPersonaGenerated(totalProcessed: number): Promise<void> {
+  /** A supplied snapshot acknowledges only work captured before generation began. */
+  async markPersonaGenerated(totalProcessed: number, consumed?: Pick<Checkpoint,
+    "memories_since_last_persona" | "persona_update_reason" | "request_persona_update" | "persona_update_request_id"
+  >): Promise<void> {
     await this.mutate((cp) => {
       cp.last_persona_at = totalProcessed;
       cp.last_persona_time = new Date().toISOString();
-      cp.memories_since_last_persona = 0;
-      cp.request_persona_update = false;
-      cp.persona_update_reason = "";
+      cp.memories_since_last_persona = consumed
+        ? Math.max(0, cp.memories_since_last_persona - consumed.memories_since_last_persona)
+        : 0;
+      // Older checkpoints have no ID; equality of their absent IDs and reason
+      // still permits consumption. Every new request gets a fresh ID below.
+      if (!consumed || (consumed.request_persona_update
+        && cp.persona_update_request_id === consumed.persona_update_request_id
+        && cp.persona_update_reason === consumed.persona_update_reason)) {
+        cp.request_persona_update = false;
+        cp.persona_update_reason = "";
+        delete cp.persona_update_request_id;
+      }
     });
   }
 
@@ -521,6 +535,7 @@ export class CheckpointManager {
     await this.mutate((cp) => {
       cp.request_persona_update = false;
       cp.persona_update_reason = "";
+      delete cp.persona_update_request_id;
     });
   }
 
@@ -528,6 +543,7 @@ export class CheckpointManager {
     await this.mutate((cp) => {
       cp.request_persona_update = true;
       cp.persona_update_reason = reason;
+      cp.persona_update_request_id = randomUUID();
     });
   }
 

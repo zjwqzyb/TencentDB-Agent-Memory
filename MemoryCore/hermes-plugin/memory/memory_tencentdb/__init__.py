@@ -41,6 +41,7 @@ from agent.memory_provider import MemoryProvider
 
 from .client import MemoryTencentdbSdkClient
 from .supervisor import GatewaySupervisor
+from .history import historical_context
 
 logger = logging.getLogger(__name__)
 
@@ -644,6 +645,7 @@ class MemoryTencentdbProvider(MemoryProvider):
                         team_id=self._team_id,
                         agent_id=self._agent_id,
                         user_id=self._user_id,
+                        purpose="injection",
                     )),
                     daemon=True,
                 ),
@@ -665,48 +667,8 @@ class MemoryTencentdbProvider(MemoryProvider):
             if errors:
                 logger.warning("memory-tencentdb prefetch partial failures: %s", "; ".join(errors))
 
-            # Build recall context from results
-            parts: List[str] = []
-
-            # L1 memories
-            l1_data = results.get("l1", {})
-            l1_items = l1_data.get("data", {}).get("items", [])
-            if l1_items:
-                lines = []
-                for m in l1_items:
-                    mtype = m.get("type", "unknown")
-                    content = m.get("content", "")
-                    lines.append(f"- [{mtype}] {content}")
-                parts.append(
-                    "<relevant-memories>\n"
-                    "以下是当前对话召回的相关记忆，仅作为参考：\n\n"
-                    + "\n".join(lines)
-                    + "\n</relevant-memories>"
-                )
-
-            # L3 core (persona)
-            l3_data = results.get("l3", {})
-            core_text = l3_data.get("data", {}).get("content", "")
-            if core_text:
-                parts.append(f"<user-core>\n{core_text}\n</user-core>")
-
-            # L2 scene navigation
-            l2_data = results.get("l2", {})
-            l2_entries = l2_data.get("data", {}).get("entries", [])
-            if l2_entries:
-                lines = []
-                for s in l2_entries:
-                    name = s.get("path", "").replace(".md", "")
-                    lines.append(f"- Scene: {name}")
-                parts.append(
-                    "<scene-navigation>\n"
-                    "Available scenes:\n"
-                    + "\n".join(lines)
-                    + "\n</scene-navigation>"
-                )
-
             self._record_success()
-            return "\n\n".join(parts) if parts else ""
+            return historical_context(results, self._team_id, self._agent_id)
         except Exception as e:
             self._record_failure()
             logger.debug("memory-tencentdb prefetch failed: %s", e)

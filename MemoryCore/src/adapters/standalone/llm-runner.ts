@@ -253,6 +253,7 @@ function createReadOnlyTools(_workspaceDir: string, _logger?: Logger) {
 // ============================
 
 export class StandaloneLLMRunner implements LLMRunner {
+  readonly supportsToolOverrides = true;
   private config: StandaloneLLMConfig;
   private model: string;
   private enableTools: boolean;

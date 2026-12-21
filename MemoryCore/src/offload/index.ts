@@ -78,6 +78,32 @@ let _l2FirstNotifyAt: number | null = null;
 // L1.5 retry loop dispose flag
 let _l15Disposed = false;
 
+/**
+ * Resolve the model owned by the offload pipeline at registration time.
+ *
+ * Offload is a background pipeline and must not borrow the foreground agent's
+ * model implicitly.  Returning an immutable snapshot also makes it explicit
+ * that a running registration cannot change model halfway through a job.
+ */
+export interface OffloadModelSnapshot {
+  modelRef: string;
+  providerKey: string;
+  modelId: string;
+}
+
+export function resolveOffloadModelSnapshot(model: string | undefined): OffloadModelSnapshot {
+  const modelRef = model?.trim() ?? "";
+  const slash = modelRef.indexOf("/");
+  if (!modelRef || slash <= 0 || slash === modelRef.length - 1) {
+    throw new Error("OFFLOAD_MODEL_REQUIRED: configure offload.model as provider/model-id");
+  }
+  return {
+    modelRef,
+    providerKey: modelRef.slice(0, slash),
+    modelId: modelRef.slice(slash + 1),
+  };
+}
+
 // Reclaim scheduler timer — module-level so dispose() can clear it
 let _reclaimTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -340,31 +366,17 @@ export function registerOffload(api: any, offloadConfig: OffloadConfig): void {
       );
     }
   } else {
-    // Local LLM mode — resolve model from offload.model or fall back to agents.defaults.model
-    let resolvedModelRef = offloadConfig.model;
-    if (!resolvedModelRef) {
-      // Fallback: use main agent model from openclaw.json agents.defaults.model
-      const mainConfig = api.config as Record<string, unknown> | undefined;
-      const agents = mainConfig?.agents as Record<string, unknown> | undefined;
-      const defaults = agents?.defaults as Record<string, unknown> | undefined;
-      const modelCfg = defaults?.model;
-      if (typeof modelCfg === "string" && modelCfg.includes("/")) {
-        resolvedModelRef = modelCfg;
-      } else if (modelCfg && typeof modelCfg === "object") {
-        const primary = (modelCfg as Record<string, unknown>).primary;
-        if (typeof primary === "string" && primary.includes("/")) {
-          resolvedModelRef = primary;
-        }
-      }
-      if (resolvedModelRef) {
-        logger.debug?.(`[context-offload] offload.model not set, using main agent model: ${resolvedModelRef}`);
-      }
+    // Local LLM mode — only an explicit offload.model is supported.  The
+    // foreground agents.defaults.model is deliberately not a fallback.
+    let modelSnapshot: OffloadModelSnapshot | undefined;
+    try {
+      modelSnapshot = resolveOffloadModelSnapshot(offloadConfig.model);
+    } catch (err) {
+      logger.error(`[context-offload] Local LLM mode disabled: ${(err as Error).message}`);
     }
 
-    if (resolvedModelRef) {
-      const modelParts = resolvedModelRef.split("/", 2);
-      const providerKey = modelParts[0];
-      const modelId = modelParts[1] ?? resolvedModelRef;
+    if (modelSnapshot) {
+      const { providerKey, modelId } = modelSnapshot;
       const models = (api.config as any)?.models;
       const providerCfg = models?.providers?.[providerKey];
       const baseUrl = providerCfg?.baseUrl ?? providerCfg?.baseURL;
@@ -375,14 +387,13 @@ export function registerOffload(api: any, offloadConfig: OffloadConfig): void {
           { baseUrl, apiKey, model: modelId, temperature: offloadConfig.temperature, timeoutMs: offloadConfig.backendTimeoutMs, stream: offloadConfig.stream },
           logger,
         );
+        logger.debug?.(`[context-offload] local model snapshot fixed: ${modelSnapshot.modelRef}`);
       } else {
         logger.error(
           `[context-offload] Local LLM mode failed: provider "${providerKey}" not found or missing baseUrl/apiKey in models.providers. ` +
           `L1/L1.5/L2 disabled.`,
         );
       }
-    } else {
-      logger.warn("[context-offload] No model resolved (offload.model not set, agents.defaults.model not found). L1/L1.5/L2 disabled.");
     }
   }
 
@@ -392,7 +403,7 @@ export function registerOffload(api: any, offloadConfig: OffloadConfig): void {
   if (backendClient && (offloadConfig.mode === "backend" || offloadConfig.mode === "collect")) {
     logger.debug?.(`[context-offload] LLM mode: backend (${offloadConfig.backendUrl})`);
   } else if (backendClient) {
-    logger.debug?.(`[context-offload] LLM mode: local (${offloadConfig.model ?? "main-agent-model"})`);
+    logger.debug?.(`[context-offload] LLM mode: local (${offloadConfig.model ?? "unconfigured"})`);
   } else {
     logger.warn("[context-offload] LLM client not available. L1/L1.5/L2/L4 disabled (L3 compression still active).");
   }
@@ -402,9 +413,11 @@ export function registerOffload(api: any, offloadConfig: OffloadConfig): void {
   const L1_BATCH_SIZE = 5; // matches backend toolPairs limit (1-5)
   const L2_BATCH_SIZE = 30; // max entries per L2 backend call to avoid oversized requests / timeouts
 
-  // ─── Backend-aware L1 flush helper (with batching + retry + fallback) ──────
+  // ─── Backend-aware L1 flush helper (with bounded retry + manual replay) ────
   // Backend mode only: take pairs → filter → split into batches → per-batch HTTP
-  // → on failure: retry up to MAX_L1_CHUNK_RETRIES → then generate local fallback entries.
+  // → on failure: retry up to MAX_L1_CHUNK_RETRIES → then retain the raw input
+  //   and require an explicit replay.  Never silently turn a model outage into
+  //   a successful degraded generation.
   const flushL1 = async (stateManager: OffloadStateManager, triggerSource: string, fireAndForget = false, maxCount?: number): Promise<void> => {
     if (!backendClient) return;
     if (!stateManager.hasPending()) return;
@@ -415,6 +428,17 @@ export function registerOffload(api: any, offloadConfig: OffloadConfig): void {
       const pendingCount = stateManager.getPendingCount();
       const takeCount = maxCount != null ? Math.min(maxCount, pendingCount) : pendingCount;
       let takenPairs = stateManager.takePending(takeCount);
+      if (takenPairs.length === 0) return;
+
+      // A chunk that exhausted automatic retries remains durable in memory but
+      // must not hot-loop on every foreground hook.  Put it back untouched;
+      // an operator can call replayL1Chunk(chunkKey) before retrying.
+      const blockedPairs = takenPairs.filter((p) => stateManager.isL1ManualReplayRequired(p.toolCallId));
+      takenPairs = takenPairs.filter((p) => !stateManager.isL1ManualReplayRequired(p.toolCallId));
+      for (const pair of blockedPairs) {
+        stateManager.processedToolCallIds.delete(pair.toolCallId);
+        stateManager.pendingToolPairs.push(pair);
+      }
       if (takenPairs.length === 0) return;
 
       // Filter heartbeat pairs
@@ -460,6 +484,14 @@ export function registerOffload(api: any, offloadConfig: OffloadConfig): void {
         const chunkKey = chunk[0].toolCallId; // track by first toolCallId
         const prevFails = stateManager._l1ChunkFailCounts.get(chunkKey) ?? 0;
 
+        if (stateManager.isL1ManualReplayRequired(chunkKey)) {
+          for (const p of chunk) {
+            stateManager.processedToolCallIds.delete(p.toolCallId);
+            stateManager.pendingToolPairs.push(p as any);
+          }
+          continue;
+        }
+
         try {
           const req: L1Request = {
             recentMessages,
@@ -490,29 +522,16 @@ export function registerOffload(api: any, offloadConfig: OffloadConfig): void {
           logger.warn(`[context-offload] L1 batch FAILED (${chunkKey}, attempt ${newFails}/${MAX_L1_CHUNK_RETRIES}): ${err}`);
 
           if (newFails >= MAX_L1_CHUNK_RETRIES) {
-            // Exceeded retry limit — generate local fallback entries (no LLM summary)
-            logger.warn(`[context-offload] L1 batch DEGRADED: ${chunk.length} pairs → fallback entries (no LLM summary)`);
-            stateManager._l1ChunkFailCounts.delete(chunkKey);
-            const fallbackEntries: import("./types.js").OffloadEntry[] = [];
+            // Keep the raw pairs for an explicit replay.  A local textual
+            // fallback would look like a successful generation and would make
+            // model unavailability invisible to operators.
+            logger.error(`[context-offload] L1 batch exhausted retries (${chunkKey}); retained ${chunk.length} pair(s) for manual replay`);
+            stateManager._l1ChunkFailCounts.set(chunkKey, MAX_L1_CHUNK_RETRIES);
+            stateManager.requireL1ManualReplay(chunkKey);
             for (const p of chunk) {
-              const resultStr = typeof p.result === "string" ? p.result : JSON.stringify(p.result ?? "");
-              const truncResult = resultStr.length > 300 ? resultStr.slice(0, 297) + "..." : resultStr;
-              const truncParams = typeof p.params === "string"
-                ? (p.params.length > 200 ? p.params.slice(0, 197) + "..." : p.params)
-                : JSON.stringify(p.params ?? "").slice(0, 200);
-              fallbackEntries.push({
-                timestamp: p.timestamp,
-                node_id: null,
-                tool_call: `${p.toolName}(${truncParams})`,
-                summary: `[L1 degraded] ${p.toolName}: ${truncResult}`,
-                result_ref: refByToolCallId.get(p.toolCallId) ?? "",
-                tool_call_id: p.toolCallId,
-                score: 0,
-              });
+              stateManager.processedToolCallIds.delete(p.toolCallId);
+              stateManager.pendingToolPairs.push(p as any);
             }
-            await appendOffloadEntries(stateManager.ctx, fallbackEntries, undefined, logger);
-            stateManager.entryCounter += fallbackEntries.length;
-            logger.debug?.(`[context-offload] L1 fallback: wrote ${fallbackEntries.length} degraded entries`);
           } else {
             // Under retry limit — re-enqueue this chunk for next flush
             stateManager._l1ChunkFailCounts.set(chunkKey, newFails);

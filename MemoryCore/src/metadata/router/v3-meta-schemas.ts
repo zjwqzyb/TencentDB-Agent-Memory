@@ -4,9 +4,10 @@
  * 对应设计文档 §7.1。每个 schema 校验对应路由的请求体；
  * 路由 handler 用 `schema.safeParse(body)` 校验后再调用 MetadataService。
  */
-import * as issueSchemas from "../issue/issue-schemas.js";
 import * as P from "../prototype/schema.js";
+import * as issueSchemas from "../issue/issue-schemas.js";
 import { z } from "zod";
+import { memoryInjectionGetSchema, memoryInjectionUpdateSchema } from "../service/memory-injection-service.js";
 import { UPSTREAM_PROVIDERS } from "../types.js";
 import { paginationInputSchema } from "./pagination.js";
 
@@ -593,6 +594,9 @@ export const V3_SCHEMAS = {
   "/v3/meta/prototype/page/restore": P.restore,
   "/v3/meta/prototype/contract/publish": P.publish,
   "/v3/meta/prototype/contract/get": P.readContract,
+
+  "/v3/meta/memory-injection/get": memoryInjectionGetSchema,
+  "/v3/meta/memory-injection/update": memoryInjectionUpdateSchema,
   "/v3/meta/user/create": userCreateSchema,
   "/v3/meta/user/create-with-key": userCreateWithKeySchema,
   "/v3/meta/user/get": userGetSchema,

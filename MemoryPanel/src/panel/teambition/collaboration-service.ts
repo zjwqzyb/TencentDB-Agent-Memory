@@ -1,0 +1,3802 @@
+import { createHash } from 'node:crypto';
+import type { Logger } from '../infra/logger.js';
+import type { PanelTeambitionConfig } from '../config/panel-config.js';
+import {
+  attachmentDir,
+  attachmentUrl,
+  listAttachments,
+  saveAttachment,
+} from '../http/task-attachment-store.js';
+import { FileTeambitionCollaborationStore } from './collaboration-store.js';
+import { commentAttachmentUrl } from './attachment-download.js';
+import { displayCommentText, stripMemhubMarker } from './comment-text.js';
+import {
+  TEAMBITION_PROVIDER,
+  teambitionTaskId,
+  type TeambitionAgentLink,
+  type TeambitionBindingRecord,
+  type TeambitionBindingStore,
+} from './binding-store.js';
+import { OfficialTeambitionWriteService } from './official-mcp-write.js';
+import {
+  predecessorsOf,
+  readTeambitionDependencyEdges,
+  type TeambitionDependencyEdge,
+} from './dependency-graph.js';
+import {
+  normalizeTeambitionError,
+  PanelTeambitionError,
+  type TeambitionAcceptanceItem,
+  type TeambitionAcceptanceRecord,
+  type TeambitionAttachmentRecord,
+  type TeambitionAuthorizedAccess,
+  type TeambitionCaller,
+  type TeambitionClaimRecord,
+  type TeambitionCommentView,
+  type TeambitionIssueList,
+  type TeambitionIssueStage,
+  type TeambitionIssueView,
+  type TeambitionLocalDescription,
+  type TeambitionOperationReceipt,
+  type TeambitionSessionRecord,
+  type TeambitionTaskDetail,
+  type TeambitionTraceView,
+  type TeambitionWorkItemRecord,
+  type TeambitionWriteService,
+  type TeambitionWriteServiceFactory,
+} from './contracts.js';
+import type { TeambitionIssueListFilter, TeambitionIssueRequest } from './issue-request.js';
+
+const TASK_ID = /^task-tb-[0-9a-f]{32}$/;
+const CLAIMABLE_STAGES = new Set<TeambitionIssueStage>(['backlog', 'todo']);
+const CLOSED_STAGES = new Set<TeambitionIssueStage>(['done', 'cancelled']);
+const MAX_LIST_PAGES = 100;
+const MAX_LIST_ITEMS = 1000;
+const MAX_BLOCKER_READS = 50;
+const MAX_SUMMARY_LENGTH = 2000;
+/** Outcomes where Teambition itself refused the write, so nothing was applied. */
+const UPSTREAM_REJECTED = new Set([
+  'TB_REMOTE_CHANGED',
+  'TB_WRITE_UNSUPPORTED',
+  'TB_TASK_NOT_FOUND',
+  'TB_WRITE_REJECTED',
+  'TB_WRITE_FAILED',
+]);
+/** Unconfirmed outcomes the operations report with their own precise code. */
+const SPECIFIC_INDETERMINATE = new Set([
+  'TB_WRITE_INDETERMINATE',
+  'TB_WRITE_NOT_APPLIED',
+  'TB_ATTACHMENT_INDETERMINATE',
+  'TB_RECONCILIATION_UNSUPPORTED',
+]);
+/** Transport failures, which Core reports as `tb_upstream_error`. */
+// Record reasons while an upload is prepared, sent and confirmed.
+const ATTACHMENT_PENDING = 'TB_ATTACHMENT_PENDING';
+const ATTACHMENT_INDETERMINATE = 'TB_ATTACHMENT_INDETERMINATE';
+const ATTACHMENT_NOT_APPLIED = 'TB_ATTACHMENT_NOT_APPLIED';
+const ATTACHMENT_UNVERIFIED = 'TB_ATTACHMENT_UNVERIFIED';
+// Attachment outcomes reported with their own code after an upstream write
+// may have been applied. The receipt stays indeterminate, so a retry
+// reconciles instead of replaying, while the caller learns what is unconfirmed.
+const PRECISE_ATTACHMENT_OUTCOMES = new Set([
+  ATTACHMENT_NOT_APPLIED,
+  'TB_ATTACHMENT_WRITE_UNSUPPORTED',
+]);
+// Outcomes of a credential request or upload that Teambition did not confirm.
+// They stay reconcilable and are never turned into a definite "not applied".
+const UPLOAD_INDETERMINATE = new Set([
+  ATTACHMENT_INDETERMINATE,
+  'TB_UPSTREAM_UNAVAILABLE',
+  'TB_UPSTREAM_ERROR',
+  'TB_MCP_UPSTREAM_ERROR',
+  'TB_MCP_INVALID_RESPONSE',
+  'TB_MCP_RESPONSE_TOO_LARGE',
+]);
+// Upload refusals that describe the caller or the deployment rather than the
+// file. They are reported as received instead of being folded into an
+// attachment outcome.
+const UPLOAD_PASSTHROUGH = new Set([
+  'TB_ATTACHMENT_WRITE_UNSUPPORTED',
+  'TB_AUTH_REQUIRED',
+  'TB_AUTH_REJECTED',
+  'TB_WRITE_REAUTH_REQUIRED',
+  'TB_WRITE_DISABLED',
+  'TB_WRITE_REJECTED',
+  'TB_TOOL_NOT_ALLOWED',
+  'TB_TASK_NOT_FOUND',
+]);
+// Upload refusals that are definite and specific to the file. They are kept
+// as the attachment reason so a request can be traced back to its cause,
+// and they count as "not applied" exactly like the generic code.
+const DEFINITE_UPLOAD_REJECTION = new Set(['TB_ATTACHMENT_UPLOAD_REJECTED', 'TB_ATTACHMENT_INVALID']);
+// A diagnostic is kept only when it is a plain identifier. Teambition or
+// transport text never reaches an attachment record or an error detail.
+const SAFE_DIAGNOSTIC = /^[a-z0-9_]{1,64}$/;
+const TRANSPORT_FAILURE = new Set([
+  'TB_UPSTREAM_UNAVAILABLE',
+  'TB_UPSTREAM_ERROR',
+  'TB_MCP_UPSTREAM_ERROR',
+  'TB_MCP_INVALID_RESPONSE',
+]);
+
+function commentAttachmentViews(
+  comment: TeambitionCommentView,
+  taskId: string,
+): NonNullable<TeambitionIssueView['issue']['comments'][number]['files']> {
+  const metadata = new Map((comment.files ?? []).map((file) => [file.id, file]));
+  const ids = [...new Set([...(comment.fileIds ?? []), ...(comment.files ?? []).map((file) => file.id)])];
+  return ids.map((id) => {
+    const file = metadata.get(id);
+    return {
+      id,
+      ...(file?.name ? { name: file.name } : {}),
+      ...(file?.size === undefined ? {} : { size: file.size }),
+      ...(file?.mimeType ? { mime_type: file.mimeType } : {}),
+      download_url: commentAttachmentUrl(taskId, comment.id, id),
+    };
+  });
+}
+
+interface ResolvedTarget {
+  record: TeambitionBindingRecord;
+  link: TeambitionAgentLink | null;
+}
+
+interface ReadinessResult {
+  ready: boolean;
+  reasons: string[];
+  basis: 'status_map' | 'basic';
+  blockers: Array<{
+    taskId: string | null;
+    externalId: string | null;
+    stage: TeambitionIssueStage | null;
+  }>;
+}
+
+export interface PanelTeambitionCollaborationDependencies {
+  config: PanelTeambitionConfig;
+  access: (caller: TeambitionCaller) => Promise<TeambitionAuthorizedAccess>;
+  authenticateMember: (caller: TeambitionCaller) => Promise<string>;
+  assertAgentOwned: (caller: TeambitionCaller, agentId: string) => Promise<void>;
+  bindingStore: TeambitionBindingStore;
+  logger: Logger;
+  attachmentRoot: string;
+  /** Outbound fetch for attachment uploads. Defaults to the global fetch. */
+  fetch?: typeof fetch;
+  now?: () => number;
+  writeFactory?: TeambitionWriteServiceFactory;
+}
+
+/**
+ * Teambition collaboration: work items, claims, acceptance, write receipts,
+ * attachments and traceability. Every write is personally authorized,
+ * re-read immediately before it is sent and read back afterwards. The official
+ * API has no compare-and-swap precondition, so this narrows the race but does
+ * not eliminate it. An unconfirmed write is never reported as success.
+ */
+export class PanelTeambitionCollaborationService {
+  private readonly config: PanelTeambitionConfig;
+  private readonly access: (caller: TeambitionCaller) => Promise<TeambitionAuthorizedAccess>;
+  private readonly authenticateMember: (caller: TeambitionCaller) => Promise<string>;
+  private readonly assertAgentOwned: (
+    caller: TeambitionCaller,
+    agentId: string,
+  ) => Promise<void>;
+  private readonly bindingStore: TeambitionBindingStore;
+  private readonly logger: Logger;
+  private readonly attachmentRoot: string;
+  private readonly fetchImpl: typeof fetch | undefined;
+  private readonly now: () => number;
+  private readonly writeFactory: TeambitionWriteServiceFactory;
+  private readonly store: FileTeambitionCollaborationStore;
+  private readonly locks = new Map<string, Promise<void>>();
+
+  constructor(dependencies: PanelTeambitionCollaborationDependencies) {
+    this.config = dependencies.config;
+    this.access = dependencies.access;
+    this.authenticateMember = dependencies.authenticateMember;
+    this.assertAgentOwned = dependencies.assertAgentOwned;
+    this.bindingStore = dependencies.bindingStore;
+    this.logger = dependencies.logger;
+    this.attachmentRoot = dependencies.attachmentRoot;
+    this.fetchImpl = dependencies.fetch;
+    this.now = dependencies.now ?? Date.now;
+    this.writeFactory = dependencies.writeFactory ?? ((callTool) =>
+      new OfficialTeambitionWriteService(
+        callTool,
+        this.fetchImpl === undefined ? {} : { fetch: this.fetchImpl },
+      ));
+    this.store = new FileTeambitionCollaborationStore(
+      dependencies.config.collaborationStorePath,
+    );
+  }
+
+  async issue(
+    caller: TeambitionCaller,
+    request: TeambitionIssueRequest,
+  ): Promise<TeambitionIssueView | TeambitionIssueList> {
+    const access = await this.access(caller);
+    await access.assertAgentOwned(request.agentId);
+    if (request.projectId) access.projectAllowed(request.projectId);
+    switch (request.operation) {
+      case 'list':
+        return this.listIssues(access, request);
+      case 'get':
+        return this.getIssue(access, request);
+      case 'create':
+        return this.runWrite(access, request, (receipt, writeStarted) =>
+          this.createIssue(access, request, receipt, writeStarted),
+        );
+      default:
+      break;
+    }
+    // Every write on an existing task shares one lock per internal task_id, so
+    // internal and external identifiers cannot run past each other, and the
+    // same request_id is reconciled before a new write is attempted.
+    return this.withTaskLock(this.lockKey(access, request), async () => {
+      // Membership, Agent ownership and the personal grant may have changed
+      // while this request waited for the lock.
+      await access.assertAgentOwned(request.agentId);
+      access.assertGrantUnchanged();
+      return this.runWrite(access, request, (receipt, writeStarted) =>
+        this.writeIssue(access, request, receipt, writeStarted),
+      );
+    });
+  }
+
+  private writeIssue(
+    access: TeambitionAuthorizedAccess,
+    request: TeambitionIssueRequest,
+    receipt: TeambitionOperationReceipt,
+    writeStarted: () => void,
+  ): Promise<TeambitionIssueView> {
+    switch (request.operation) {
+      case 'prepare':
+        return this.prepareIssue(access, request);
+      case 'update':
+        return this.updateIssue(access, request, receipt, writeStarted);
+      case 'comment':
+        return this.commentIssue(access, request, receipt, writeStarted);
+      case 'dependency':
+        return this.addDependencies(access, request, receipt, writeStarted);
+      case 'claim':
+        return this.claimIssue(access, request);
+      case 'release':
+        return this.releaseIssue(access, request);
+      case 'complete':
+        return this.completeIssue(access, request, receipt, writeStarted);
+      default:
+        throw new PanelTeambitionError('TB_OPERATION_UNSUPPORTED', 400);
+    }
+  }
+
+  /**
+   * Lock and receipt identity. The internal id is deterministic for an
+   * (instance, team, organization, project, external id) tuple, so a request
+   * that names the task by `teambition.external_id` locks the same key as one
+   * that names it by `task_id`.
+   */
+  private targetTaskId(
+    access: TeambitionAuthorizedAccess,
+    request: TeambitionIssueRequest,
+  ): string | undefined {
+    if (request.taskId) return request.taskId;
+    if (!request.externalId || !request.projectId) return undefined;
+    return teambitionTaskId({
+      instanceId: access.caller.instanceId,
+      teamId: access.caller.teamId,
+      organizationId: access.scope.organizationId,
+      projectId: request.projectId,
+      externalId: request.externalId,
+    });
+  }
+
+  private lockKey(access: TeambitionAuthorizedAccess, request: TeambitionIssueRequest): string {
+    return this.targetTaskId(access, request) ?? request.externalId ?? '';
+  }
+
+  /**
+   * Local revision precondition. A first `prepare` may omit the revision; every
+   * other write on an existing task must name the revision it read, and a task
+   * without a work item counts as revision 0.
+   */
+  private assertRevision(request: TeambitionIssueRequest, taskId: string | undefined): void {
+    if (request.operation === 'create') return;
+    const workItem = taskId ? this.store.getWorkItem(taskId) : null;
+    const current = workItem?.revision ?? 0;
+    // A lost concurrent claim is reported as "already claimed" by the winner,
+    // which is the actionable outcome, before its own revision conflict.
+    if (request.operation === 'claim' && taskId) {
+      this.assertNoForeignClaim(taskId, request.agentId);
+    }
+    if (request.expectedRevision === undefined) {
+      if (request.operation === 'prepare' && !workItem) return;
+      throw new PanelTeambitionError('TB_EXPECTED_REVISION_REQUIRED', 400, 'request_failed', {
+        current_revision: current,
+      });
+    }
+    if (request.expectedRevision !== current) {
+      throw new PanelTeambitionError('TB_REVISION_CONFLICT', 409, 'request_failed', {
+        current_revision: current,
+        expected_revision: request.expectedRevision,
+      });
+    }
+  }
+
+  /** Local-only trace. Works when the Teambition integration is disabled. */
+  async trace(caller: TeambitionCaller, input: {
+    agentId: string;
+    taskId: string;
+  }): Promise<TeambitionTraceView> {
+    if (!TASK_ID.test(input.taskId)) {
+      throw new PanelTeambitionError('INVALID_TASK_ID', 400);
+    }
+    const userId = await this.authenticateMember(caller);
+    await this.assertAgentOwned(caller, input.agentId);
+    let record: TeambitionBindingRecord | null;
+    try {
+      record = this.bindingStore.get(input.taskId);
+    } catch {
+      throw new PanelTeambitionError('TB_COLLABORATION_STORE_INVALID', 500);
+    }
+    if (!record || record.instanceId !== caller.instanceId || record.teamId !== caller.teamId) {
+      throw new PanelTeambitionError('TB_BINDING_NOT_FOUND', 404);
+    }
+    const link =
+      record.links.find(
+        (item) => item.userId === userId && item.agentId === input.agentId,
+      ) ?? null;
+    if (!link) throw new PanelTeambitionError('TB_AGENT_NOT_BOUND', 403);
+    const view = await this.buildView({
+      access: null,
+      caller,
+      record,
+      link,
+      detail: {
+        id: record.externalId,
+        taskId: record.externalId,
+        projectId: record.projectId,
+        parentTaskId: record.parentExternalId,
+        content: '',
+        note: null,
+        updated: link.updated,
+        isArchived: false,
+        isDone: false,
+        tfsId: null,
+      },
+      agentId: input.agentId,
+      userId,
+      includeChildren: false,
+      readinessMode: 'snapshot',
+      includeContent: false,
+    });
+    return {
+      ...view,
+      trace_source: 'local',
+      teambition_enabled: this.config.enabled,
+    };
+  }
+
+  private async getIssue(
+    access: TeambitionAuthorizedAccess,
+    request: TeambitionIssueRequest,
+  ): Promise<TeambitionIssueView> {
+    const target = this.resolveTarget(access, request, {
+      requireLink: false,
+    });
+    const detail = await access.readTask(target.record.externalId);
+    if (detail.projectId !== target.record.projectId) {
+      throw new PanelTeambitionError('TB_BINDING_STALE', 409);
+    }
+    const remoteComments = await this.readIssueComments(
+      access,
+      target.record.externalId,
+      target.record.taskId,
+    );
+    return this.buildView({
+      access,
+      caller: access.caller,
+      record: target.record,
+      link: target.link,
+      detail,
+      agentId: request.agentId,
+      userId: access.memhubUserId,
+      includeChildren: true,
+      readinessMode: 'full',
+      remoteComments: remoteComments.comments,
+      commentWarnings: remoteComments.warnings,
+    });
+  }
+
+  private async readIssueComments(
+    access: TeambitionAuthorizedAccess,
+    taskId: string,
+    internalTaskId: string,
+  ): Promise<{
+    comments: TeambitionIssueView['issue']['comments'];
+    warnings: string[];
+  }> {
+    try {
+      const comments = await new OfficialTeambitionWriteService(
+        access.callReadTool,
+      ).readComments(taskId);
+      return {
+        comments: comments.map((comment) => ({
+          id: comment.id,
+          author_id: comment.authorId,
+          // Display form only. Reconciliation keeps using the raw content
+          // read by `readComments`, which carries the operation marker.
+          body: displayCommentText(comment.content),
+          created_at: comment.createdAt,
+          kind: 'comment',
+          ...(comment.fileIds?.length || comment.files?.length
+            ? { files: commentAttachmentViews(comment, internalTaskId) }
+            : {}),
+        })),
+        warnings: [],
+      };
+    } catch (error) {
+      if (
+        error instanceof PanelTeambitionError &&
+        (error.code === 'TB_AUTH_REQUIRED' || error.code === 'TB_AUTH_REJECTED')
+      ) {
+        throw error;
+      }
+      // A local disconnect or account change still rejects the whole response.
+      // Only ordinary comment-read failures degrade to a fixed warning.
+      access.assertGrantUnchanged();
+      return {
+        comments: [],
+        warnings: ['TB_COMMENTS_UNAVAILABLE'],
+      };
+    }
+  }
+
+  private async prepareIssue(
+    access: TeambitionAuthorizedAccess,
+    request: TeambitionIssueRequest,
+  ): Promise<TeambitionIssueView> {
+    // Resolve and read before anything is persisted: a caller without access
+    // to the live task must not leave a binding or a work item behind.
+    const target = this.resolveTarget(access, request, {
+      requireLink: false,
+    });
+    const detail = await access.readTask(target.record.externalId);
+    access.assertGrantUnchanged();
+    this.assertNoForeignClaim(target.record.taskId, request.agentId);
+    const issue = request.issue!;
+    const existing = this.store.getWorkItem(target.record.taskId);
+    const now = new Date(this.now()).toISOString();
+    const acceptance = mergeAcceptance(existing?.acceptance ?? [], issue.acceptance ?? []);
+    const record = target.link
+      ? target.record
+      : access.upsertBinding({
+          instanceId: access.caller.instanceId,
+          teamId: access.caller.teamId,
+          organizationId: access.scope.organizationId,
+          projectId: target.record.projectId,
+          externalId: target.record.externalId,
+          parentExternalId: this.observedParent(detail, target.record),
+          userId: access.memhubUserId,
+          agentId: request.agentId,
+          tbUserId: access.authorization.tbUserId,
+          updated: request.updated ?? detail.updated ?? '',
+          now,
+        });
+    const link = this.linkFor(record, access, request.agentId, true);
+    const workItem: TeambitionWorkItemRecord = {
+      taskId: target.record.taskId,
+      teamId: target.record.teamId,
+      kind: issue.kind ?? existing?.kind ?? 'enhancement',
+      triage: issue.triage ?? existing?.triage ?? 'needs-triage',
+      stage: issue.stage ?? existing?.stage ?? 'backlog',
+      labels: issue.labels ?? existing?.labels ?? [],
+      assigneeAgentId: existing?.assigneeAgentId ?? null,
+      milestone: issue.milestone ?? existing?.milestone ?? '',
+      acceptance,
+      // Known blockers are append-only here; removing one is not a prepare.
+      blockedBy: [...new Set([...(existing?.blockedBy ?? []), ...(issue.blocked_by ?? [])])],
+      revision: existing ? existing.revision + 1 : 0,
+      createdByUserId: existing?.createdByUserId ?? access.memhubUserId,
+      createdByAgentId: existing?.createdByAgentId ?? request.agentId,
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
+    };
+    this.store.saveWorkItem(workItem);
+    access.assertGrantUnchanged();
+    return this.buildView({
+      access,
+      caller: access.caller,
+      record,
+      link,
+      detail,
+      agentId: request.agentId,
+      userId: access.memhubUserId,
+      includeChildren: true,
+      readinessMode: 'full',
+    });
+  }
+
+  /** Only the active claimant may change the work item of a claimed task. */
+  private assertNoForeignClaim(taskId: string, agentId: string): void {
+    const active = this.store
+      .getClaims(taskId)
+      .find((claim) => claim.state === 'claimed');
+    if (active && active.agentId !== agentId) {
+      throw new PanelTeambitionError('TB_ALREADY_CLAIMED', 409, 'request_failed', {
+        agent_id: active.agentId,
+      });
+    }
+  }
+
+  private async createIssue(
+    access: TeambitionAuthorizedAccess,
+    request: TeambitionIssueRequest,
+    receipt: TeambitionOperationReceipt,
+    writeStarted: () => void,
+  ): Promise<TeambitionIssueView> {
+    this.requireWrite(access);
+    const marker = this.markerFor(receipt);
+    receipt.marker = marker;
+    // Resolve the status before anything is sent. An unmapped stage must
+    // refuse the whole create instead of leaving a task without its status.
+    const statusId = request.issue?.stage
+      ? this.reverseStatus(access, request.issue.stage)
+      : undefined;
+    receipt.intent = {
+      contentSha256: sha256(request.title ?? ''),
+      noteSha256: sha256(this.remoteDescription(request, marker)),
+      ...(statusId === undefined ? {} : { statusId }),
+      ...this.expectedAttachments(request),
+    };
+    let parentExternalId: string | null = null;
+    if (request.issue?.parent_id) {
+      const parent = this.resolveTarget(
+        access,
+        {
+          operation: 'get',
+          agentId: request.agentId,
+          taskId: request.issue.parent_id,
+          projectId: request.projectId,
+        },
+        { requireLink: false },
+      );
+      parentExternalId = parent.record.externalId;
+    }
+    receipt.intent = { ...receipt.intent, parentExternalId };
+    const note = this.remoteDescription(request, marker);
+    const write = this.writeFactory(access.callTool);
+    access.assertGrantUnchanged();
+    writeStarted();
+    const result = await write.createTask({
+      projectId: request.projectId!,
+      content: request.title!,
+      note,
+      ...(parentExternalId ? { parentTaskId: parentExternalId } : {}),
+    });
+    if (!result.taskId) {
+      throw new PanelTeambitionError('TB_WRITE_INDETERMINATE', 409, 'request_failed', {
+        reconciliation: 'not_found',
+      });
+    }
+    let detail = await access.readTask(result.taskId);
+    if (statusId !== undefined) {
+      access.assertGrantUnchanged();
+      await write.updateStatus({
+        taskId: detail.id,
+        statusId,
+        expectedUpdated: detail.updated ?? '',
+      });
+      detail = await access.readTask(detail.id);
+    }
+    const mismatched = this.createMismatch(detail, {
+      contentSha256: receipt.intent.contentSha256!,
+      noteSha256: receipt.intent.noteSha256!,
+      parentExternalId,
+      projectId: request.projectId!,
+      ...(statusId === undefined ? {} : { statusId }),
+    });
+    if (mismatched.length) {
+      throw new PanelTeambitionError('TB_WRITE_NOT_APPLIED', 409, 'request_failed', {
+        fields: mismatched,
+      });
+    }
+    access.assertGrantUnchanged();
+    const now = new Date(this.now()).toISOString();
+    const record = access.upsertBinding({
+      instanceId: access.caller.instanceId,
+      teamId: access.caller.teamId,
+      organizationId: access.scope.organizationId,
+      projectId: request.projectId!,
+      externalId: result.taskId,
+      parentExternalId,
+      userId: access.memhubUserId,
+      agentId: request.agentId,
+      tbUserId: access.authorization.tbUserId,
+      updated: detail.updated ?? '',
+      now,
+    });
+    receipt.taskId = record.taskId;
+    receipt.resultRef = {
+      taskId: record.taskId,
+      remoteUpdated: detail.updated ?? '',
+    };
+    access.assertGrantUnchanged();
+    const local = await this.saveLocalDescription(
+      access,
+      record,
+      request,
+      receipt.key,
+      detail.note ?? '',
+    );
+    const remote = await this.uploadRemoteAttachments(
+      access,
+      record,
+      request,
+      local,
+      receipt,
+      write,
+      writeStarted,
+    );
+    this.assertAttachmentsSettled(record.taskId, receipt, remote);
+    const link =
+      this.linkFor(record, access, request.agentId, true);
+    return this.buildView({
+      access,
+      caller: access.caller,
+      record,
+      link,
+      detail,
+      agentId: request.agentId,
+      userId: access.memhubUserId,
+      includeChildren: true,
+      readinessMode: 'full',
+      attachments: remote,
+    });
+  }
+
+  private async updateIssue(
+    access: TeambitionAuthorizedAccess,
+    request: TeambitionIssueRequest,
+    receipt: TeambitionOperationReceipt,
+    writeStarted: () => void,
+  ): Promise<TeambitionIssueView> {
+    this.requireWrite(access);
+    if (!request.updated) {
+      throw new PanelTeambitionError('TB_REMOTE_VERSION_REQUIRED', 400);
+    }
+    if (request.issue?.parent_id === null) {
+      throw new PanelTeambitionError('TB_WRITE_UNSUPPORTED', 501, 'request_failed', {
+        reason: 'parent_detach_unsupported',
+      });
+    }
+    const parentUpdate = request.issue?.parent_id !== undefined;
+    const otherIssueUpdate = Object.entries(request.issue ?? {}).some(
+      ([key, value]) => key !== 'parent_id' && value !== undefined,
+    );
+    if (
+      parentUpdate &&
+      (otherIssueUpdate ||
+        request.title !== undefined ||
+        request.description !== undefined ||
+        request.images)
+    ) {
+      // update-parent has no versioned response contract. Keep it standalone
+      // so no later phase can overwrite a task whose version is unconfirmed.
+      throw new PanelTeambitionError('TB_WRITE_UNSUPPORTED', 501, 'request_failed', {
+        reason: 'parent_update_must_be_standalone',
+      });
+    }
+    const target = this.resolveTarget(access, request, {
+      requireLink: true,
+    });
+    const workItem = this.store.getWorkItem(target.record.taskId);
+    const before = await access.readTask(target.record.externalId);
+    access.assertGrantUnchanged();
+    const expectedUpdated = request.updated;
+    if ((before.updated ?? '') !== expectedUpdated) {
+      throw new PanelTeambitionError('TB_REMOTE_CHANGED', 409, 'request_failed', {
+        current_updated: before.updated ?? null,
+      });
+    }
+    const descriptionChanged =
+      request.description !== undefined || request.descriptionParts !== undefined;
+    const imagesOnly = !!request.images?.length && !descriptionChanged;
+    // Teambition keeps text plus placeholders. Memhub may keep verified local
+    // image links, so the two renderings start from their own safe old form.
+    const remoteBaseDescription = imagesOnly
+      ? stripMemhubMarker(before.note ?? '')
+      : undefined;
+    const localBaseDescription = imagesOnly
+      ? this.descriptionForView(
+          this.store.getLocalDescription(target.record.taskId),
+          before.note ?? '',
+        )
+      : undefined;
+    let parentExternalId: string | undefined;
+    if (request.issue?.parent_id !== undefined) {
+      const parent = this.resolveTarget(
+        access,
+        {
+          operation: 'get',
+          agentId: request.agentId,
+          taskId: request.issue.parent_id,
+          projectId: target.record.projectId,
+        },
+        { requireLink: false },
+      );
+      parentExternalId = parent.record.externalId;
+    }
+    const note =
+      descriptionChanged || imagesOnly
+        ? this.remoteDescription(request, undefined, remoteBaseDescription)
+        : undefined;
+    // Resolve before the first write so an unmapped stage cannot leave a
+    // half-applied update behind.
+    const statusId = request.issue?.stage
+      ? this.reverseStatus(access, request.issue.stage)
+      : undefined;
+    receipt.intent = {
+      contentSha256: request.title === undefined ? undefined : sha256(request.title),
+      noteSha256: note === undefined ? undefined : sha256(note),
+      parentExternalId: parentExternalId === undefined ? undefined : parentExternalId,
+      ...(statusId === undefined ? {} : { statusId }),
+      ...this.expectedAttachments(request),
+    };
+    const write = this.writeFactory(access.callTool);
+    let updated = expectedUpdated;
+    let latest = before;
+    if (
+      request.title !== undefined ||
+      note !== undefined ||
+      parentExternalId !== undefined
+    ) {
+      access.assertGrantUnchanged();
+      writeStarted();
+      const result = await write.updateTask({
+        taskId: target.record.externalId,
+        expectedUpdated,
+        ...(request.title === undefined ? {} : { content: request.title }),
+        ...(note === undefined ? {} : { note }),
+        ...(parentExternalId === undefined ? {} : { parentTaskId: parentExternalId }),
+      });
+      const responseUpdated = result.updated;
+      latest = await access.readTask(target.record.externalId);
+      access.assertGrantUnchanged();
+      if (statusId !== undefined) {
+        const raw = result.raw;
+        const phases =
+          raw && typeof raw === 'object' && Array.isArray((raw as { phases?: unknown }).phases)
+            ? (raw as { phases: unknown[] }).phases
+            : [];
+        const fieldsConfirmed = phases.some((phase) => {
+          if (!phase || typeof phase !== 'object') return false;
+          return (phase as Record<string, unknown>).name === 'fields';
+        });
+        if (!responseUpdated || result.taskId !== target.record.externalId || !fieldsConfirmed) {
+          throw new PanelTeambitionError('TB_WRITE_INDETERMINATE', 409, 'request_failed', {
+            reason: 'update_phase_unconfirmed',
+            pending: ['status'],
+          });
+        }
+        if ((latest.updated ?? '') !== responseUpdated) {
+          throw new PanelTeambitionError('TB_REMOTE_CHANGED', 409, 'request_failed', {
+            current_updated: latest.updated ?? null,
+            expected_updated: responseUpdated,
+          });
+        }
+        const mismatched = [
+          ...(request.title !== undefined && latest.content !== request.title ? ['title'] : []),
+          ...(note !== undefined && (latest.note ?? '') !== note ? ['note'] : []),
+        ];
+        if (mismatched.length) {
+          throw new PanelTeambitionError('TB_WRITE_NOT_APPLIED', 409, 'request_failed', {
+            fields: mismatched,
+          });
+        }
+        updated = responseUpdated;
+      } else {
+        updated = responseUpdated ?? updated;
+      }
+    }
+    if (statusId !== undefined) {
+      access.assertGrantUnchanged();
+      writeStarted();
+      const result = await write.updateStatus({
+        taskId: target.record.externalId,
+        statusId,
+        expectedUpdated: updated,
+      });
+      updated = result.updated ?? updated;
+    }
+    const after = await access.readTask(target.record.externalId);
+    if (
+      (request.title !== undefined && after.content !== request.title) ||
+      (note !== undefined && (after.note ?? '') !== note) ||
+      (parentExternalId !== undefined && (after.parentTaskId ?? null) !== parentExternalId) ||
+      (statusId !== undefined && (after.tfsId ?? null) !== statusId)
+    ) {
+      throw new PanelTeambitionError('TB_WRITE_NOT_APPLIED', 409);
+    }
+    access.assertGrantUnchanged();
+    const now = new Date(this.now()).toISOString();
+    const record = access.upsertBinding({
+      instanceId: access.caller.instanceId,
+      teamId: access.caller.teamId,
+      organizationId: access.scope.organizationId,
+      projectId: target.record.projectId,
+      externalId: target.record.externalId,
+      parentExternalId: after.parentTaskId ?? null,
+      userId: access.memhubUserId,
+      agentId: request.agentId,
+      tbUserId: access.authorization.tbUserId,
+      updated: after.updated ?? updated,
+      now,
+    });
+    if (workItem && request.issue?.stage) {
+      this.store.saveWorkItem({
+        ...workItem,
+        stage: request.issue.stage,
+        revision: workItem.revision + 1,
+        updatedAt: now,
+      });
+    }
+    receipt.resultRef = {
+      taskId: record.taskId,
+      remoteUpdated: after.updated ?? updated,
+    };
+    access.assertGrantUnchanged();
+    if (descriptionChanged || imagesOnly) {
+      const local = await this.saveLocalDescription(
+        access,
+        record,
+        request,
+        receipt.key,
+        after.note ?? '',
+        localBaseDescription,
+      );
+      const remote = await this.uploadRemoteAttachments(
+        access,
+        record,
+        request,
+        local,
+        receipt,
+        write,
+        writeStarted,
+      );
+      this.assertAttachmentsSettled(record.taskId, receipt, remote);
+    }
+    const link =
+      this.linkFor(record, access, request.agentId, true);
+    return this.buildView({
+      access,
+      caller: access.caller,
+      record,
+      link,
+      detail: after,
+      agentId: request.agentId,
+      userId: access.memhubUserId,
+      includeChildren: true,
+      readinessMode: 'full',
+      attachments: this.store.getAttachments(record.taskId),
+    });
+  }
+
+  private async commentIssue(
+    access: TeambitionAuthorizedAccess,
+    request: TeambitionIssueRequest,
+    receipt: TeambitionOperationReceipt,
+    writeStarted: () => void,
+  ): Promise<TeambitionIssueView> {
+    this.requireWrite(access);
+    const target = this.resolveTarget(access, request, {
+      requireLink: true,
+    });
+    // Read before writing so an inaccessible or deleted task is refused before
+    // a comment is sent, and a supplied remote version is checked up front.
+    const detail = await access.readTask(target.record.externalId);
+    access.assertGrantUnchanged();
+    if (request.updated !== undefined && (detail.updated ?? '') !== request.updated) {
+      throw new PanelTeambitionError('TB_REMOTE_CHANGED', 409, 'request_failed', {
+        current_updated: detail.updated ?? null,
+      });
+    }
+    const marker = this.markerFor(receipt);
+    receipt.marker = marker;
+    const content = `${request.body}\n\n${marker}`;
+    receipt.intent = this.expectedAttachments(request);
+    const write = this.writeFactory(access.callTool);
+    const images = request.images ?? [];
+    // Images of a comment are saved as local attachments only. The task's
+    // local description and its Teambition note are left untouched.
+    const local = images.length
+      ? (await this.saveLocalImages(access, target.record, request, receipt.key)).saved
+      : [];
+    const fileTokens = this.config.attachmentWriteEnabled && local.length
+      ? await this.uploadCommentFiles(access, write, target.record, request, local)
+      : [];
+    const found = await this.postComment(write, {
+      taskId: target.record.externalId,
+      content,
+      marker,
+      ...(fileTokens.length ? { fileTokens } : {}),
+      ...(request.updated ? { expectedUpdated: request.updated } : {}),
+      beforeWrite: () => {
+        access.assertGrantUnchanged();
+        if (fileTokens.length) {
+          this.markAttachmentRecords(target.record.taskId, local, {
+            state: 'indeterminate',
+            reason: ATTACHMENT_INDETERMINATE,
+          });
+        }
+        writeStarted();
+      },
+      onRejected: (code) => {
+        if (!fileTokens.length) return;
+        // A refusal is definite: the comment, and with it the files, was not
+        // created. The local copies stay and the images are reported as not
+        // applied.
+        this.markAttachmentRecords(target.record.taskId, local, {
+          state: 'disabled',
+          reason: code === 'TB_ATTACHMENT_WRITE_UNSUPPORTED' ? code : ATTACHMENT_NOT_APPLIED,
+        });
+      },
+      unconfirmed: () =>
+        new PanelTeambitionError('TB_WRITE_INDETERMINATE', 409, 'request_failed', {
+          reconciliation: 'not_found',
+        }),
+      refused: () => new PanelTeambitionError('TB_WRITE_NOT_APPLIED', 409),
+    });
+    if (fileTokens.length) {
+      this.settleAttachmentRecords(
+        target.record,
+        receipt,
+        await this.commentWithFiles(write, found),
+        local,
+      );
+    }
+    if (images.length) {
+      this.assertAttachmentsSettled(
+        target.record.taskId,
+        receipt,
+        this.store.getAttachments(target.record.taskId),
+      );
+    }
+    access.assertGrantUnchanged();
+    receipt.taskId = target.record.taskId;
+    receipt.resultRef = {
+      taskId: target.record.taskId,
+      commentId: found!.id,
+      remoteUpdated: detail.updated ?? '',
+    };
+    return this.buildView({
+      access,
+      caller: access.caller,
+      record: target.record,
+      link: target.link,
+      detail,
+      agentId: request.agentId,
+      userId: access.memhubUserId,
+      includeChildren: true,
+      readinessMode: 'full',
+      attachments: this.store.getAttachments(target.record.taskId),
+    });
+  }
+
+  private async addDependencies(
+    access: TeambitionAuthorizedAccess,
+    request: TeambitionIssueRequest,
+    receipt: TeambitionOperationReceipt,
+    writeStarted: () => void,
+  ): Promise<TeambitionIssueView> {
+    this.requireWrite(access);
+    if (!this.config.dependencyWriteEnabled) {
+      throw new PanelTeambitionError('TB_DEPENDENCY_WRITE_UNVERIFIED', 503);
+    }
+    const target = this.resolveTarget(access, request, {
+      requireLink: true,
+    });
+    if (!request.updated) {
+      throw new PanelTeambitionError('TB_REMOTE_VERSION_REQUIRED', 400);
+    }
+    const detail = await access.readTask(target.record.externalId);
+    access.assertGrantUnchanged();
+    const expectedUpdated = request.updated;
+    if ((detail.updated ?? '') !== expectedUpdated) {
+      throw new PanelTeambitionError('TB_REMOTE_CHANGED', 409, 'request_failed', {
+        current_updated: detail.updated ?? null,
+      });
+    }
+    const blockers = request.issue!.blocked_by!;
+    const blockerRecords = blockers.map((blockerId) =>
+      this.resolveTarget(
+        access,
+        {
+          operation: 'get',
+          agentId: request.agentId,
+          taskId: blockerId,
+          projectId: target.record.projectId,
+        },
+        { requireLink: false },
+      ).record,
+    );
+    await this.assertNoDependencyCycle(
+      access,
+      target.record.externalId,
+      blockerRecords.map((blocker) => blocker.externalId),
+    );
+    const dependsOn = blockerRecords.map((blocker) => blocker.externalId);
+    receipt.taskId = target.record.taskId;
+    receipt.intent = { dependsOn };
+    const write = this.writeFactory(access.callTool);
+    for (const blocker of blockerRecords) {
+      access.assertGrantUnchanged();
+      writeStarted();
+      await write.createDependency({
+        taskId: target.record.externalId,
+        dependsOnTaskId: blocker.externalId,
+        expectedUpdated,
+      });
+    }
+    const edges = await readTeambitionDependencyEdges(access.callTool, [
+      target.record.externalId,
+    ]);
+    const known = new Set(
+      predecessorsOf(edges, target.record.externalId).map((edge) => edge.fromId),
+    );
+    for (const externalId of dependsOn) {
+      if (!known.has(externalId)) {
+        throw new PanelTeambitionError('TB_WRITE_INDETERMINATE', 409, 'request_failed', {
+          reconciliation: 'not_found',
+        });
+      }
+    }
+    access.assertGrantUnchanged();
+    const workItem = this.store.getWorkItem(target.record.taskId);
+    const now = new Date(this.now()).toISOString();
+    if (workItem) {
+      this.store.saveWorkItem({
+        ...workItem,
+        blockedBy: [...new Set([...workItem.blockedBy, ...blockers])],
+        revision: workItem.revision + 1,
+        updatedAt: now,
+      });
+    }
+    const record = access.upsertBinding({
+      instanceId: access.caller.instanceId,
+      teamId: access.caller.teamId,
+      organizationId: access.scope.organizationId,
+      projectId: target.record.projectId,
+      externalId: target.record.externalId,
+      parentExternalId: this.observedParent(detail, target.record),
+      userId: access.memhubUserId,
+      agentId: request.agentId,
+      tbUserId: access.authorization.tbUserId,
+      updated: detail.updated ?? expectedUpdated,
+      now,
+    });
+    receipt.taskId = record.taskId;
+    receipt.resultRef = {
+      taskId: record.taskId,
+      remoteUpdated: detail.updated ?? expectedUpdated,
+    };
+    const link = this.linkFor(record, access, request.agentId, true);
+    return this.buildView({
+      access,
+      caller: access.caller,
+      record,
+      link,
+      detail,
+      agentId: request.agentId,
+      userId: access.memhubUserId,
+      includeChildren: true,
+      readinessMode: 'full',
+    });
+  }
+
+  private async claimIssue(
+    access: TeambitionAuthorizedAccess,
+    request: TeambitionIssueRequest,
+  ): Promise<TeambitionIssueView> {
+    const target = this.resolveTarget(access, request, {
+      requireLink: false,
+    });
+    const detail = await access.readTask(target.record.externalId);
+    access.assertGrantUnchanged();
+    const claims = this.store.getClaims(target.record.taskId);
+    const active = claims.find((claim) => claim.state === 'claimed') ?? null;
+    if (active) {
+      if (active.agentId === request.agentId) {
+        return this.buildView({
+          access,
+          caller: access.caller,
+          record: target.record,
+          link: target.link,
+          detail,
+          agentId: request.agentId,
+          userId: access.memhubUserId,
+          includeChildren: true,
+          readinessMode: 'full',
+        });
+      }
+      throw new PanelTeambitionError('TB_ALREADY_CLAIMED', 409, 'request_failed', {
+        agent_id: active.agentId,
+      });
+    }
+    const workItem = this.store.getWorkItem(target.record.taskId);
+    const readiness = await this.readiness(access, detail, workItem, null, 'full');
+    if (!readiness.ready) {
+      throw new PanelTeambitionError('TB_NOT_READY', 409, 'request_failed', {
+        reasons: readiness.reasons,
+      });
+    }
+    // Dependency reads can take time. Recheck the personal grant before the
+    // first local mutation so a disconnected caller cannot leave a claim.
+    access.assertGrantUnchanged();
+    const now = new Date(this.now()).toISOString();
+    // Claiming is the second way a user/Agent link is established.
+    const record = target.link
+      ? target.record
+      : access.upsertBinding({
+          instanceId: access.caller.instanceId,
+          teamId: access.caller.teamId,
+          organizationId: access.scope.organizationId,
+          projectId: target.record.projectId,
+          externalId: target.record.externalId,
+          parentExternalId: this.observedParent(detail, target.record),
+          userId: access.memhubUserId,
+          agentId: request.agentId,
+          tbUserId: access.authorization.tbUserId,
+          updated: request.updated ?? detail.updated ?? '',
+          now,
+        });
+    const link = this.linkFor(record, access, request.agentId, true);
+    const claim: TeambitionClaimRecord = {
+      taskId: target.record.taskId,
+      teamId: target.record.teamId,
+      agentId: request.agentId,
+      userId: access.memhubUserId,
+      state: 'claimed',
+      claimedAt: now,
+      updatedAt: now,
+    };
+    this.store.saveClaims(target.record.taskId, [...claims, claim]);
+    if (workItem) {
+      this.store.saveWorkItem({
+        ...workItem,
+        assigneeAgentId: request.agentId,
+        revision: workItem.revision + 1,
+        updatedAt: now,
+      });
+    }
+    access.assertGrantUnchanged();
+    return this.buildView({
+      access,
+      caller: access.caller,
+      record,
+      link,
+      detail,
+      agentId: request.agentId,
+      userId: access.memhubUserId,
+      includeChildren: true,
+      readinessMode: 'full',
+    });
+  }
+
+  private async releaseIssue(
+    access: TeambitionAuthorizedAccess,
+    request: TeambitionIssueRequest,
+  ): Promise<TeambitionIssueView> {
+    const target = this.resolveTarget(access, request, {
+      requireLink: true,
+    });
+    // Access is proven by the live read before the local claim changes.
+    const detail = await access.readTask(target.record.externalId);
+    access.assertGrantUnchanged();
+    const claims = this.store.getClaims(target.record.taskId);
+    const index = claims.findIndex(
+      (claim) => claim.state === 'claimed' && claim.agentId === request.agentId,
+    );
+    if (index < 0) throw new PanelTeambitionError('TB_NOT_CLAIMED', 409);
+    const now = new Date(this.now()).toISOString();
+    const current = claims[index]!;
+    claims[index] = { ...current, state: 'released', updatedAt: now };
+    this.store.saveClaims(target.record.taskId, claims);
+    const workItem = this.store.getWorkItem(target.record.taskId);
+    if (workItem && workItem.assigneeAgentId === request.agentId) {
+      this.store.saveWorkItem({
+        ...workItem,
+        assigneeAgentId: null,
+        revision: workItem.revision + 1,
+        updatedAt: now,
+      });
+    }
+    access.assertGrantUnchanged();
+    return this.buildView({
+      access,
+      caller: access.caller,
+      record: target.record,
+      link: target.link,
+      detail,
+      agentId: request.agentId,
+      userId: access.memhubUserId,
+      includeChildren: true,
+      readinessMode: 'full',
+    });
+  }
+
+  private async completeIssue(
+    access: TeambitionAuthorizedAccess,
+    request: TeambitionIssueRequest,
+    receipt: TeambitionOperationReceipt,
+    writeStarted: () => void,
+  ): Promise<TeambitionIssueView> {
+    const target = this.resolveTarget(access, request, {
+      requireLink: true,
+    });
+    const workItem = this.store.getWorkItem(target.record.taskId);
+    if (!workItem || !workItem.acceptance.length) {
+      throw new PanelTeambitionError('TB_ACCEPTANCE_MISSING', 409);
+    }
+    const claims = this.store.getClaims(target.record.taskId);
+    const claimIndex = claims.findIndex(
+      (claim) => claim.state === 'claimed' && claim.agentId === request.agentId,
+    );
+    if (claimIndex < 0) throw new PanelTeambitionError('TB_NOT_CLAIMED', 409);
+    const supplied = request.issue!.acceptance!;
+    if (supplied.length !== workItem.acceptance.length) {
+      throw new PanelTeambitionError('TB_ACCEPTANCE_INCOMPLETE', 409);
+    }
+    for (const item of workItem.acceptance) {
+      const match = supplied.find((candidate) => candidate.text === item.text);
+      if (!match || !match.done) {
+        throw new PanelTeambitionError('TB_ACCEPTANCE_INCOMPLETE', 409);
+      }
+    }
+    const evidence = request.issue!.evidence!;
+    if (!evidence.trim()) throw new PanelTeambitionError('TB_EVIDENCE_REQUIRED', 409);
+    const detail = await access.readTask(target.record.externalId);
+    access.assertGrantUnchanged();
+    // A statusMap entry wins over a false isDone flag: a task moved to a
+    // cancelled or done taskflow status in Teambition is closed for Memhub
+    // even when isDone has not been set.
+    const remoteStage = this.stageFor(detail, access.scope).stage;
+    if (detail.isDone || detail.isArchived || remoteStage === 'done' || remoteStage === 'cancelled') {
+      throw new PanelTeambitionError('TB_TASK_CLOSED', 409, 'request_failed', {
+        remote_done: detail.isDone ?? false,
+        remote_archived: detail.isArchived ?? false,
+        remote_stage: remoteStage,
+      });
+    }
+    const graph = await this.collectBlockers(access, target.record.externalId, workItem);
+    if (!graph.complete) {
+      throw new PanelTeambitionError('TB_GRAPH_INCOMPLETE', 409, 'request_failed', {
+        reason: 'dependency_check_unavailable',
+      });
+    }
+    if (graph.blockers.some((blocker) => blocker.stage !== 'done')) {
+      throw new PanelTeambitionError('TB_BLOCKERS_UNRESOLVED', 409, 'request_failed', {
+        blockers: graph.blockers
+          .filter((blocker) => blocker.stage !== 'done')
+          .map((blocker) => ({
+            task_id: blocker.taskId,
+            external_id: blocker.externalId,
+            stage: blocker.stage,
+          })),
+      });
+    }
+    const remoteChildren = await this.remoteChildren(access, target.record);
+    if (!remoteChildren.complete) {
+      throw new PanelTeambitionError('TB_GRAPH_INCOMPLETE', 409, 'request_failed', {
+        reason: remoteChildren.reason ?? 'unknown',
+      });
+    }
+    const childExternalIds = new Set([
+      ...this.childrenFor(target.record).map((child) => child.externalId),
+      ...remoteChildren.children.map((child) => child.id),
+    ]);
+    const openChildren: string[] = [];
+    for (const externalId of [...childExternalIds].slice(0, MAX_BLOCKER_READS)) {
+      try {
+        const childDetail = await access.readTask(externalId);
+        if ((childDetail.parentTaskId ?? null) !== target.record.externalId) continue;
+        const childStage = this.stageFor(childDetail, access.scope).stage;
+        if (childStage === null || !CLOSED_STAGES.has(childStage)) openChildren.push(externalId);
+      } catch {
+        openChildren.push(externalId);
+      }
+    }
+    if (openChildren.length) {
+      throw new PanelTeambitionError('TB_CHILDREN_OPEN', 409, 'request_failed', {
+        task_ids: openChildren,
+      });
+    }
+    const marker = this.markerFor(receipt);
+    receipt.marker = marker;
+    const completedItems = workItem.acceptance.map((item) => ({ ...item, done: true }));
+    const summary = this.acceptanceSummary({
+      taskId: target.record.taskId,
+      agentId: request.agentId,
+      acceptance: completedItems,
+      evidence,
+      marker,
+    });
+    const now = new Date(this.now()).toISOString();
+    let writeback: TeambitionAcceptanceRecord['writeback'];
+    if (!this.config.writeEnabled) {
+      writeback = { state: 'disabled', at: now, detail: 'write_disabled' };
+    } else {
+      this.requireWrite(access);
+      access.assertGrantUnchanged();
+      const write = this.writeFactory(access.callTool);
+      try {
+        writeStarted();
+        const result = await write.commentTask({
+          taskId: target.record.externalId,
+          content: summary,
+          expectedUpdated: detail.updated ?? target.link?.updated,
+        });
+        const comments = await write.readComments(target.record.externalId);
+        const found =
+          comments.find((comment) => comment.id === result.commentId) ??
+          comments.find((comment) => comment.content.includes(marker));
+        writeback = found
+          ? { state: 'applied', at: now, commentId: found.id }
+          : {
+              state: 'indeterminate',
+              at: now,
+              detail: 'comment_not_found_after_write',
+            };
+      } catch (error) {
+        writeback = {
+          state: 'indeterminate',
+          at: now,
+          detail: error instanceof PanelTeambitionError ? error.code : 'TB_WRITE_FAILED',
+        };
+      }
+    }
+    access.assertGrantUnchanged();
+    const acceptance: TeambitionAcceptanceRecord = {
+      taskId: target.record.taskId,
+      teamId: target.record.teamId,
+      requestId: request.requestId!,
+      agentId: request.agentId,
+      userId: access.memhubUserId,
+      state: 'accepted',
+      submittedAt: now,
+      items: completedItems,
+      evidence,
+      evidenceSha256: sha256(evidence),
+      summary,
+      remoteUpdated: detail.updated ?? target.link?.updated ?? '',
+      writeback,
+    };
+    this.store.saveAcceptances(target.record.taskId, [
+      ...this.store
+        .getAcceptances(target.record.taskId)
+        .filter((item) => item.requestId !== request.requestId),
+      acceptance,
+    ]);
+    const currentClaim = claims[claimIndex]!;
+    claims[claimIndex] = { ...currentClaim, state: 'accepted', updatedAt: now };
+    this.store.saveClaims(target.record.taskId, claims);
+    this.store.saveWorkItem({
+      ...workItem,
+      // Local execution state only. The Teambition business status is not
+      // closed by an Agent acceptance.
+      stage: 'done',
+      acceptance: completedItems,
+      revision: workItem.revision + 1,
+      updatedAt: now,
+    });
+    receipt.taskId = target.record.taskId;
+    receipt.resultRef = {
+      taskId: target.record.taskId,
+      commentId: writeback.commentId,
+      remoteUpdated: acceptance.remoteUpdated,
+    };
+    return this.buildView({
+      access,
+      caller: access.caller,
+      record: target.record,
+      link: target.link,
+      detail,
+      agentId: request.agentId,
+      userId: access.memhubUserId,
+      includeChildren: true,
+      readinessMode: 'full',
+      acceptance,
+    });
+  }
+
+  private async runWrite(
+    access: TeambitionAuthorizedAccess,
+    request: TeambitionIssueRequest,
+    write: (
+      receipt: TeambitionOperationReceipt,
+      writeStarted: () => void,
+    ) => Promise<TeambitionIssueView>,
+  ): Promise<TeambitionIssueView> {
+    let upstreamWriteStarted = false;
+    const requestId = request.requestId!;
+    const key = createHash('sha256')
+      .update(
+        JSON.stringify([
+          access.caller.instanceId,
+          access.caller.teamId,
+          access.memhubUserId,
+          request.agentId,
+          requestId,
+        ]),
+      )
+      .digest('hex');
+    const digest = this.digest(request);
+    const existing = this.store.getOperation(key);
+    if (existing) {
+      if (
+        existing.userId !== access.memhubUserId ||
+        existing.agentId !== request.agentId ||
+        existing.teamId !== access.caller.teamId
+      ) {
+        throw new PanelTeambitionError('TB_REQUEST_SCOPE_MISMATCH', 403);
+      }
+      // The receipt also belongs to the Teambition account that ran it. A
+      // retry after switching accounts must not reconcile or replay it. A
+      // receipt from before accounts were recorded cannot prove which
+      // account ran it, so it is kept but never replayed or claimed.
+      if (existing.tbUserId !== access.authorization.tbUserId) {
+        throw new PanelTeambitionError('TB_REQUEST_SCOPE_MISMATCH', 403, 'request_failed', {
+          reason:
+            existing.tbUserId === undefined ? 'tb_identity_unverified' : 'tb_identity_changed',
+        });
+      }
+      if (existing.digest !== digest) {
+        throw new PanelTeambitionError('TB_REQUEST_ID_REUSED', 409);
+      }
+      if (existing.state === 'applied') return this.replay(access, request, existing);
+      if (existing.state === 'pending' || existing.state === 'indeterminate') {
+        try {
+          return await this.reconcile(access, request, existing);
+        } catch (error) {
+          if (
+            request.operation === 'complete' &&
+            error instanceof PanelTeambitionError &&
+            ['TB_WRITE_INDETERMINATE', 'TB_RECONCILIATION_UNSUPPORTED'].includes(error.code)
+          ) {
+            return this.replay(access, request, existing);
+          }
+          throw error;
+        }
+      }
+      const errorCode = existing.errorCode ?? 'TB_WRITE_FAILED';
+      throw new PanelTeambitionError(
+        errorCode,
+        errorCode === 'TB_ATTACHMENT_WRITE_UNSUPPORTED' ? 501 : 409,
+      );
+    }
+    const targetTaskId = this.targetTaskId(access, request);
+    this.assertRevision(request, targetTaskId);
+    const now = new Date(this.now()).toISOString();
+    const receipt: TeambitionOperationReceipt = {
+      key,
+      requestId,
+      operation: request.operation,
+      taskId: targetTaskId,
+      teamId: access.caller.teamId,
+      userId: access.memhubUserId,
+      agentId: request.agentId,
+      tbUserId: access.authorization.tbUserId,
+      digest,
+      state: 'pending',
+      createdAt: now,
+      updatedAt: now,
+      startedAt: now,
+    };
+    this.store.saveOperation(receipt);
+    try {
+      const view = await write(receipt, () => {
+        upstreamWriteStarted = true;
+      });
+      if (
+        request.operation === 'complete' &&
+        view.acceptance?.writeback.state === 'indeterminate'
+      ) {
+        const unconfirmed: TeambitionOperationReceipt = {
+          ...receipt,
+          state: 'indeterminate',
+          updatedAt: new Date(this.now()).toISOString(),
+        };
+        this.store.saveOperation(unconfirmed);
+        try {
+          return await this.reconcile(access, request, unconfirmed);
+        } catch (error) {
+          if (
+            error instanceof PanelTeambitionError &&
+            ['TB_WRITE_INDETERMINATE', 'TB_RECONCILIATION_UNSUPPORTED'].includes(error.code)
+          ) {
+            return view;
+          }
+          throw error;
+        }
+      }
+      this.store.saveOperation({
+        ...receipt,
+        state: 'applied',
+        updatedAt: new Date(this.now()).toISOString(),
+      });
+      return view;
+    } catch (error) {
+      const code = error instanceof PanelTeambitionError ? error.code : 'TB_WRITE_FAILED';
+      // Once an upstream write was issued, anything short of an explicit
+      // upstream rejection leaves the outcome unknown and must be reconciled
+      // on retry. That includes a grant removed during the read-back.
+      const indeterminate = upstreamWriteStarted
+        ? !UPSTREAM_REJECTED.has(code)
+        : SPECIFIC_INDETERMINATE.has(code) || TRANSPORT_FAILURE.has(code);
+      this.store.saveOperation({
+        ...receipt,
+        state: indeterminate ? 'indeterminate' : 'failed',
+        errorCode: code,
+        updatedAt: new Date(this.now()).toISOString(),
+      });
+      if (
+        indeterminate &&
+        upstreamWriteStarted &&
+        code !== 'TB_WRITE_NOT_APPLIED' &&
+        ![
+          'TB_NOT_CONNECTED',
+          'TB_AUTH_REQUIRED',
+          'TB_AUTH_REJECTED',
+          'TB_GRANT_CHANGED',
+          'TB_WRITE_REAUTH_REQUIRED',
+        ].includes(code)
+      ) {
+        return this.reconcile(access, request, {
+          ...receipt,
+          state: 'indeterminate',
+          errorCode: code,
+        });
+      }
+      if (indeterminate && upstreamWriteStarted) {
+        if (!SPECIFIC_INDETERMINATE.has(code) && !PRECISE_ATTACHMENT_OUTCOMES.has(code)) {
+          throw new PanelTeambitionError('TB_WRITE_INDETERMINATE', 409, 'request_failed', {
+            cause: code,
+          });
+        }
+      }
+      if (TRANSPORT_FAILURE.has(code)) {
+        throw new PanelTeambitionError('TB_WRITE_INDETERMINATE', 409, 'request_failed', {
+          cause: code,
+        });
+      }
+      throw error;
+    }
+  }
+
+  private async replay(
+    access: TeambitionAuthorizedAccess,
+    request: TeambitionIssueRequest,
+    receipt: TeambitionOperationReceipt,
+  ): Promise<TeambitionIssueView> {
+    if (request.operation === 'claim' || request.operation === 'release') {
+      const target = this.resolveTarget(access, request, {
+        requireLink: true,
+      });
+      const detail = await access.readTask(target.record.externalId);
+      return this.buildView({
+        access,
+        caller: access.caller,
+        record: target.record,
+        link: target.link,
+        detail,
+        agentId: request.agentId,
+        userId: access.memhubUserId,
+        includeChildren: true,
+        readinessMode: 'full',
+      });
+    }
+    if (request.operation === 'complete') {
+      const acceptance = this.store
+        .getAcceptances(receipt.taskId ?? request.taskId ?? '')
+        .find((item) => item.requestId === request.requestId);
+      const target = this.resolveTarget(access, request, {
+        requireLink: true,
+      });
+      const detail = await access.readTask(target.record.externalId);
+      return this.buildView({
+        access,
+        caller: access.caller,
+        record: target.record,
+        link: target.link,
+        detail,
+        agentId: request.agentId,
+        userId: access.memhubUserId,
+        includeChildren: true,
+        readinessMode: 'full',
+        acceptance: acceptance ?? undefined,
+      });
+    }
+    const taskId = receipt.taskId ?? request.taskId;
+    if (!taskId) throw new PanelTeambitionError('TB_WRITE_INDETERMINATE', 409);
+    const record = access.binding(taskId);
+    if (!record) throw new PanelTeambitionError('TB_BINDING_NOT_FOUND', 404);
+    const link =
+      this.linkFor(record, access, request.agentId, true);
+    const detail = await access.readTask(record.externalId);
+    return this.buildView({
+      access,
+      caller: access.caller,
+      record,
+      link,
+      detail,
+      agentId: request.agentId,
+      userId: access.memhubUserId,
+      includeChildren: true,
+      readinessMode: 'full',
+    });
+  }
+
+  private async reconcile(
+    access: TeambitionAuthorizedAccess,
+    request: TeambitionIssueRequest,
+    receipt: TeambitionOperationReceipt,
+  ): Promise<TeambitionIssueView> {
+    if (request.operation === 'create') {
+      const marker = receipt.marker;
+      if (!marker) {
+        throw new PanelTeambitionError('TB_WRITE_INDETERMINATE', 409, 'request_failed', {
+          reconciliation: 'not_found',
+        });
+      }
+      const matches: TeambitionTaskDetail[] = [];
+      let pageToken: string | undefined;
+      let pages = 0;
+      do {
+        const page = await this.taskPage(access, request.projectId!, 100, pageToken);
+        pages += 1;
+        for (const item of page.items) {
+          if (typeof item.note === 'string' && item.note.includes(marker)) matches.push(item);
+        }
+        pageToken = page.nextPageToken ?? undefined;
+        if (pages >= MAX_LIST_PAGES) {
+          throw new PanelTeambitionError('TB_WRITE_INDETERMINATE', 409, 'request_failed', {
+            reconciliation: 'ambiguous',
+          });
+        }
+      } while (pageToken !== undefined);
+      if (matches.length === 0) {
+        throw new PanelTeambitionError('TB_WRITE_INDETERMINATE', 409, 'request_failed', {
+          reconciliation: 'not_found',
+        });
+      }
+      if (matches.length > 1) {
+        throw new PanelTeambitionError('TB_WRITE_AMBIGUOUS', 409, 'request_failed', {
+          reconciliation: 'ambiguous',
+        });
+      }
+      const detail = await access.readTask(matches[0]!.id);
+      access.assertGrantUnchanged();
+      const now = new Date(this.now()).toISOString();
+      const record = access.upsertBinding({
+        instanceId: access.caller.instanceId,
+        teamId: access.caller.teamId,
+        organizationId: access.scope.organizationId,
+        projectId: request.projectId!,
+        externalId: detail.id,
+        parentExternalId: detail.parentTaskId ?? null,
+        userId: access.memhubUserId,
+        agentId: request.agentId,
+        tbUserId: access.authorization.tbUserId,
+        updated: detail.updated ?? '',
+        now,
+      });
+      // The marker identifies the task this request created. It does not prove
+      // that every part of the create reached Teambition, so the same fields
+      // are verified here as in the immediate read-back. Anything else stays
+      // indeterminate instead of being reported as applied.
+      const intent = receipt.intent;
+      const mismatched = intent
+        ? this.createMismatch(detail, {
+            contentSha256: intent.contentSha256!,
+            noteSha256: intent.noteSha256!,
+            parentExternalId: intent.parentExternalId ?? null,
+            projectId: request.projectId!,
+            ...(intent.statusId === undefined ? {} : { statusId: intent.statusId }),
+          })
+        : ['intent'];
+      // Task fields are confirmed first; unconfirmed images are reported
+      // alongside so the caller sees everything this create still lacks. When
+      // only images are missing, the attachment error below is more precise.
+      await this.reconcileAttachmentComment(access, record, receipt);
+      const records = this.store.getAttachments(record.taskId);
+      const pending = [...mismatched];
+      if (pending.length && this.unsettledAttachments(receipt, records).length) {
+        pending.push('attachments');
+      }
+      if (pending.length) {
+        this.store.saveOperation({
+          ...receipt,
+          taskId: record.taskId,
+          reconciliation: 'partial',
+          updatedAt: now,
+        });
+        throw new PanelTeambitionError('TB_WRITE_INDETERMINATE', 409, 'request_failed', {
+          reconciliation: 'partial',
+          task_id: record.taskId,
+          external_id: detail.id,
+          pending,
+        });
+      }
+      this.assertAttachmentsSettled(record.taskId, receipt, records);
+      this.store.saveOperation({
+        ...receipt,
+        state: 'applied',
+        taskId: record.taskId,
+        reconciliation: 'verified',
+        resultRef: { taskId: record.taskId, remoteUpdated: detail.updated ?? '' },
+        updatedAt: now,
+      });
+      const link =
+        this.linkFor(record, access, request.agentId, true);
+      return this.buildView({
+        access,
+        caller: access.caller,
+        record,
+        link,
+        detail,
+        agentId: request.agentId,
+        userId: access.memhubUserId,
+        includeChildren: true,
+        readinessMode: 'full',
+      });
+    }
+    if (request.operation === 'update') {
+      const taskId = receipt.taskId ?? request.taskId;
+      if (!taskId) throw new PanelTeambitionError('TB_WRITE_INDETERMINATE', 409);
+      const record = access.binding(taskId);
+      if (!record) throw new PanelTeambitionError('TB_BINDING_NOT_FOUND', 404);
+      const detail = await access.readTask(record.externalId);
+      const intent = receipt.intent;
+      const matches =
+        (!intent?.contentSha256 || sha256(detail.content ?? '') === intent.contentSha256) &&
+        (!intent?.noteSha256 || sha256(detail.note ?? '') === intent.noteSha256) &&
+        (intent?.parentExternalId === undefined ||
+          (detail.parentTaskId ?? null) === intent.parentExternalId) &&
+        (!intent?.statusId || (detail.tfsId ?? null) === intent.statusId);
+      if (!matches) {
+        throw new PanelTeambitionError('TB_WRITE_INDETERMINATE', 409, 'request_failed', {
+          reconciliation: 'not_found',
+        });
+      }
+      const link =
+        this.linkFor(record, access, request.agentId, true);
+      await this.reconcileAttachmentComment(access, record, receipt);
+      this.assertAttachmentsSettled(record.taskId, receipt, this.store.getAttachments(record.taskId));
+      // A stage change is mirrored into the local work item in the direct
+      // path; a confirmed retry must leave the same local state behind.
+      const workItem = this.store.getWorkItem(record.taskId);
+      if (workItem && request.issue?.stage && workItem.stage !== request.issue.stage) {
+        this.store.saveWorkItem({
+          ...workItem,
+          stage: request.issue.stage,
+          revision: workItem.revision + 1,
+          updatedAt: new Date(this.now()).toISOString(),
+        });
+      }
+      this.store.saveOperation({
+        ...receipt,
+        state: 'applied',
+        taskId: record.taskId,
+        reconciliation: 'verified',
+        resultRef: { taskId: record.taskId, remoteUpdated: detail.updated ?? '' },
+        updatedAt: new Date(this.now()).toISOString(),
+      });
+      return this.buildView({
+        access,
+        caller: access.caller,
+        record,
+        link,
+        detail,
+        agentId: request.agentId,
+        userId: access.memhubUserId,
+        includeChildren: true,
+        readinessMode: 'full',
+      });
+    }
+    if (request.operation === 'comment' || request.operation === 'complete') {
+      const marker = receipt.marker;
+      if (!marker) throw new PanelTeambitionError('TB_WRITE_INDETERMINATE', 409);
+      const taskId = receipt.taskId ?? request.taskId;
+      if (!taskId) throw new PanelTeambitionError('TB_WRITE_INDETERMINATE', 409);
+      const record = access.binding(taskId);
+      if (!record) throw new PanelTeambitionError('TB_BINDING_NOT_FOUND', 404);
+      this.linkFor(record, access, request.agentId, true);
+      const write = this.writeFactory(access.callReadTool);
+      let comments;
+      try {
+        comments = await write.readComments(record.externalId);
+      } catch (error) {
+        if (
+          error instanceof PanelTeambitionError &&
+          error.code === 'TB_RECONCILIATION_UNSUPPORTED'
+        ) {
+          throw new PanelTeambitionError('TB_RECONCILIATION_UNSUPPORTED', 409, 'request_failed', {
+            reconciliation: 'unsupported',
+          });
+        }
+        throw new PanelTeambitionError('TB_WRITE_INDETERMINATE', 409, 'request_failed', {
+          reconciliation: 'not_found',
+        });
+      }
+      const found = comments.find((comment) => comment.content.includes(marker));
+      if (!found) {
+        throw new PanelTeambitionError('TB_WRITE_INDETERMINATE', 409, 'request_failed', {
+          reconciliation: 'not_found',
+        });
+      }
+      if (request.operation === 'comment' && receipt.intent?.attachments?.length) {
+        // The comment exists; its files must confirm every image before the
+        // retry can be reported as applied.
+        this.settleAttachmentRecords(
+          record,
+          receipt,
+          await this.commentWithFiles(write, found),
+          this.store.getAttachments(record.taskId),
+        );
+        this.assertAttachmentsSettled(
+          record.taskId,
+          receipt,
+          this.store.getAttachments(record.taskId),
+        );
+      }
+      const link =
+        this.linkFor(record, access, request.agentId, true);
+      // A write-back whose response was lost is confirmed here; the local
+      // acceptance record must say the same as the receipt.
+      if (request.operation === 'complete') {
+        const acceptances = this.store.getAcceptances(record.taskId);
+        const index = acceptances.findIndex((item) => item.requestId === request.requestId);
+        if (index >= 0) {
+          acceptances[index] = {
+            ...acceptances[index]!,
+            writeback: {
+              state: 'applied',
+              at: new Date(this.now()).toISOString(),
+              commentId: found.id,
+            },
+          };
+          this.store.saveAcceptances(record.taskId, acceptances);
+        }
+      }
+      this.store.saveOperation({
+        ...receipt,
+        state: 'applied',
+        taskId: record.taskId,
+        reconciliation: 'verified',
+        resultRef: { taskId: record.taskId, commentId: found.id },
+        updatedAt: new Date(this.now()).toISOString(),
+      });
+      const detail = await access.readTask(record.externalId);
+      access.assertGrantUnchanged();
+      return this.buildView({
+        access,
+        caller: access.caller,
+        record,
+        link,
+        detail,
+        agentId: request.agentId,
+        userId: access.memhubUserId,
+        includeChildren: true,
+        readinessMode: 'full',
+        acceptance: this.store
+          .getAcceptances(record.taskId)
+          .find((item) => item.requestId === request.requestId),
+      });
+    }
+    // Local-only writes and dependency writes are confirmed from the state they
+    // were supposed to produce, so a retry never repeats them.
+    const taskId = receipt.taskId ?? this.targetTaskId(access, request);
+    if (!taskId) throw new PanelTeambitionError('TB_WRITE_INDETERMINATE', 409);
+    const record = access.binding(taskId);
+    if (!record) throw new PanelTeambitionError('TB_BINDING_NOT_FOUND', 404);
+    const link = this.linkFor(record, access, request.agentId, true);
+    const detail = await access.readTask(record.externalId);
+    access.assertGrantUnchanged();
+    let confirmed = true;
+    if (request.operation === 'prepare') {
+      confirmed = this.store.getWorkItem(taskId) !== null;
+    } else if (request.operation === 'claim') {
+      confirmed = this.activeClaim(taskId, request.agentId) !== null;
+    } else if (request.operation === 'release') {
+      confirmed = this.activeClaim(taskId, request.agentId) === null;
+    } else if (request.operation === 'dependency') {
+      const expected = receipt.intent?.dependsOn ?? [];
+      const edges = await readTeambitionDependencyEdges(access.callReadTool, [record.externalId]);
+      const known = new Set(
+        predecessorsOf(edges, record.externalId).map((edge) => edge.fromId),
+      );
+      confirmed = expected.every((externalId) => known.has(externalId));
+    }
+    if (!confirmed) {
+      throw new PanelTeambitionError('TB_WRITE_INDETERMINATE', 409, 'request_failed', {
+        reconciliation: 'not_found',
+      });
+    }
+    this.store.saveOperation({
+      ...receipt,
+      state: 'applied',
+      taskId: record.taskId,
+      reconciliation: 'verified',
+      updatedAt: new Date(this.now()).toISOString(),
+    });
+    return this.buildView({
+      access,
+      caller: access.caller,
+      record,
+      link,
+      detail,
+      agentId: request.agentId,
+      userId: access.memhubUserId,
+      includeChildren: true,
+      readinessMode: 'full',
+    });
+  }
+
+  private activeClaim(taskId: string, agentId: string): TeambitionClaimRecord | null {
+    return (
+      this.store
+        .getClaims(taskId)
+        .find((claim) => claim.state === 'claimed' && claim.agentId === agentId) ?? null
+    );
+  }
+
+  /**
+   * The caller's own link for this Agent under the current Teambition
+   * account. A link left by another account is never inherited.
+   */
+  private linkFor(
+    record: TeambitionBindingRecord,
+    access: TeambitionAuthorizedAccess,
+    agentId: string,
+    required: boolean,
+  ): TeambitionAgentLink | null {
+    const link =
+      record.links.find(
+        (item) => item.userId === access.memhubUserId && item.agentId === agentId,
+      ) ?? null;
+    if (link && link.tbUserId !== access.authorization.tbUserId) {
+      if (required) throw new PanelTeambitionError('TB_BINDING_IDENTITY_CHANGED', 403);
+      return null;
+    }
+    if (!link && required) throw new PanelTeambitionError('TB_AGENT_NOT_BOUND', 403);
+    return link;
+  }
+
+  /**
+   * Attachment reads require team membership and that this user bound the
+   * task with one of their own Agents. They stay available when Teambition is
+   * disabled.
+   */
+  async authorizeAttachment(
+    taskId: string,
+    caller: Omit<TeambitionCaller, 'teamId'>,
+  ): Promise<{ teamId: string } | null> {
+    if (!TASK_ID.test(taskId)) return null;
+    let record: TeambitionBindingRecord | null;
+    try {
+      record = this.bindingStore.get(taskId);
+    } catch {
+      throw new PanelTeambitionError('TB_COLLABORATION_STORE_INVALID', 500);
+    }
+    if (!record || record.instanceId !== caller.instanceId) {
+      return null;
+    }
+    const userId = await this.authenticateMember({ ...caller, teamId: record.teamId });
+    if (!record.links.some((link) => link.userId === userId)) {
+      throw new PanelTeambitionError('TB_ATTACHMENT_ACCESS_DENIED', 403);
+    }
+    return { teamId: record.teamId };
+  }
+
+  /** Download one comment file with the caller's own Teambition grant. */
+  async downloadAttachment(
+    caller: Omit<TeambitionCaller, 'teamId'>,
+    input: { taskId: string; activityId: string; fileId: string },
+  ): Promise<{
+    data: Uint8Array<ArrayBuffer>;
+    name: string;
+    size: number;
+    mimeType: string;
+  }> {
+    if (
+      !TASK_ID.test(input.taskId) ||
+      !/^[A-Za-z0-9_-]{1,200}$/.test(input.activityId) ||
+      !/^[0-9a-f]{24}$/.test(input.fileId)
+    ) {
+      throw new PanelTeambitionError('TB_ATTACHMENT_INVALID', 400);
+    }
+    let record: TeambitionBindingRecord | null;
+    try {
+      record = this.bindingStore.get(input.taskId);
+    } catch {
+      throw new PanelTeambitionError('TB_COLLABORATION_STORE_INVALID', 500);
+    }
+    if (!record || record.instanceId !== caller.instanceId) {
+      throw new PanelTeambitionError('TB_ATTACHMENT_NOT_FOUND', 404);
+    }
+    const access = await this.access({ ...caller, teamId: record.teamId });
+    const linked = record.links.some(
+      (link) =>
+        link.userId === access.memhubUserId &&
+        link.tbUserId === access.authorization.tbUserId,
+    );
+    if (!linked) throw new PanelTeambitionError('TB_ATTACHMENT_ACCESS_DENIED', 403);
+    access.projectAllowed(record.projectId);
+    const detail = await access.readTask(record.externalId);
+    if (detail.projectId !== record.projectId) {
+      throw new PanelTeambitionError('TB_ATTACHMENT_NOT_FOUND', 404);
+    }
+    access.assertGrantUnchanged();
+    const file = await this.writeFactory(access.callReadTool).readAttachment({
+      taskId: record.externalId,
+      activityId: input.activityId,
+      fileId: input.fileId,
+    });
+    // A disconnect or account replacement during either remote read invalidates
+    // the response, even when the object store has already returned the bytes.
+    access.assertGrantUnchanged();
+    return file;
+  }
+
+  /** Called by bind/context when the Python adapter supplies a session id. */
+  recordSession(input: {
+    taskId: string;
+    teamId: string;
+    userId: string;
+    agentId: string;
+    sessionId: string;
+  }): void {
+    if (!TASK_ID.test(input.taskId) || !input.sessionId) return;
+    const key = createHash('sha256')
+      .update(
+        JSON.stringify([
+          input.taskId,
+          input.teamId,
+          input.userId,
+          input.agentId,
+          input.sessionId,
+        ]),
+      )
+      .digest('hex');
+    const now = new Date(this.now()).toISOString();
+    const existing = this.store.getSession(key);
+    const record: TeambitionSessionRecord = {
+      key,
+      taskId: input.taskId,
+      teamId: input.teamId,
+      userId: input.userId,
+      agentId: input.agentId,
+      sessionId: input.sessionId,
+      boundAt: existing?.boundAt ?? now,
+      lastSeenAt: now,
+    };
+    this.store.saveSession(record);
+  }
+
+  private async listIssues(
+    access: TeambitionAuthorizedAccess,
+    request: TeambitionIssueRequest,
+  ): Promise<TeambitionIssueList> {
+    const projectId = request.projectId!;
+    const pageSize = request.pageSize ?? 20;
+    const first = await this.taskPage(access, projectId, pageSize, request.pageToken);
+    let items = [...first.items];
+    let nextPageToken = first.nextPageToken;
+    if (request.all) {
+      const seenTokens = new Set<string>();
+      let pages = 1;
+      while (nextPageToken !== null) {
+        if (pages >= MAX_LIST_PAGES || items.length >= MAX_LIST_ITEMS) {
+          throw new PanelTeambitionError('TB_PAGE_INCOMPLETE', 409);
+        }
+        if (seenTokens.has(nextPageToken)) {
+          throw new PanelTeambitionError('TB_PAGINATION_LOOP', 502);
+        }
+        seenTokens.add(nextPageToken);
+        const page = await this.taskPage(access, projectId, pageSize, nextPageToken);
+        pages += 1;
+        items = items.concat(page.items);
+        nextPageToken = page.nextPageToken;
+      }
+    }
+    const views: TeambitionIssueView[] = [];
+    // Readiness against live dependencies costs one dependency read per task,
+    // so it is only computed when the caller asked for ready tasks, and then
+    // only for tasks the static rules have not already ruled out.
+    const readinessMode = request.listFilter?.ready === true ? 'candidate' : 'snapshot';
+    for (const item of items) {
+      // List rows carry ancestors but not the direct parent; a parent filter
+      // needs the detail read to know the direct parent of every candidate.
+      const detail = request.listFilter?.parentId
+        ? await access.readTask(item.id)
+        : item;
+      access.assertGrantUnchanged();
+      const computed = teambitionTaskId({
+        instanceId: access.caller.instanceId,
+        teamId: access.caller.teamId,
+        organizationId: access.scope.organizationId,
+        projectId,
+        externalId: item.id,
+      });
+      const existing = access.binding(computed);
+      const record =
+        existing ?? this.virtualRecord(access, projectId, item.id, item.parentTaskId ?? null);
+      const link =
+        existing && existing.instanceId === access.caller.instanceId && existing.teamId === access.caller.teamId
+          ? this.linkFor(existing, access, request.agentId, false)
+          : null;
+      views.push(
+        await this.buildView({
+          access,
+          caller: access.caller,
+          record,
+          link,
+          detail,
+          agentId: request.agentId,
+          userId: access.memhubUserId,
+          includeChildren: false,
+          readinessMode,
+        }),
+      );
+    }
+    const filtered = views.filter((view) => matchesListFilter(view, request.listFilter));
+    access.assertGrantUnchanged();
+    return {
+      items: filtered,
+      nextPageToken: request.all ? null : nextPageToken,
+      limit: pageSize,
+      offset: 0,
+      total: null,
+    };
+  }
+
+  private async taskPage(
+    access: TeambitionAuthorizedAccess,
+    projectId: string,
+    pageSize: number,
+    pageToken?: string,
+  ): Promise<{ items: TeambitionTaskDetail[]; nextPageToken: string | null }> {
+    let raw: unknown;
+    try {
+      raw = await access.query.listTasks(projectId, {
+        pageSize,
+        ...(pageToken === undefined ? {} : { pageToken }),
+      });
+    } catch (error) {
+      const normalized = normalizeTeambitionError(error);
+      if (normalized instanceof PanelTeambitionError) throw normalized;
+      throw error;
+    }
+    const page = raw as { items?: unknown; nextPageToken?: unknown };
+    if (!page || !Array.isArray(page.items)) {
+      throw new PanelTeambitionError('TB_MCP_INVALID_RESPONSE', 502);
+    }
+    return {
+      items: page.items.map((item) => item as TeambitionTaskDetail),
+      nextPageToken:
+        page.nextPageToken === null || page.nextPageToken === undefined
+          ? null
+          : String(page.nextPageToken),
+    };
+  }
+
+  private resolveTarget(
+    access: TeambitionAuthorizedAccess,
+    request: TeambitionIssueRequest,
+    options: { requireLink: boolean },
+  ): ResolvedTarget {
+    const taskId = request.taskId;
+    if (taskId) {
+      const record = access.binding(taskId);
+      if (
+        !record ||
+        record.instanceId !== access.caller.instanceId ||
+        record.teamId !== access.caller.teamId
+      ) {
+        throw new PanelTeambitionError('TB_BINDING_NOT_FOUND', 404);
+      }
+      if (request.projectId && record.projectId !== request.projectId) {
+        throw new PanelTeambitionError('TB_TASK_PROJECT_MISMATCH', 409);
+      }
+      if (request.externalId && record.externalId !== request.externalId) {
+        throw new PanelTeambitionError('TB_TASK_PROJECT_MISMATCH', 409);
+      }
+      return { record, link: this.linkFor(record, access, request.agentId, options.requireLink) };
+    }
+    if (!request.externalId || !request.projectId) {
+      throw new PanelTeambitionError('MISSING_TASK_ID', 400);
+    }
+    const computed = teambitionTaskId({
+      instanceId: access.caller.instanceId,
+      teamId: access.caller.teamId,
+      organizationId: access.scope.organizationId,
+      projectId: request.projectId,
+      externalId: request.externalId,
+    });
+    const existing = access.binding(computed);
+    if (existing) {
+      return {
+        record: existing,
+        link: this.linkFor(existing, access, request.agentId, options.requireLink),
+      };
+    }
+    // Not bound yet: a read-only identity. Binding happens only after the live
+    // task has been read (prepare, claim) or created.
+    return {
+      record: this.virtualRecord(access, request.projectId, request.externalId, null),
+      link: null,
+    };
+  }
+
+  private virtualRecord(
+    access: TeambitionAuthorizedAccess | null,
+    projectId: string,
+    externalId: string,
+    parentExternalId: string | null,
+  ): TeambitionBindingRecord {
+    const now = new Date(this.now()).toISOString();
+    return {
+      version: 1,
+      provider: TEAMBITION_PROVIDER,
+      taskId: teambitionTaskId({
+        instanceId: access?.caller.instanceId ?? '',
+        teamId: access?.caller.teamId ?? '',
+        organizationId: access?.scope.organizationId ?? '',
+        projectId,
+        externalId,
+      }),
+      instanceId: access?.caller.instanceId ?? '',
+      teamId: access?.caller.teamId ?? '',
+      organizationId: access?.scope.organizationId ?? '',
+      projectId,
+      externalId,
+      parentExternalId,
+      links: [],
+      createdAt: now,
+      updatedAt: now,
+    };
+  }
+
+  private async buildView(input: {
+    access: TeambitionAuthorizedAccess | null;
+    caller: TeambitionCaller;
+    record: TeambitionBindingRecord;
+    link: TeambitionAgentLink | null;
+    detail: TeambitionTaskDetail;
+    agentId: string;
+    userId: string;
+    includeChildren: boolean;
+    readinessMode: 'full' | 'snapshot' | 'candidate';
+    acceptance?: TeambitionAcceptanceRecord;
+    attachments?: TeambitionAttachmentRecord[];
+    includeContent?: boolean;
+    remoteComments?: TeambitionIssueView['issue']['comments'];
+    commentWarnings?: string[];
+  }): Promise<TeambitionIssueView> {
+    // Nothing built from a live read is returned after the grant changed.
+    input.access?.assertGrantUnchanged();
+    const workItem = this.store.getWorkItem(input.record.taskId);
+    const claims = this.store.getClaims(input.record.taskId);
+    const activeClaim = claims.find((claim) => claim.state === 'claimed') ?? null;
+    const acceptances = this.store.getAcceptances(input.record.taskId);
+    const ownAcceptance =
+      input.acceptance ??
+      acceptances.find(
+        (item) => item.agentId === input.agentId && item.userId === input.userId,
+      ) ??
+      null;
+    const mapped = this.stageFor(input.detail, input.access?.scope ?? null);
+    const stage = mapped.stage ?? workItem?.stage ?? 'todo';
+    const readiness = input.access
+      ? await this.readiness(
+          input.access,
+          input.detail,
+          workItem,
+          activeClaim,
+          input.readinessMode,
+        )
+      : ({
+          ready: false,
+          reasons: ['teambition_disabled'],
+          basis: 'basic',
+          blockers: [],
+        } satisfies ReadinessResult);
+    const childResult = input.includeChildren
+      ? await this.childViews(input.access, input.record)
+      : { views: [], complete: true };
+    const children = childResult.views;
+    const attachments = await this.attachmentViews(input.record, input.attachments);
+    const localDescription = this.store.getLocalDescription(input.record.taskId);
+    const description = this.descriptionForView(
+      localDescription,
+      input.detail.note ?? '',
+    );
+    const comments = [
+      ...this.eventComments(claims, acceptances),
+      ...(input.remoteComments ?? []),
+    ].sort((left, right) => right.created_at.localeCompare(left.created_at));
+    const trace = this.traceView(input, claims, acceptances);
+    const warnings: string[] = [...(input.commentWarnings ?? [])];
+    if (!this.config.writeEnabled) warnings.push('TB_WRITE_DISABLED');
+    if (!this.config.attachmentWriteEnabled) warnings.push('TB_ATTACHMENT_WRITE_DISABLED');
+    if (attachments.remote.some((item) => item.reason === 'TB_ATTACHMENT_WRITE_UNSUPPORTED')) {
+      warnings.push('TB_ATTACHMENT_WRITE_UNSUPPORTED');
+    }
+    if (ownAcceptance?.writeback.state === 'indeterminate') warnings.push('TB_WRITE_INDETERMINATE');
+    if (attachments.remote.some((item) => item.state === 'indeterminate')) {
+      warnings.push('TB_ATTACHMENT_INDETERMINATE');
+    }
+    if (readiness.reasons.includes('status_unmapped')) warnings.push('TB_STATUS_UNMAPPED');
+    if (!childResult.complete) warnings.push('TB_GRAPH_INCOMPLETE');
+    const includeContent = input.includeContent !== false;
+    return {
+      task_id: input.record.taskId,
+      team_id: input.record.teamId,
+      title: includeContent ? input.detail.content ?? '' : '',
+      description: includeContent
+        ? description
+        : '',
+      status:
+        stage === 'done' ? 'completed' : stage === 'cancelled' ? 'cancelled' : 'in_progress',
+      source_type: 'external',
+      created_at: input.detail.updated ?? input.record.createdAt,
+      updated_at: input.detail.updated ?? input.record.updatedAt,
+      external: {
+        provider: 'teambition',
+        project_id: input.record.projectId,
+        external_id: input.record.externalId,
+        updated: input.detail.updated ?? input.link?.updated ?? '',
+        executor_id: input.detail.executorId ?? null,
+        tfs_id: input.detail.tfsId ?? null,
+        is_done: input.detail.isDone ?? false,
+        is_archived: input.detail.isArchived ?? false,
+        start_date: input.detail.startDate ?? null,
+        due_date: input.detail.dueDate ?? null,
+        // Only a live Teambition read can establish the remote stage. Local
+        // records never do, so `work_item.stage` cannot be mistaken for it.
+        mapped_stage: input.access ? mapped.stage : null,
+        url: this.taskUrl(input.record),
+        link_state: this.taskUrl(input.record) ? 'verified' : 'unverified',
+      },
+      work_item: workItem
+        ? {
+            kind: workItem.kind,
+            triage: workItem.triage,
+            stage: workItem.stage,
+            labels: workItem.labels,
+            assignee_agent_id: workItem.assigneeAgentId,
+            milestone: workItem.milestone,
+            acceptance: workItem.acceptance,
+            blocked_by: workItem.blockedBy,
+            revision: workItem.revision,
+          }
+        : null,
+      issue: {
+        kind: workItem?.kind ?? 'enhancement',
+        stage,
+        triage: workItem?.triage ?? 'needs-triage',
+        labels: workItem?.labels ?? [],
+        // The live parent wins over the stored snapshot; callers pass this
+        // internal id back as issue.parent_id.
+        parent_id: this.internalParentId(
+          input.record,
+          this.observedParent(input.detail, input.record),
+        ),
+        blocked_by: [
+          ...new Set([
+            ...(workItem?.blockedBy ?? []),
+            ...readiness.blockers.flatMap((blocker) =>
+              blocker.taskId
+                ? [blocker.taskId]
+                : blocker.externalId
+                  ? [blocker.externalId]
+                  : [],
+            ),
+          ]),
+        ],
+        assignee_agent_id: workItem?.assigneeAgentId ?? null,
+        milestone: workItem?.milestone ?? '',
+        acceptance: workItem?.acceptance ?? [],
+        evidence: ownAcceptance?.evidence ?? '',
+        revision: workItem?.revision ?? 0,
+        comments,
+      },
+      unresolved_blockers: readiness.blockers
+        .filter((blocker) => blocker.taskId !== null && blocker.stage !== 'done')
+        .map((blocker) => blocker.taskId as string),
+      children: children.map((child) => ({
+        task_id: child.taskId,
+        title: child.title,
+        stage: child.stage,
+      })),
+      progress: {
+        done: children.filter((child) => child.stage === 'done').length,
+        cancelled: children.filter((child) => child.stage === 'cancelled').length,
+        total: children.length,
+      },
+      ready: readiness.ready,
+      readiness: {
+        ready: readiness.ready,
+        reasons: readiness.reasons,
+        basis: readiness.basis,
+      },
+      claim: activeClaim
+        ? {
+            agent_id: activeClaim.agentId,
+            state: 'claimed',
+            claimed_at: activeClaim.claimedAt,
+            updated_at: activeClaim.updatedAt,
+          }
+        : null,
+      acceptance: ownAcceptance
+        ? {
+            state: 'accepted',
+            submitted_at: ownAcceptance.submittedAt,
+            items: ownAcceptance.items,
+            writeback: ownAcceptance.writeback,
+          }
+        : null,
+      attachments,
+      trace,
+      warnings,
+      remote_changed: input.link
+        ? (input.detail.updated ?? '') !== input.link.updated
+        : false,
+      untrusted_content: true,
+      write: !this.config.writeEnabled
+        ? { enabled: false, reason: 'write_disabled' }
+        : input.access?.write
+          ? { enabled: true }
+          : { enabled: false, reason: 'reauthorization_required' },
+    };
+  }
+
+  private async readiness(
+    access: TeambitionAuthorizedAccess,
+    detail: TeambitionTaskDetail,
+    workItem: TeambitionWorkItemRecord | null,
+    activeClaim: TeambitionClaimRecord | null,
+    mode: 'full' | 'snapshot' | 'candidate',
+  ): Promise<ReadinessResult> {
+    const mapped = this.stageFor(detail, access.scope);
+    const reasons = this.staticReadinessReasons(detail, workItem, activeClaim, mapped);
+    const blockers: ReadinessResult['blockers'] = [];
+    if (mode === 'snapshot') {
+      reasons.push('dependency_check_required');
+      if (workItem?.blockedBy.length) reasons.push('blocker_check_required');
+      blockers.push(...this.knownBlockers(access, workItem));
+    } else if (mode === 'candidate' && reasons.length > 0) {
+      // A static rule already keeps the task unclaimable, so the live
+      // dependency read cannot change the verdict and is skipped.
+      blockers.push(...this.knownBlockers(access, workItem));
+    } else {
+      const graph = await this.collectBlockers(access, detail.id, workItem);
+      if (!graph.complete) reasons.push('dependency_check_unavailable');
+      blockers.push(...graph.blockers);
+      for (const blocker of blockers) {
+        if (blocker.stage === 'done') continue;
+        if (blocker.stage === 'cancelled') reasons.push('blocker_cancelled');
+        else if (blocker.stage === null) reasons.push('blocker_unknown');
+        else reasons.push('blocker_open');
+      }
+    }
+    return {
+      ready: reasons.length === 0,
+      reasons: [...new Set(reasons)],
+      basis: mapped.basis,
+      blockers,
+    };
+  }
+
+  /** Reasons decided without a live dependency read; any one of them is final. */
+  private staticReadinessReasons(
+    detail: TeambitionTaskDetail,
+    workItem: TeambitionWorkItemRecord | null,
+    activeClaim: TeambitionClaimRecord | null,
+    mapped: { stage: TeambitionIssueStage | null },
+  ): string[] {
+    const reasons: string[] = [];
+    if (!workItem) reasons.push('work_item_missing');
+    else {
+      if (workItem.kind === 'spec') reasons.push('spec_not_claimable');
+      if (workItem.triage !== 'ready-for-agent') reasons.push('triage_not_ready');
+      if (workItem.assigneeAgentId !== null) reasons.push('already_assigned');
+      if (!CLAIMABLE_STAGES.has(workItem.stage)) reasons.push('stage_not_claimable');
+    }
+    if (activeClaim) reasons.push('already_claimed');
+    if (detail.isDone) reasons.push('task_done');
+    if (detail.isArchived) reasons.push('task_archived');
+    if (!mapped.stage) reasons.push('status_unmapped');
+    else if (!CLAIMABLE_STAGES.has(mapped.stage)) reasons.push('stage_not_claimable');
+    return reasons;
+  }
+
+  /** Memhub-known blockers with their live stage left unread. */
+  private knownBlockers(
+    access: TeambitionAuthorizedAccess,
+    workItem: TeambitionWorkItemRecord | null,
+  ): ReadinessResult['blockers'] {
+    return (workItem?.blockedBy ?? []).map((taskId) => ({
+      taskId,
+      externalId: access.binding(taskId)?.externalId ?? null,
+      stage: null,
+    }));
+  }
+
+  private async resolveBlockers(
+    access: TeambitionAuthorizedAccess,
+    blockerIds: string[],
+  ): Promise<ReadinessResult['blockers']> {
+    const resolved: ReadinessResult['blockers'] = [];
+    for (const taskId of blockerIds.slice(0, MAX_BLOCKER_READS)) {
+      const record = access.binding(taskId);
+      if (
+        !record ||
+        record.instanceId !== access.caller.instanceId ||
+        record.teamId !== access.caller.teamId
+      ) {
+        resolved.push({ taskId, externalId: null, stage: null });
+        continue;
+      }
+      try {
+        const detail = await access.readTask(record.externalId);
+        resolved.push({
+          taskId,
+          externalId: record.externalId,
+          stage: this.stageFor(detail, access.scope).stage,
+        });
+      } catch {
+        resolved.push({ taskId, externalId: record.externalId, stage: null });
+      }
+    }
+    return resolved;
+  }
+
+  /**
+   * Union of Memhub-known blockers and live Teambition dependencies. A remote
+   * dependency that Memhub never bound is still resolved by external id, so a
+   * predecessor added in Teambition cannot be missed.
+   */
+  private async collectBlockers(
+    access: TeambitionAuthorizedAccess,
+    externalTaskId: string,
+    workItem: TeambitionWorkItemRecord | null,
+  ): Promise<{ complete: boolean; blockers: ReadinessResult['blockers'] }> {
+    const dependencyRead = await this.readRemoteDependencies(access, externalTaskId);
+    const blockers = await this.resolveBlockers(access, workItem?.blockedBy ?? []);
+    const knownExternal = new Set(
+      blockers
+        .map((blocker) => blocker.externalId)
+        .filter((value): value is string => !!value),
+    );
+    for (const externalId of dependencyRead.predecessors) {
+      if (knownExternal.has(externalId)) continue;
+      try {
+        const detail = await access.readTask(externalId);
+        const binding = this.bindingStore
+          .list()
+          .find(
+            (item) =>
+              item.teamId === access.caller.teamId && item.externalId === externalId,
+          );
+        blockers.push({
+          taskId: binding?.taskId ?? null,
+          externalId,
+          stage: this.stageFor(detail, access.scope).stage,
+        });
+      } catch {
+        blockers.push({ taskId: null, externalId, stage: null });
+      }
+    }
+    return { complete: dependencyRead.complete, blockers };
+  }
+
+  private async readRemoteDependencies(
+    access: TeambitionAuthorizedAccess,
+    externalId: string,
+  ): Promise<{
+    complete: boolean;
+    predecessors: string[];
+  }> {
+    try {
+      const edges = await readTeambitionDependencyEdges(access.callReadTool, [externalId]);
+      return {
+        complete: true,
+        predecessors: [
+          ...new Set(predecessorsOf(edges, externalId).map((edge) => edge.fromId)),
+        ],
+      };
+    } catch {
+      return { complete: false, predecessors: [] };
+    }
+  }
+
+  /**
+   * Refuse a dependency that would make the task depend on itself, directly
+   * or through the live Teambition graph plus Memhub-known blockers. An
+   * unreadable graph is not treated as acyclic.
+   */
+  private async assertNoDependencyCycle(
+    access: TeambitionAuthorizedAccess,
+    taskExternalId: string,
+    blockers: string[],
+  ): Promise<void> {
+    if (blockers.includes(taskExternalId)) {
+      throw new PanelTeambitionError('TB_DEPENDENCY_CYCLE', 409, 'request_failed', {
+        cycle: [taskExternalId],
+      });
+    }
+    const queue = [...new Set(blockers)];
+    const visited = new Set<string>();
+    while (queue.length) {
+      const batch = queue
+        .splice(0, MAX_BLOCKER_READS)
+        .filter((current) => !visited.has(current));
+      if (!batch.length) continue;
+      for (const current of batch) {
+        if (current === taskExternalId) {
+          throw new PanelTeambitionError('TB_DEPENDENCY_CYCLE', 409, 'request_failed', {
+            cycle: [taskExternalId, ...blockers],
+          });
+        }
+        visited.add(current);
+      }
+      if (visited.size > MAX_BLOCKER_READS) {
+        throw new PanelTeambitionError('TB_GRAPH_INCOMPLETE', 409, 'request_failed', {
+          reason: 'cycle_check_limit',
+        });
+      }
+      let edges: TeambitionDependencyEdge[];
+      try {
+        edges = await readTeambitionDependencyEdges(access.callReadTool, batch);
+      } catch {
+        throw new PanelTeambitionError('TB_GRAPH_INCOMPLETE', 409, 'request_failed', {
+          reason: 'dependency_check_unavailable',
+        });
+      }
+      for (const current of batch) {
+        for (const edge of predecessorsOf(edges, current)) {
+          if (edge.fromId === taskExternalId) {
+            throw new PanelTeambitionError('TB_DEPENDENCY_CYCLE', 409, 'request_failed', {
+              cycle: [taskExternalId, ...blockers],
+            });
+          }
+          queue.push(edge.fromId);
+        }
+        const binding = this.bindingStore
+          .list()
+          .find(
+            (item) => item.teamId === access.caller.teamId && item.externalId === current,
+          );
+        if (binding) {
+          const workItem = this.store.getWorkItem(binding.taskId);
+          for (const blockerId of workItem?.blockedBy ?? []) {
+            const blockerBinding = access.binding(blockerId);
+            if (blockerBinding?.externalId) queue.push(blockerBinding.externalId);
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Scan every project page for descendants of the task. A repeated token, an
+   * empty page that still advertises a next page, or the page cap means the
+   * graph cannot be proven complete and the caller must refuse.
+   */
+  private async remoteChildren(
+    access: TeambitionAuthorizedAccess,
+    record: TeambitionBindingRecord,
+  ): Promise<{ complete: boolean; children: TeambitionTaskDetail[]; reason?: string }> {
+    const seenTokens = new Set<string>();
+    let pageToken: string | undefined;
+    let pages = 0;
+    const candidates: TeambitionTaskDetail[] = [];
+    for (;;) {
+      const page = await this.taskPage(access, record.projectId, 100, pageToken);
+      pages += 1;
+      for (const item of page.items) {
+        const ancestorIds = (item as { ancestorIds?: unknown }).ancestorIds;
+        const parentTaskId = (item as { parentTaskId?: unknown }).parentTaskId;
+        if (
+          (Array.isArray(ancestorIds) && ancestorIds.includes(record.externalId)) ||
+          parentTaskId === record.externalId
+        ) {
+          candidates.push(item);
+        }
+      }
+      if (page.nextPageToken === null) {
+        return { complete: true, children: candidates };
+      }
+      if (page.items.length === 0) {
+        return { complete: false, children: candidates, reason: 'empty_page' };
+      }
+      if (pages >= MAX_LIST_PAGES) {
+        return { complete: false, children: candidates, reason: 'page_limit' };
+      }
+      if (seenTokens.has(page.nextPageToken)) {
+        return { complete: false, children: candidates, reason: 'pagination_loop' };
+      }
+      seenTokens.add(page.nextPageToken);
+      pageToken = page.nextPageToken;
+    }
+  }
+
+  private stageFor(
+    detail: TeambitionTaskDetail,
+    scope: { teamId: string } | null,
+  ): { stage: TeambitionIssueStage | null; basis: 'status_map' | 'basic' } {
+    const statusMap = scope
+      ? this.config.teamScopes.find((item) => item.teamId === scope.teamId)?.statusMap ?? {}
+      : {};
+    if (detail.tfsId && statusMap[detail.tfsId]) {
+      return { stage: statusMap[detail.tfsId] as TeambitionIssueStage, basis: 'status_map' };
+    }
+    // An explicit mapping wins over the coarse isDone flag: a cancelled
+    // taskflow status must never be treated as done.
+    if (detail.isDone) return { stage: 'done', basis: 'basic' };
+    if (detail.isArchived) return { stage: 'cancelled', basis: 'basic' };
+    return { stage: null, basis: 'basic' };
+  }
+
+  private reverseStatus(access: TeambitionAuthorizedAccess, stage: TeambitionIssueStage): string {
+    const statusMap =
+      this.config.teamScopes.find((item) => item.teamId === access.caller.teamId)?.statusMap ?? {};
+    const entry = Object.entries(statusMap).find(([, value]) => value === stage);
+    if (!entry) throw new PanelTeambitionError('TB_STATUS_MAPPING_UNAVAILABLE', 409);
+    return entry[0];
+  }
+
+  private childrenFor(record: TeambitionBindingRecord): TeambitionBindingRecord[] {
+    return this.bindingStore
+      .list()
+      .filter(
+        (item) =>
+          item.teamId === record.teamId &&
+          item.projectId === record.projectId &&
+          item.parentExternalId === record.externalId,
+      );
+  }
+
+  private async childViews(
+    access: TeambitionAuthorizedAccess | null,
+    record: TeambitionBindingRecord,
+  ): Promise<{
+    views: Array<{ taskId: string; title: string; stage: TeambitionIssueStage }>;
+    complete: boolean;
+  }> {
+    const local = this.childrenFor(record);
+    let remote: TeambitionTaskDetail[] = [];
+    let complete = true;
+    if (access) {
+      const scan = await this.remoteChildren(access, record);
+      remote = scan.children;
+      complete = scan.complete;
+    }
+    const externalIds = new Set([
+      ...local.map((child) => child.externalId),
+      ...remote.map((child) => child.id),
+    ]);
+    const views: Array<{ taskId: string; title: string; stage: TeambitionIssueStage }> = [];
+    for (const externalId of [...externalIds].slice(0, MAX_BLOCKER_READS)) {
+      const binding = local.find((child) => child.externalId === externalId);
+      const workItem = binding ? this.store.getWorkItem(binding.taskId) : null;
+      let title = '';
+      let stage: TeambitionIssueStage | null = workItem?.stage ?? null;
+      let direct = binding !== undefined;
+      if (access) {
+        try {
+          const detail = await access.readTask(externalId);
+          direct = (detail.parentTaskId ?? null) === record.externalId;
+          title = detail.content ?? '';
+          stage = this.stageFor(detail, access.scope).stage ?? stage;
+        } catch {
+          // Keep the local view; completeness is reported separately.
+        }
+      }
+      if (!direct) continue;
+      views.push({
+        taskId:
+          binding?.taskId ??
+          teambitionTaskId({
+            instanceId: access?.caller.instanceId ?? record.instanceId,
+            teamId: record.teamId,
+            organizationId: record.organizationId,
+            projectId: record.projectId,
+            externalId,
+          }),
+        title,
+        stage: stage ?? 'todo',
+      });
+    }
+    return { views, complete };
+  }
+
+  private async attachmentViews(
+    record: TeambitionBindingRecord,
+    attachments?: TeambitionAttachmentRecord[],
+  ): Promise<TeambitionIssueView['attachments']> {
+    const dir = attachmentDir(
+      this.attachmentRoot,
+      record.instanceId,
+      record.teamId,
+      record.taskId,
+    );
+    let local: TeambitionIssueView['attachments']['local'] = [];
+    try {
+      local = (await listAttachments(dir)).map((item) => ({
+        id: item.id,
+        name: item.name,
+        size: item.size,
+        url: attachmentUrl(record.taskId, item.id),
+      }));
+    } catch {
+      local = [];
+    }
+    const records = attachments ?? this.store.getAttachments(record.taskId);
+    return {
+      local,
+      remote: records.map((item) => ({
+        name: item.name,
+        state: item.state,
+        ...(item.attachmentId ? { attachment_id: item.attachmentId } : {}),
+        ...(item.commentId ? { comment_id: item.commentId } : {}),
+        ...(item.detail ? { detail: item.detail } : {}),
+        ...(item.url ? { url: item.url } : {}),
+        ...(item.reason ? { reason: item.reason } : {}),
+      })),
+    };
+  }
+
+  private eventComments(
+    claims: TeambitionClaimRecord[],
+    acceptances: TeambitionAcceptanceRecord[],
+  ): TeambitionIssueView['issue']['comments'] {
+    const events: TeambitionIssueView['issue']['comments'] = [
+      ...claims.map((claim) => ({
+        id: `claim-${claim.agentId}-${claim.claimedAt}`,
+        author_id: claim.agentId,
+        body:
+          claim.state === 'claimed'
+            ? 'Agent claimed the task'
+            : `Agent claim ${claim.state}`,
+        created_at: claim.updatedAt,
+        kind: 'event' as const,
+      })),
+      ...acceptances.map((acceptance) => ({
+        id: `acceptance-${acceptance.agentId}-${acceptance.submittedAt}`,
+        author_id: acceptance.agentId,
+        body: `Agent acceptance ${acceptance.writeback.state}`,
+        created_at: acceptance.submittedAt,
+        kind: 'event' as const,
+      })),
+    ];
+    return events.sort((left, right) => right.created_at.localeCompare(left.created_at));
+  }
+
+  private traceView(
+    input: {
+      record: TeambitionBindingRecord;
+      link: TeambitionAgentLink | null;
+      agentId: string;
+      userId: string;
+    },
+    claims: TeambitionClaimRecord[],
+    acceptances: TeambitionAcceptanceRecord[],
+  ): TeambitionIssueView['trace'] {
+    const sessions = input.link
+      ? this.store.listSessions(input.record.taskId, input.userId, input.agentId)
+      : [];
+    const operations = this.store
+      .listOperations(input.record.taskId)
+      .filter(
+        (receipt) => receipt.userId === input.userId && receipt.agentId === input.agentId,
+      );
+    return {
+      bound_at: input.link ? [input.link.boundAt] : [],
+      sessions: sessions.map((session) => ({
+        session_id: session.sessionId,
+        bound_at: session.boundAt,
+        last_seen_at: session.lastSeenAt,
+      })),
+      claims: claims.map((claim) => ({
+        agent_id: claim.agentId,
+        state: claim.state,
+        at: claim.updatedAt,
+      })),
+      acceptances: acceptances
+        .filter(
+          (acceptance) =>
+            acceptance.userId === input.userId && acceptance.agentId === input.agentId,
+        )
+        .map((acceptance) => ({
+          agent_id: acceptance.agentId,
+          at: acceptance.submittedAt,
+          writeback: acceptance.writeback.state,
+          evidence: acceptance.evidence,
+          items: acceptance.items,
+        })),
+      operations: operations.map((receipt) => ({
+        operation: receipt.operation,
+        state: receipt.state,
+        at: receipt.updatedAt,
+      })),
+    };
+  }
+
+  private taskUrl(record: TeambitionBindingRecord): string | null {
+    if (!this.config.taskUrlTemplate) return null;
+    return this.config.taskUrlTemplate
+      .replaceAll('{project_id}', encodeURIComponent(record.projectId))
+      .replaceAll('{external_id}', encodeURIComponent(record.externalId));
+  }
+
+  /** Internal id of a parent named by its Teambition id, bound or not. */
+  private internalParentId(
+    record: TeambitionBindingRecord,
+    parentExternalId: string | null,
+  ): string | null {
+    if (!parentExternalId) return null;
+    // The store validates that every stored id equals this deterministic value.
+    return teambitionTaskId({
+      instanceId: record.instanceId,
+      teamId: record.teamId,
+      organizationId: record.organizationId,
+      projectId: record.projectId,
+      externalId: parentExternalId,
+    });
+  }
+
+  /**
+   * The parent a live read observed. `undefined` means the row did not carry
+   * the field (list rows), so the stored snapshot is used; an explicit `null`
+   * means Teambition reported no parent and must clear the snapshot.
+   */
+  private observedParent(
+    detail: TeambitionTaskDetail,
+    record: TeambitionBindingRecord,
+  ): string | null {
+    return detail.parentTaskId === undefined ? record.parentExternalId : detail.parentTaskId;
+  }
+
+  /**
+   * Reconciliation marker embedded in remote content. It is derived from the
+   * receipt key, which covers instance, team, user, Agent and request_id, so
+   * two requests with identical content never share a marker.
+   */
+  private markerFor(receipt: TeambitionOperationReceipt): string {
+    return `memhub:op:${sha256(`${receipt.key}:${receipt.digest}`).slice(0, 16)}`;
+  }
+
+  /**
+   * Fields of a created task that differ from what the request asked for.
+   * Used by the immediate read-back and again when a lost response is
+   * reconciled, so a partially applied create is never reported as applied.
+   */
+  private createMismatch(
+    detail: TeambitionTaskDetail,
+    intent: {
+      contentSha256: string;
+      noteSha256: string;
+      parentExternalId: string | null;
+      projectId: string;
+      statusId?: string;
+    },
+  ): string[] {
+    const mismatched: string[] = [];
+    if (sha256(detail.content ?? '') !== intent.contentSha256) mismatched.push('title');
+    if (sha256(detail.note ?? '') !== intent.noteSha256) mismatched.push('note');
+    if ((detail.parentTaskId ?? null) !== intent.parentExternalId) mismatched.push('parent');
+    if (detail.projectId !== intent.projectId) mismatched.push('project');
+    if (intent.statusId !== undefined && (detail.tfsId ?? null) !== intent.statusId) {
+      mismatched.push('status');
+    }
+    return mismatched;
+  }
+
+  /**
+   * The images this operation must get confirmed, persisted in the receipt
+   * as names and content hashes only.
+   */
+  private expectedAttachments(
+    request: TeambitionIssueRequest,
+  ): { attachments?: Array<{ name: string; sha256: string; position: number }> } {
+    if (!request.images?.length) return {};
+    return {
+      attachments: request.images.map((image, position) => ({
+        name: image.name,
+        sha256: image.sha256,
+        position,
+      })),
+    };
+  }
+
+  /**
+   * Expected images of one operation that this operation has not got
+   * confirmed yet. A record is matched by the operation key and the image
+   * position, so two identical images in one request, or the same request_id
+   * used by another user, can never stand in for each other.
+   */
+  private unsettledAttachments(
+    receipt: TeambitionOperationReceipt,
+    records: TeambitionAttachmentRecord[],
+  ): Array<{ name: string; state: string; reason?: string; detail?: string }> {
+    const expected = receipt.intent?.attachments ?? [];
+    const unsettled: Array<{ name: string; state: string; reason?: string; detail?: string }> = [];
+    for (const image of expected) {
+      const record = records.find(
+        (item) =>
+          item.operationKey === receipt.key &&
+          item.position === image.position &&
+          item.sha256 === image.sha256,
+      );
+      if (!record) {
+        unsettled.push({ name: image.name, state: 'missing' });
+      } else if (record.state === 'indeterminate') {
+        unsettled.push({
+          name: image.name,
+          state: 'indeterminate',
+          ...(record.reason ? { reason: record.reason } : {}),
+          ...(record.detail ? { detail: record.detail } : {}),
+        });
+      } else if (record.state === 'disabled' && this.config.attachmentWriteEnabled) {
+        // Saved while uploads were off, refused by the transport, or left
+        // unattached by a refused comment. The current configuration expects
+        // an upload, so the record's own reason says what is missing.
+        unsettled.push({
+          name: image.name,
+          state: 'indeterminate',
+          reason: record.reason ?? 'attachment_write_disabled',
+          ...(record.detail ? { detail: record.detail } : {}),
+        });
+      }
+    }
+    return unsettled;
+  }
+
+  /**
+   * An operation that carried images is only complete once every expected
+   * image was saved by this very operation and reached a confirmed state.
+   * Anything missing or unconfirmed keeps the receipt indeterminate and is
+   * reported explicitly instead of as success.
+   */
+  private assertAttachmentsSettled(
+    taskId: string,
+    receipt: TeambitionOperationReceipt,
+    records: TeambitionAttachmentRecord[],
+  ): void {
+    const unsettled = this.unsettledAttachments(receipt, records);
+    if (!unsettled.length) return;
+    if (unsettled.every((item) => item.reason === 'TB_ATTACHMENT_WRITE_UNSUPPORTED')) {
+      throw new PanelTeambitionError('TB_ATTACHMENT_WRITE_UNSUPPORTED', 501, 'request_failed', {
+        task_id: taskId,
+        attachments: unsettled,
+      });
+    }
+    const notApplied = unsettled.some(
+      (item) =>
+        item.reason === ATTACHMENT_NOT_APPLIED ||
+        (item.reason !== undefined && DEFINITE_UPLOAD_REJECTION.has(item.reason)),
+    );
+    throw new PanelTeambitionError(
+      notApplied ? 'TB_ATTACHMENT_NOT_APPLIED' : 'TB_ATTACHMENT_INDETERMINATE',
+      409,
+      'request_failed',
+      {
+        task_id: taskId,
+        attachments: unsettled,
+      },
+    );
+  }
+
+  private remoteDescription(
+    request: TeambitionIssueRequest,
+    marker?: string,
+    baseDescription?: string,
+  ): string {
+    const text = baseDescription ?? request.description ?? '';
+    const imageNames = request.images?.map((image) => image.name) ?? [];
+    let body = text;
+    if (request.descriptionParts?.length) {
+      body = request.descriptionParts
+        .map((part) => {
+          if (part.text !== undefined) return part.text;
+          const name = imageNames[part.image! - 1] ?? 'image';
+          return `[图片: ${name}]`;
+        })
+        .join('');
+    } else if (imageNames.length) {
+      body = [text, ...imageNames.map((name) => `[图片: ${name}]`)]
+        .filter(Boolean)
+        .join('\n\n');
+    }
+    return marker ? `${body}\n\n${marker}` : body;
+  }
+
+  /**
+   * Saves the images of this request as local attachments and records them
+   * for this operation, so a later confirmation matches every image by its
+   * position and content hash. With uploads enabled a record starts as
+   * pending and is confirmed only by the read-back of the comment that
+   * carries the file. With uploads disabled it stays a local copy.
+   */
+  private async saveLocalImages(
+    access: TeambitionAuthorizedAccess,
+    record: TeambitionBindingRecord,
+    request: TeambitionIssueRequest,
+    operationKey: string,
+  ): Promise<{ saved: TeambitionAttachmentRecord[]; fileIds: string[] }> {
+    const { saved, fileIds } = await this.saveLocalImageFiles(access, record, request, operationKey);
+    const existing = this.store.getAttachments(record.taskId);
+    this.store.saveAttachments(record.taskId, [...existing, ...saved]);
+    return { saved, fileIds };
+  }
+
+  /** Writes the image bytes of this request and builds their records without storing them yet. */
+  private async saveLocalImageFiles(
+    access: TeambitionAuthorizedAccess,
+    record: TeambitionBindingRecord,
+    request: TeambitionIssueRequest,
+    operationKey: string,
+  ): Promise<{ saved: TeambitionAttachmentRecord[]; fileIds: string[] }> {
+    const dir = attachmentDir(
+      this.attachmentRoot,
+      access.caller.instanceId,
+      record.teamId,
+      record.taskId,
+    );
+    const saved: TeambitionAttachmentRecord[] = [];
+    const fileIds: string[] = [];
+    for (const [position, image] of (request.images ?? []).entries()) {
+      const info = await saveAttachment(
+        dir,
+        image.name,
+        Buffer.from(image.dataBase64, 'base64'),
+      );
+      fileIds.push(info.id);
+      saved.push({
+        taskId: record.taskId,
+        teamId: record.teamId,
+        name: image.name,
+        localFileId: info.id,
+        sha256: image.sha256,
+        size: image.size,
+        operationKey,
+        position,
+        state: this.config.attachmentWriteEnabled ? 'indeterminate' : 'disabled',
+        reason: this.config.attachmentWriteEnabled
+          ? ATTACHMENT_PENDING
+          : 'attachment_write_disabled',
+        createdAt: info.created_at,
+        updatedAt: info.created_at,
+      });
+    }
+    return { saved, fileIds };
+  }
+
+  private async saveLocalDescription(
+    access: TeambitionAuthorizedAccess,
+    record: TeambitionBindingRecord,
+    request: TeambitionIssueRequest,
+    operationKey: string,
+    remoteNote: string,
+    baseDescription?: string,
+  ): Promise<{ description: string; attachments: TeambitionAttachmentRecord[] }> {
+    const { saved, fileIds } = await this.saveLocalImageFiles(access, record, request, operationKey);
+    this.store.saveAttachments(record.taskId, [
+      ...this.store.getAttachments(record.taskId),
+      ...saved,
+    ]);
+    let description = baseDescription ?? request.description ?? '';
+    if (request.descriptionParts?.length) {
+      description = request.descriptionParts
+        .map((part) => {
+          if (part.text !== undefined) return part.text;
+          const index = part.image! - 1;
+          return `![${part.alt ?? request.images![index]!.name}](${attachmentUrl(record.taskId, fileIds[index]!)})`;
+        })
+        .join('');
+    } else if (fileIds.length) {
+      description = [
+        ...(description ? [description] : []),
+        ...fileIds.map(
+          (fileId, index) =>
+            `![${request.images![index]!.name}](${attachmentUrl(record.taskId, fileId)})`,
+        ),
+      ].join('\n\n');
+    }
+    const now = new Date(this.now()).toISOString();
+    this.store.saveLocalDescription({
+      taskId: record.taskId,
+      teamId: record.teamId,
+      description,
+      remoteNoteSha256: sha256(remoteNote),
+      updatedAt: now,
+    });
+    return { description, attachments: saved };
+  }
+
+  /**
+   * Local rendering is a convenience over the live Teambition note. A new
+   * record is used only while the exact remote note still matches; a legacy
+   * record must at least equal the visible remote text. Otherwise the remote
+   * note wins, including after a manual edit or when it was cleared.
+   */
+  private descriptionForView(
+    local: TeambitionLocalDescription | null,
+    remoteNote: string,
+  ): string {
+    if (!local) return remoteNote;
+    if (local.remoteNoteSha256 !== undefined) {
+      return sha256(remoteNote) === local.remoteNoteSha256
+        ? local.description
+        : remoteNote;
+    }
+    return local.description === stripMemhubMarker(remoteNote)
+      ? local.description
+      : remoteNote;
+  }
+
+  /**
+   * Publishes the images of a create or update as attachments of one
+   * Teambition comment on the task. The task note keeps its placeholders,
+   * so nothing claims the images are embedded in the description. Only the
+   * images of this request are uploaded; files stored earlier for the task
+   * are never read or sent.
+   */
+  private async uploadRemoteAttachments(
+    access: TeambitionAuthorizedAccess,
+    record: TeambitionBindingRecord,
+    request: TeambitionIssueRequest,
+    local: { attachments: TeambitionAttachmentRecord[] },
+    receipt: TeambitionOperationReceipt,
+    write: TeambitionWriteService,
+    writeStarted: () => void,
+  ): Promise<TeambitionAttachmentRecord[]> {
+    if (!local.attachments.length) return [];
+    if (!this.config.attachmentWriteEnabled) return this.store.getAttachments(record.taskId);
+    const fileTokens = await this.uploadCommentFiles(
+      access,
+      write,
+      record,
+      request,
+      local.attachments,
+    );
+    const marker = receipt.marker ?? this.markerFor(receipt);
+    const names = local.attachments.map((item) => item.name);
+    const content = [
+      `Memhub 任务图片附件（${names.length}）`,
+      ...names.map((name, index) => `${index + 1}. ${name}`),
+      '',
+      marker,
+    ].join('\n');
+    const found = await this.postComment(write, {
+      taskId: record.externalId,
+      content,
+      marker,
+      fileTokens,
+      beforeWrite: () => {
+        access.assertGrantUnchanged();
+        this.markAttachmentRecords(record.taskId, local.attachments, {
+          state: 'indeterminate',
+          reason: ATTACHMENT_INDETERMINATE,
+        });
+        writeStarted();
+      },
+      onRejected: (code) => {
+        this.markAttachmentRecords(record.taskId, local.attachments, {
+          state: 'disabled',
+          reason: code === 'TB_ATTACHMENT_WRITE_UNSUPPORTED' ? code : ATTACHMENT_NOT_APPLIED,
+        });
+      },
+      unconfirmed: () =>
+        new PanelTeambitionError(ATTACHMENT_INDETERMINATE, 409, 'request_failed', {
+          reconciliation: 'not_found',
+        }),
+      refused: () =>
+        new PanelTeambitionError(ATTACHMENT_INDETERMINATE, 409, 'request_failed', {
+          reason: 'comment_not_found_after_write',
+        }),
+    });
+    this.settleAttachmentRecords(
+      record,
+      receipt,
+      await this.commentWithFiles(write, found),
+      local.attachments,
+    );
+    return this.store.getAttachments(record.taskId);
+  }
+
+  private acceptanceSummary(input: {
+    taskId: string;
+    agentId: string;
+    acceptance: TeambitionAcceptanceItem[];
+    evidence: string;
+    marker: string;
+  }): string {
+    const lines = [
+      'Memhub Agent 验收通过',
+      `Agent: ${input.agentId}`,
+      `验收项: ${input.acceptance.filter((item) => item.done).length}/${input.acceptance.length}`,
+      `证据: sha256:${sha256(input.evidence).slice(0, 16)}`,
+      `任务: ${input.taskId}`,
+    ];
+    if (this.config.publicBaseUrl) {
+      lines.push(
+        `详情: ${this.config.publicBaseUrl}/#/workbench?task_id=${encodeURIComponent(input.taskId)}`,
+      );
+    }
+    lines.push(input.marker);
+    return lines.join('\n').slice(0, MAX_SUMMARY_LENGTH);
+  }
+
+  private requireWrite(access: TeambitionAuthorizedAccess): void {
+    if (!this.config.writeEnabled) {
+      throw new PanelTeambitionError('TB_WRITE_DISABLED', 503);
+    }
+    // A read-only personal grant is refused before anything is sent, so the
+    // receipt records a definite failure instead of an unknown outcome.
+    if (!access.write) {
+      throw new PanelTeambitionError('TB_WRITE_REAUTH_REQUIRED', 403);
+    }
+  }
+
+  /**
+   * Uploads the images of this request and returns their tokens in request
+   * order. A failure stops at the first image and no comment is sent, so no
+   * file can be attached anymore. A refusal is definite and reported as not
+   * applied; an upload Teambition did not confirm stays indeterminate so a
+   * retry can reconcile it. The personal grant is checked before every
+   * credential request, so a multi-image batch never continues under an
+   * authorization that changed midway.
+   */
+  private async uploadCommentFiles(
+    access: TeambitionAuthorizedAccess,
+    write: TeambitionWriteService,
+    record: TeambitionBindingRecord,
+    request: TeambitionIssueRequest,
+    local: TeambitionAttachmentRecord[],
+  ): Promise<string[]> {
+    if (!this.config.attachmentWriteEnabled) {
+      // Only an enabled deployment may ask Teambition for an upload credential.
+      throw new PanelTeambitionError('TB_ATTACHMENT_WRITE_DISABLED', 503);
+    }
+    const fileTokens: string[] = [];
+    for (const [position, saved] of local.entries()) {
+      const image = request.images![position]!;
+      try {
+        access.assertGrantUnchanged();
+      } catch (error) {
+        // Stopped before any further credential or comment: nothing of this
+        // batch can still be attached.
+        this.markAttachmentRecords(record.taskId, local, {
+          state: 'disabled',
+          reason: ATTACHMENT_NOT_APPLIED,
+        });
+        throw error;
+      }
+      let failure: PanelTeambitionError | undefined;
+      try {
+        const token = (
+          await write.uploadAttachment({
+            taskId: record.externalId,
+            name: image.name,
+            dataBase64: image.dataBase64,
+            mimeType: image.mimeType,
+          })
+        ).fileToken;
+        if (token) {
+          fileTokens.push(token);
+          continue;
+        }
+        failure = uploadUnconfirmed('upload_token_missing');
+      } catch (error) {
+        failure =
+          error instanceof PanelTeambitionError ? error : uploadUnconfirmed('TB_WRITE_FAILED');
+      }
+      const code = failure.code;
+      const indeterminate = UPLOAD_INDETERMINATE.has(code);
+      const detail = safeDiagnostic(failure);
+      this.markAttachmentRecords(record.taskId, local, {
+        state: indeterminate ? 'indeterminate' : 'disabled',
+        reason: indeterminate
+          ? ATTACHMENT_INDETERMINATE
+          : UPLOAD_PASSTHROUGH.has(code) || DEFINITE_UPLOAD_REJECTION.has(code)
+            ? code
+            : ATTACHMENT_NOT_APPLIED,
+        ...(detail === undefined ? {} : { detail }),
+      });
+      if (UPLOAD_PASSTHROUGH.has(code)) throw failure;
+      throw new PanelTeambitionError(
+        indeterminate ? ATTACHMENT_INDETERMINATE : ATTACHMENT_NOT_APPLIED,
+        409,
+        'request_failed',
+        {
+          task_id: record.taskId,
+          cause: code,
+          ...(detail === undefined ? {} : { detail }),
+          attachments: local.map((item, index) => ({
+            name: item.name,
+            state:
+              index < position
+                ? 'not_attached'
+                : index === position && indeterminate
+                  ? 'indeterminate'
+                  : 'not_uploaded',
+            ...(index === position
+              ? { reason: code, ...(detail === undefined ? {} : { detail }) }
+              : {}),
+          })),
+        },
+      );
+    }
+    return fileTokens;
+  }
+
+  /** Applies a state patch to the given attachment records in the store. */
+  private markAttachmentRecords(
+    taskId: string,
+    records: TeambitionAttachmentRecord[],
+    patch: { state: TeambitionAttachmentRecord['state']; reason: string; detail?: string },
+  ): void {
+    const ids = new Set(records.map((item) => item.localFileId));
+    const now = new Date(this.now()).toISOString();
+    this.store.saveAttachments(
+      taskId,
+      this.store
+        .getAttachments(taskId)
+        .map((item) =>
+          ids.has(item.localFileId)
+            ? { ...item, ...patch, detail: patch.detail, updatedAt: now }
+            : item,
+        ),
+    );
+  }
+
+  /**
+   * Posts one comment and returns its read-back row. A lost response is
+   * reconciled by the marker instead of being sent again. A refusal is
+   * definite; `onRejected` hears of it before the error propagates.
+   */
+  private async postComment(
+    write: TeambitionWriteService,
+    input: {
+      taskId: string;
+      content: string;
+      marker: string;
+      fileTokens?: string[];
+      expectedUpdated?: string;
+      beforeWrite: () => void;
+      onRejected?: (code: string) => void;
+      unconfirmed: () => PanelTeambitionError;
+      refused: () => PanelTeambitionError;
+    },
+  ): Promise<TeambitionCommentView> {
+    let commentId: string | undefined;
+    try {
+      input.beforeWrite();
+      const result = await write.commentTask({
+        taskId: input.taskId,
+        content: input.content,
+        ...(input.fileTokens?.length ? { fileTokens: input.fileTokens } : {}),
+        ...(input.expectedUpdated ? { expectedUpdated: input.expectedUpdated } : {}),
+      });
+      commentId = result.commentId;
+    } catch (error) {
+      if (isIndeterminate(error)) {
+        const comments = await this.readCommentsOrFail(write, input.taskId);
+        const found = comments.find((comment) => comment.content.includes(input.marker));
+        if (!found) throw input.unconfirmed();
+        return found;
+      }
+      input.onRejected?.(error instanceof PanelTeambitionError ? error.code : 'TB_WRITE_FAILED');
+      throw error;
+    }
+    const comments = await this.readCommentsOrFail(write, input.taskId);
+    const found =
+      comments.find((comment) => comment.id === commentId) ??
+      comments.find((comment) => comment.content.includes(input.marker));
+    if (!found) throw input.refused();
+    return found;
+  }
+
+  /**
+   * The comment with the metadata of the files it carries. The live feed
+   * lists comment files as bare ids, so the metadata is read for this one
+   * comment only, never for every historical comment of the task. A failed
+   * read keeps the files as listed without metadata: the images stay
+   * unverified and can be reconciled again, while the comment itself still
+   * displays.
+   */
+  private async commentWithFiles(
+    write: TeambitionWriteService,
+    found: TeambitionCommentView,
+  ): Promise<TeambitionCommentView> {
+    // The live envelope lists bare ids and carries no inline file objects,
+    // so an empty `files` next to `fileIds` still needs the query.
+    if (!found.fileIds?.length) return found;
+    try {
+      return {
+        ...found,
+        files: [
+          ...(found.files ?? []),
+          ...(await write.readCommentFiles(found.taskId, found.id, found.fileIds)),
+        ],
+      };
+    } catch {
+      return found;
+    }
+  }
+
+  /**
+   * Matches every image of this operation against the files Teambition
+   * reports on the comment that carries them. A file confirms at most one
+   * image, so a file id listed twice or a missing file leaves the remaining
+   * images unconfirmed. Missing or unreliable file metadata is never read as
+   * "not applied": those images stay indeterminate and can be reconciled
+   * again. Each match keeps the reliable file id.
+   */
+  private settleAttachmentRecords(
+    record: TeambitionBindingRecord,
+    receipt: TeambitionOperationReceipt,
+    found: TeambitionCommentView,
+    records: TeambitionAttachmentRecord[],
+  ): void {
+    const files = found.files;
+    const usedIndexes = new Set<number>();
+    const usedIds = new Set<string>();
+    const now = new Date(this.now()).toISOString();
+    const updates = new Map<string, TeambitionAttachmentRecord>();
+    for (const saved of records) {
+      if (saved.operationKey !== receipt.key) continue;
+      if (!files) {
+        updates.set(saved.localFileId, {
+          ...saved,
+          state: 'indeterminate',
+          reason: ATTACHMENT_UNVERIFIED,
+          updatedAt: now,
+        });
+        continue;
+      }
+      let index = -1;
+      for (const [fileIndex, file] of files.entries()) {
+        if (!file.id || usedIndexes.has(fileIndex) || usedIds.has(file.id)) continue;
+        if (file.name !== saved.name) continue;
+        if (file.size !== undefined && saved.size !== undefined && file.size !== saved.size) continue;
+        index = fileIndex;
+        break;
+      }
+      if (index < 0) {
+        updates.set(saved.localFileId, {
+          ...saved,
+          state: 'indeterminate',
+          reason: ATTACHMENT_UNVERIFIED,
+          updatedAt: now,
+        });
+        continue;
+      }
+      const file = files[index]!;
+      usedIndexes.add(index);
+      usedIds.add(file.id);
+      updates.set(saved.localFileId, {
+        ...saved,
+        state: 'applied',
+        reason: undefined,
+        attachmentId: file.id,
+        commentId: found.id,
+        updatedAt: now,
+      });
+    }
+    this.store.saveAttachments(
+      record.taskId,
+      this.store
+        .getAttachments(record.taskId)
+        .map((item) => updates.get(item.localFileId) ?? item),
+    );
+  }
+
+  /**
+   * Confirms, on a retry, the comment that carries this operation's images.
+   * Nothing is uploaded or posted again. Images still waiting for their
+   * comment become "not applied" once the comment never appeared; images
+   * whose comment may have been posted stay unconfirmed until a read-back
+   * shows it.
+   */
+  private async reconcileAttachmentComment(
+    access: TeambitionAuthorizedAccess,
+    record: TeambitionBindingRecord,
+    receipt: TeambitionOperationReceipt,
+  ): Promise<void> {
+    if (!receipt.intent?.attachments?.length) return;
+    const pending = this.store
+      .getAttachments(record.taskId)
+      .filter((item) => item.operationKey === receipt.key && item.state === 'indeterminate');
+    if (!pending.length) return;
+    const write = this.writeFactory(access.callReadTool);
+    let comments: TeambitionCommentView[];
+    try {
+      comments = await write.readComments(record.externalId);
+    } catch (error) {
+      const unsupported =
+        error instanceof PanelTeambitionError && error.code === 'TB_RECONCILIATION_UNSUPPORTED';
+      throw new PanelTeambitionError(ATTACHMENT_INDETERMINATE, 409, 'request_failed', {
+        reconciliation: unsupported ? 'unsupported' : 'not_found',
+      });
+    }
+    access.assertGrantUnchanged();
+    const marker = receipt.marker ?? this.markerFor(receipt);
+    const found = comments.find((comment) => comment.content.includes(marker));
+    if (!found) {
+      this.markAttachmentRecords(
+        record.taskId,
+        pending.filter((item) => item.reason === ATTACHMENT_PENDING),
+        { state: 'disabled', reason: ATTACHMENT_NOT_APPLIED },
+      );
+      return;
+    }
+    this.settleAttachmentRecords(
+      record,
+      receipt,
+      await this.commentWithFiles(write, found),
+      pending,
+    );
+  }
+
+  private digest(request: TeambitionIssueRequest): string {
+    return createHash('sha256')
+      .update(
+        JSON.stringify(
+          canonical({
+            operation: request.operation,
+            taskId: request.taskId,
+            projectId: request.projectId,
+            externalId: request.externalId,
+            updated: request.updated,
+            expectedRevision: request.expectedRevision,
+            title: request.title,
+            description: request.description,
+            body: request.body,
+            issue: request.issue,
+            images: request.images?.map((image) => ({
+              name: image.name,
+              sha256: image.sha256,
+            })),
+            descriptionParts: request.descriptionParts,
+            pageSize: request.pageSize,
+            pageToken: request.pageToken,
+            all: request.all,
+          }),
+        ),
+      )
+      .digest('hex');
+  }
+
+  private async readCommentsOrFail(write: TeambitionWriteService, taskId: string) {
+    try {
+      return await write.readComments(taskId);
+    } catch (error) {
+      if (
+        error instanceof PanelTeambitionError &&
+        error.code === 'TB_RECONCILIATION_UNSUPPORTED'
+      ) {
+        throw new PanelTeambitionError('TB_RECONCILIATION_UNSUPPORTED', 409, 'request_failed', {
+          reconciliation: 'unsupported',
+        });
+      }
+      throw new PanelTeambitionError('TB_WRITE_INDETERMINATE', 409, 'request_failed', {
+        reconciliation: 'not_found',
+      });
+    }
+  }
+
+  private async withTaskLock<T>(taskId: string, fn: () => Promise<T>): Promise<T> {
+    if (!taskId) return fn();
+    const previous = this.locks.get(taskId) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const chained = previous.then(() => current);
+    this.locks.set(taskId, chained);
+    await previous;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.locks.get(taskId) === chained) this.locks.delete(taskId);
+    }
+  }
+}
+
+function mergeAcceptance(
+  existing: TeambitionAcceptanceItem[],
+  incoming: TeambitionAcceptanceItem[],
+): TeambitionAcceptanceItem[] {
+  const merged = existing.map((item) => ({ ...item }));
+  for (const item of incoming) {
+    const index = merged.findIndex((candidate) => candidate.text === item.text);
+    if (index >= 0) {
+      // Existing items cannot be removed, renamed or marked undone.
+      if (merged[index]!.done && !item.done) {
+        throw new PanelTeambitionError('TB_ACCEPTANCE_INCOMPLETE', 409);
+      }
+      merged[index] = { text: item.text, done: item.done };
+    } else {
+      merged.push({ text: item.text, done: item.done });
+    }
+  }
+  return merged;
+}
+
+/** Native issue list filters applied to the Teambition view after mapping. */
+function matchesListFilter(
+  view: TeambitionIssueView,
+  filter: TeambitionIssueListFilter | undefined,
+): boolean {
+  if (!filter) return true;
+  if (filter.query !== undefined) {
+    const needle = filter.query.toLowerCase();
+    const haystack = `${view.title}\n${view.description}`.toLowerCase();
+    if (!haystack.includes(needle)) return false;
+  }
+  if (filter.state !== undefined && filter.state !== 'all') {
+    const closed = CLOSED_STAGES.has(view.issue.stage);
+    if (filter.state === 'open' ? closed : !closed) return false;
+  }
+  if (filter.stage !== undefined && view.issue.stage !== filter.stage) return false;
+  if (filter.triage !== undefined && view.issue.triage !== filter.triage) return false;
+  if (filter.label !== undefined && !view.issue.labels.includes(filter.label)) return false;
+  if (filter.parentId !== undefined && view.issue.parent_id !== filter.parentId) return false;
+  if (filter.ready === true && !view.ready) return false;
+  return true;
+}
+
+function canonical(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonical);
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(
+      Object.entries(value as Record<string, unknown>)
+        .filter(([, item]) => item !== undefined)
+        .sort(([left], [right]) => left.localeCompare(right))
+        .map(([key, item]) => [key, canonical(item)]),
+    );
+  }
+  return value;
+}
+
+function sha256(value: string): string {
+  return createHash('sha256').update(value).digest('hex');
+}
+
+function isIndeterminate(error: unknown): boolean {
+  return (
+    error instanceof PanelTeambitionError &&
+    [
+      'TB_WRITE_INDETERMINATE',
+      'TB_UPSTREAM_UNAVAILABLE',
+      'TB_MCP_UPSTREAM_ERROR',
+      'TB_MCP_INVALID_RESPONSE',
+    ].includes(error.code)
+  );
+}
+
+/** An upload step whose result Teambition did not confirm in a recognizable way. */
+function uploadUnconfirmed(reason: string): PanelTeambitionError {
+  return new PanelTeambitionError(ATTACHMENT_INDETERMINATE, 409, 'request_failed', { reason });
+}
+
+/** The transport's own reason code, kept only when it is a plain identifier. */
+function safeDiagnostic(error: PanelTeambitionError): string | undefined {
+  const reason = error.details?.reason;
+  return typeof reason === 'string' && SAFE_DIAGNOSTIC.test(reason) ? reason : undefined;
+}

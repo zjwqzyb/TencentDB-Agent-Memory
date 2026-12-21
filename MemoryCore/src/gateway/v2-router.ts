@@ -15,6 +15,11 @@
  */
 
 import { createHash, randomUUID } from "node:crypto";
+import { normalizeMemoryMetadata, readProvenance, sourceMessageIds } from "../core/provenance/contract.js";
+import { z } from "zod";
+import { createPublicationRepository, type PublicationSnapshot } from "../core/profile/publication.js";
+import { publicationStorageView } from "../core/profile/publication-view.js";
+import { unavailableInjectionDecision } from "../core/profile/injection-policy.js";
 import type http from "node:http";
 import { classifyError } from "./error-handler.js";
 import type { IMemoryStore, L0Record, ProfileSyncRecord } from "../core/store/types.js";
@@ -92,6 +97,9 @@ import {
   type AgentData,
   type TaskData,
 } from "./v2-schemas.js";
+import { parseSceneBlock } from "../core/scene/scene-format.js";
+import { parsePersonaDocument } from "../core/persona/persona-format.js";
+import { readProfileProvenance } from "../core/scene/provenance-storage.js";
 import { stripSceneNavigation } from "../core/scene/scene-navigation.js";
 import { buildProfileIsolationScope, buildProfileStableId, DEFAULT_PROFILE_SCOPE } from "../core/profile/profile-scope.js";
 
@@ -220,6 +228,8 @@ async function recordAudit(
 // ============================
 
 export interface V2RouterDeps {
+  /** One pinned published release for this HTTP request. */
+  publicationSnapshot?: PublicationSnapshot;
   /** Get the default IMemoryStore (standalone fallback). */
   getStore: () => IMemoryStore | undefined;
   /** Get the default EmbeddingService (standalone fallback). */
@@ -629,6 +639,15 @@ export async function handleV2Route(
       requestIsolationMissing: undefined,
     };
 
+    if (/^\/v[23]\/(?:scenario|core)\//.test(pathname) && resolved.store?.readProfilePublication && resolved.store.compareAndSwapProfilePublication) {
+      const repository = createPublicationRepository({ dataDir: "", store: resolved.store, isolation: depsWithIsolation.requestIsolation });
+      depsWithIsolation.publicationSnapshot = await repository.readSnapshot();
+      if (depsWithIsolation.publicationSnapshot && /\/(?:write|rm)$/.test(pathname)) {
+        sendJson(res, 409, errorEnvelope(409, "Use the versioned memory-publication API to revise published profiles", requestId));
+        return true;
+      }
+    }
+
     const handlerStart = Date.now();
     const envelope = handler
       ? await handler(body, auth, requestId, depsWithIsolation)
@@ -736,7 +755,9 @@ async function handleConversationAdd(body: unknown, auth: V2AuthContext, request
       role: msg.role,
       messageText: msg.content,
       recordedAt: new Date(recordedAtMs).toISOString(),
-      timestamp: msg.timestamp ? new Date(msg.timestamp).getTime() : recordedAtMs,
+      timestamp: msg.event_time !== undefined
+        ? (msg.event_time ? new Date(msg.event_time).getTime() : 0)
+        : (msg.timestamp ? new Date(msg.timestamp).getTime() : 0),
     };
     acceptedIds.push(id);
     acceptedRecords.push(record);
@@ -798,6 +819,7 @@ async function handleConversationAdd(body: unknown, auth: V2AuthContext, request
             content: record.messageText,
             recordedAt: record.recordedAt,
             timestamp: record.timestamp,
+            event_time: record.timestamp > 0 ? new Date(record.timestamp).toISOString() : null,
           }));
           linesByRecordKey.set(recordKey, lines);
         }
@@ -860,6 +882,8 @@ async function handleConversationQuery(body: unknown, _auth: V2AuthContext, requ
       role: r.role as ConversationItem["role"],
       content: r.message_text,
       timestamp: r.recorded_at,
+      recorded_at: r.recorded_at,
+      event_time: r.timestamp > 0 ? new Date(r.timestamp).toISOString() : null,
     }));
 
     return successEnvelope<ConversationQueryData>({ messages, total: result.total }, requestId);
@@ -887,6 +911,8 @@ async function handleConversationQuery(body: unknown, _auth: V2AuthContext, requ
     role: r.role as ConversationItem["role"],
     content: r.message_text,
     timestamp: r.recorded_at,
+      recorded_at: r.recorded_at,
+      event_time: r.timestamp > 0 ? new Date(r.timestamp).toISOString() : null,
   }));
 
   return successEnvelope<ConversationQueryData>({ messages, total }, requestId);
@@ -991,7 +1017,9 @@ async function handleConversationSearch(body: unknown, auth: V2AuthContext, requ
   }
 
   const messages: ConversationSearchHit[] = result.results.map((r) => ({
-    id: r.id, role: r.role as ConversationSearchHit["role"], content: r.content, timestamp: r.recorded_at, score: r.score,
+    id: r.id, role: r.role as ConversationSearchHit["role"], content: r.content, timestamp: r.recorded_at,
+    team_id: r.team_id, user_id: r.user_id, agent_id: r.agent_id, session_id: r.session_id, task_id: r.task_id,
+    recorded_at: r.recorded_at, event_time: r.event_time ?? null, score: r.score,
   }));
 
   return successEnvelope<ConversationSearchData>({ messages }, requestId);
@@ -1062,7 +1090,8 @@ async function handleAtomicUpdate(body: unknown, _auth: V2AuthContext, requestId
   if (!store) return errorEnvelope(503, "Store not available", requestId);
 
   // Read existing record by primary key
-  const existing = await store.queryL1Records({ recordIds: [id] });
+  const existing = await store.queryL1Records({ recordIds: [id], teamId: deps.requestIsolation?.teamId,
+    userId: deps.requestIsolation?.userId, agentId: deps.requestIsolation?.agentId, taskId: deps.requestIsolation?.taskId });
   if (!existing || existing.length === 0) {
     return errorEnvelope(404, `Atomic note not found: ${id}`, requestId);
   }
@@ -1075,11 +1104,17 @@ async function handleAtomicUpdate(body: unknown, _auth: V2AuthContext, requestId
   // re-derive them. If the caller supplied an isolation triple that does NOT
   // match the existing row, we treat it as a permission denial.
   const iso = deps.requestIsolation;
+  if (iso?.teamId && record.team_id !== iso.teamId) {
+    return errorEnvelope(403, `Atomic note ${id} belongs to a different team`, requestId);
+  }
   if (iso?.userId && record.user_id && record.user_id !== iso.userId) {
     return errorEnvelope(403, `Atomic note ${id} belongs to a different user`, requestId);
   }
   if (iso?.agentId && record.agent_id && record.agent_id !== iso.agentId) {
     return errorEnvelope(403, `Atomic note ${id} belongs to a different agent`, requestId);
+  }
+  if (iso?.taskId && record.task_id !== iso.taskId) {
+    return errorEnvelope(403, `Atomic note ${id} belongs to a different task`, requestId);
   }
   const updatedVersion = (record.version ?? 0) + 1;
   const updated: MemoryRecord = {
@@ -1088,8 +1123,8 @@ async function handleAtomicUpdate(body: unknown, _auth: V2AuthContext, requestId
     type: record.type as any,
     priority: record.priority ?? 50,
     scene_name: background !== undefined ? background : (record.scene_name ?? ""),
-    source_message_ids: [],
-    metadata: parseMetadataJson(record.metadata_json),
+    source_message_ids: sourceMessageIds(parseMetadataJson(record.metadata_json)),
+    metadata: normalizeMemoryMetadata(record.metadata_json, content),
     timestamps: record.timestamp_str ? [record.timestamp_str] : [],
     createdAt: record.created_time,
     updatedAt: now,
@@ -1150,6 +1185,8 @@ async function handleAtomicQuery(body: unknown, _auth: V2AuthContext, requestId:
       agent_id: r.agent_id,
       task_id: r.task_id,
       created_at: r.created_time, updated_at: r.updated_time,
+      source_message_ids: sourceMessageIds(parseMetadataJson(r.metadata_json)),
+      provenance: readProvenance(parseMetadataJson(r.metadata_json), r.content),
     }));
     return successEnvelope<AtomicQueryData>({ items, total: result.total }, requestId);
   }
@@ -1175,6 +1212,8 @@ async function handleAtomicQuery(body: unknown, _auth: V2AuthContext, requestId:
     agent_id: r.agent_id,
     task_id: r.task_id,
     created_at: r.created_time, updated_at: r.updated_time,
+      source_message_ids: sourceMessageIds(parseMetadataJson(r.metadata_json)),
+      provenance: readProvenance(parseMetadataJson(r.metadata_json), r.content),
   }));
 
   return successEnvelope<AtomicQueryData>({ items, total }, requestId);
@@ -1285,6 +1324,7 @@ async function handleAtomicSearch(body: unknown, auth: V2AuthContext, requestId:
     agent_id: r.agent_id,
     task_id: r.task_id,
     created_at: r.created_at, updated_at: r.updated_at, score: r.score,
+    source_message_ids: r.source_message_ids, provenance: r.provenance,
   }));
 
   return successEnvelope<AtomicSearchData>({ items }, requestId);
@@ -1557,7 +1597,11 @@ function buildIsolationStoragePrefix(isolation: RequestIsolation): string {
   return `profiles/${encodeURIComponent(buildIsolationScope(isolation))}/`;
 }
 
-function scopedProfileStorage(storage: StorageAdapter, isolation?: RequestIsolation): StorageAdapter {
+function scopedProfileStorage(storage: StorageAdapter, isolation?: RequestIsolation, snapshot?: PublicationSnapshot): StorageAdapter {
+  if (snapshot) {
+    const base = scopedProfileStorage(storage, isolation);
+    return publicationStorageView(base, snapshot, isolation);
+  }
   // Direct unit callers may not go through handleV2Route and therefore do not
   // have requestIsolation attached. Keep that legacy path at root; real HTTP
   // requests always resolve to either explicit ids or the `default` bucket.
@@ -1780,7 +1824,7 @@ async function handleScenarioLs(body: unknown, _auth: V2AuthContext, requestId: 
 
   const baseStorage = deps.getStorage();
   if (!baseStorage) return errorEnvelope(503, "Storage not available", requestId);
-  const storage = scopedProfileStorage(baseStorage, deps.requestIsolation);
+  const storage = scopedProfileStorage(baseStorage, deps.requestIsolation, deps.publicationSnapshot);
 
   const prefix = path_prefix
     ? `${StoragePaths.sceneBlocksDir}${path_prefix}`
@@ -1805,7 +1849,7 @@ async function handleScenarioLs(body: unknown, _auth: V2AuthContext, requestId: 
       ? e.key.slice(StoragePaths.sceneBlocksDir.length)
       : e.key;
   });
-  const versionMap = await getProfileVersionBatch(deps.getStore(), "l2", l2Filenames, deps.requestIsolation);
+  const versionMap = deps.publicationSnapshot ? new Map<string, number>() : await getProfileVersionBatch(deps.getStore(), "l2", l2Filenames, deps.requestIsolation);
 
   const entries: ScenarioEntry[] = allEntries.map((e) => {
     const externalPath = e.key.startsWith(StoragePaths.sceneBlocksDir)
@@ -1817,7 +1861,8 @@ async function handleScenarioLs(body: unknown, _auth: V2AuthContext, requestId: 
     return {
       path: displayPath,
       summary: indexEntry?.summary || undefined,
-      version: e.isDirectory ? 0 : (versionMap.get(externalPath) ?? 0),
+      version: deps.publicationSnapshot ? undefined : e.isDirectory ? 0 : (versionMap.get(externalPath) ?? 0),
+      ...(deps.publicationSnapshot ? { publication_release_id: deps.publicationSnapshot.release_id } : {}),
       team_id: deps.requestIsolation?.teamId,
       agent_id: deps.requestIsolation?.agentId,
       created_at: indexEntry?.created || fallbackTime,
@@ -1832,6 +1877,8 @@ async function handleScenarioCount(body: unknown, _auth: V2AuthContext, requestI
   const parsed = scenarioCountRequestSchema.safeParse(body);
   if (!parsed.success) return errorEnvelope(400, formatZodError(parsed.error), requestId);
   const { path_prefix } = parsed.data;
+  if (deps.publicationSnapshot) return successEnvelope<CountData>({ total: deps.publicationSnapshot.index
+    .filter((entry) => !path_prefix || entry.filename.startsWith(path_prefix)).length }, requestId);
 
   const store = deps.getStore();
   if (typeof store?.countProfiles === "function") {
@@ -1847,7 +1894,7 @@ async function handleScenarioCount(body: unknown, _auth: V2AuthContext, requestI
 
   const baseStorage = deps.getStorage();
   if (!baseStorage) return errorEnvelope(503, "Storage not available", requestId);
-  const storage = scopedProfileStorage(baseStorage, deps.requestIsolation);
+  const storage = scopedProfileStorage(baseStorage, deps.requestIsolation, deps.publicationSnapshot);
   const prefix = path_prefix
     ? `${StoragePaths.sceneBlocksDir}${path_prefix}`
     : StoragePaths.sceneBlocksDir;
@@ -1863,7 +1910,7 @@ async function handleScenarioRead(body: unknown, _auth: V2AuthContext, requestId
 
   const baseStorage = deps.getStorage();
   if (!baseStorage) return errorEnvelope(503, "Storage not available", requestId);
-  const storage = scopedProfileStorage(baseStorage, deps.requestIsolation);
+  const storage = scopedProfileStorage(baseStorage, deps.requestIsolation, deps.publicationSnapshot);
 
   const key = `${StoragePaths.sceneBlocksDir}${path}`;
   const content = await storage.readFile(key);
@@ -1913,7 +1960,9 @@ async function handleScenarioRead(body: unknown, _auth: V2AuthContext, requestId
 
   return successEnvelope<ScenarioFile>({
     path, content,
-    version: await getProfileVersion(deps.getStore(), "l2", path, deps.requestIsolation),
+    provenance: await readProfileProvenance("", storage, "l2", path, parseSceneBlock(content, path).content, deps.requestIsolation),
+    version: deps.publicationSnapshot ? undefined : await getProfileVersion(deps.getStore(), "l2", path, deps.requestIsolation),
+    ...(deps.publicationSnapshot ? { publication_release_id: deps.publicationSnapshot.release_id } : {}),
     team_id: deps.requestIsolation?.teamId,
     agent_id: deps.requestIsolation?.agentId,
     created_at: createdAt,
@@ -1928,7 +1977,7 @@ async function handleScenarioWrite(body: unknown, _auth: V2AuthContext, requestI
 
   const baseStorage = deps.getStorage();
   if (!baseStorage) return errorEnvelope(503, "Storage not available", requestId);
-  const storage = scopedProfileStorage(baseStorage, deps.requestIsolation);
+  const storage = scopedProfileStorage(baseStorage, deps.requestIsolation, deps.publicationSnapshot);
 
   const key = `${StoragePaths.sceneBlocksDir}${path}`;
 
@@ -2000,7 +2049,7 @@ async function handleScenarioRm(body: unknown, _auth: V2AuthContext, requestId: 
 
   const baseStorage = deps.getStorage();
   if (!baseStorage) return errorEnvelope(503, "Storage not available", requestId);
-  const storage = scopedProfileStorage(baseStorage, deps.requestIsolation);
+  const storage = scopedProfileStorage(baseStorage, deps.requestIsolation, deps.publicationSnapshot);
 
   const key = `${StoragePaths.sceneBlocksDir}${path}`;
   // Collect filenames to delete from VDB (single file or all files under a directory)
@@ -2041,13 +2090,25 @@ async function handleScenarioRm(body: unknown, _auth: V2AuthContext, requestId: 
 // L3 Core Handlers
 // ============================
 
-async function handleCoreRead(_body: unknown, _auth: V2AuthContext, requestId: string, deps: V2RouterDeps): Promise<ApiResponseEnvelope> {
+async function handleCoreRead(body: unknown, auth: V2AuthContext, requestId: string, deps: V2RouterDeps): Promise<ApiResponseEnvelope> {
+  const parsed = z.object({ purpose: z.enum(["review", "injection"]).optional() }).safeParse(body ?? {});
+  if (!parsed.success) return errorEnvelope(400, "Invalid core/read purpose", requestId);
   const baseStorage = deps.getStorage();
   if (!baseStorage) return errorEnvelope(503, "Storage not available", requestId);
-  const storage = scopedProfileStorage(baseStorage, deps.requestIsolation);
+  const storage = scopedProfileStorage(baseStorage, deps.requestIsolation, deps.publicationSnapshot);
 
   deps.logger.debug?.(`${TAG} [core/read] storage.type=${storage.type}, key="${StoragePaths.persona}"`);
   const content = await storage.readFile(StoragePaths.persona);
+  let injection = unavailableInjectionDecision(content);
+  if (deps.getMetadataService && deps.requestIsolation?.teamId && deps.requestIsolation.agentId) {
+    try {
+      const service = await deps.getMetadataService(auth.serviceId);
+      injection = await service.memoryInjection.decideForScope(deps.requestIsolation.teamId, deps.requestIsolation.agentId, content);
+    } catch {
+      // A failed policy lookup must never fall back to old allowed content.
+    }
+  }
+  const injectionRead = parsed.data.purpose === "injection";
   deps.logger.debug?.(`${TAG} [core/read] readFile result: ${content === null ? "null (not found)" : `${content.length} chars`}`);
 
   // File not found → return 200 with null content (not 404)
@@ -2056,6 +2117,8 @@ async function handleCoreRead(_body: unknown, _auth: V2AuthContext, requestId: s
       content: null as unknown as string,
       created_at: null as unknown as string,
       updated_at: null as unknown as string,
+      injection,
+      ...(deps.publicationSnapshot ? { publication_release_id: deps.publicationSnapshot.release_id } : {}),
     }, requestId);
   }
 
@@ -2063,8 +2126,12 @@ async function handleCoreRead(_body: unknown, _auth: V2AuthContext, requestId: s
   const now = new Date().toISOString();
 
   return successEnvelope<CoreFile>({
-    content,
-    version: await getProfileVersion(deps.getStore(), "l3", StoragePaths.persona, deps.requestIsolation),
+    content: (injectionRead ? (injection.allowed ? stripSceneNavigation(content).trim() : null) : content) as unknown as string,
+    injection,
+    provenance: await readProfileProvenance("", storage, "l3", StoragePaths.persona,
+      parsePersonaDocument(stripSceneNavigation(content)).content.trim(), deps.requestIsolation),
+    version: deps.publicationSnapshot ? undefined : await getProfileVersion(deps.getStore(), "l3", StoragePaths.persona, deps.requestIsolation),
+    ...(deps.publicationSnapshot ? { publication_release_id: deps.publicationSnapshot.release_id } : {}),
     team_id: deps.requestIsolation?.teamId,
     agent_id: deps.requestIsolation?.agentId,
     created_at: stat ? new Date(stat.createdAt).toISOString() : now,
@@ -2075,6 +2142,7 @@ async function handleCoreRead(_body: unknown, _auth: V2AuthContext, requestId: s
 async function handleCoreCount(body: unknown, _auth: V2AuthContext, requestId: string, deps: V2RouterDeps): Promise<ApiResponseEnvelope> {
   const parsed = coreCountRequestSchema.safeParse(body);
   if (!parsed.success) return errorEnvelope(400, formatZodError(parsed.error), requestId);
+  if (deps.publicationSnapshot) return successEnvelope<CountData>({ total: deps.publicationSnapshot.documents["persona.md"] ? 1 : 0 }, requestId);
   const store = deps.getStore();
   if (typeof store?.countProfiles === "function") {
     const total = await store.countProfiles({
@@ -2088,7 +2156,7 @@ async function handleCoreCount(body: unknown, _auth: V2AuthContext, requestId: s
 
   const baseStorage = deps.getStorage();
   if (!baseStorage) return errorEnvelope(503, "Storage not available", requestId);
-  const storage = scopedProfileStorage(baseStorage, deps.requestIsolation);
+  const storage = scopedProfileStorage(baseStorage, deps.requestIsolation, deps.publicationSnapshot);
   const content = await storage.readFile(StoragePaths.persona);
   return successEnvelope<CountData>({ total: content ? 1 : 0 }, requestId);
 }
@@ -2100,7 +2168,7 @@ async function handleCoreWrite(body: unknown, _auth: V2AuthContext, requestId: s
 
   const baseStorage = deps.getStorage();
   if (!baseStorage) return errorEnvelope(503, "Storage not available", requestId);
-  const storage = scopedProfileStorage(baseStorage, deps.requestIsolation);
+  const storage = scopedProfileStorage(baseStorage, deps.requestIsolation, deps.publicationSnapshot);
 
   // Normalize before persistence: persona body must NOT contain Scene Navigation
   // (a derived section rebuilt from scene_index.json) or stray surrounding

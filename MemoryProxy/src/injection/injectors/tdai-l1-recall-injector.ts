@@ -7,6 +7,78 @@ import { extractUserQueryText } from "../../tdai/recorder.js";
 import type { CoreSkillConfig } from "../../types.js";
 import { getMetadataClient } from "../../meta/client.js";
 import { resolveFixedAssetCtxs } from "./tdai-fixed-asset.js";
+import { HISTORY_BOUNDARY, historyJson } from "../history.js";
+import type { TdaiL1Memory } from "../../tdai/types.js";
+
+type InjectionL1Memory = TdaiL1Memory & {
+  publication_status?: string;
+  publication_state?: string;
+  expires_at?: string | number | null;
+  valid_until?: string | number | null;
+  version?: number;
+  source_refs?: unknown[];
+  provenance?: { source_refs?: unknown[]; scope?: Record<string, unknown> };
+  scope?: Record<string, unknown>;
+};
+
+function statusOf(item: InjectionL1Memory): string | undefined {
+  const value = item.publication_status ?? item.publication_state;
+  return typeof value === "string" ? value.toLowerCase() : undefined;
+}
+
+function expiryOf(item: InjectionL1Memory): number | undefined {
+  for (const value of [item.expires_at, item.valid_until]) {
+    if (value === null || value === undefined || value === "") continue;
+    const ms = typeof value === "number" ? value : Date.parse(value);
+    if (Number.isFinite(ms)) return ms;
+  }
+  return undefined;
+}
+
+function refsOf(item: InjectionL1Memory): unknown[] {
+  return Array.isArray(item.source_refs) ? item.source_refs
+    : Array.isArray(item.provenance?.source_refs) ? item.provenance.source_refs : [];
+}
+
+function sourceKey(item: InjectionL1Memory): string {
+  return refsOf(item).map((ref) => {
+    if (typeof ref === "string") return ref;
+    if (!ref || typeof ref !== "object") return "";
+    const r = ref as Record<string, unknown>;
+    return `${String(r.layer ?? "")}:${String(r.id ?? "")}`;
+  }).filter(Boolean).sort().join("|");
+}
+
+function inScope(item: InjectionL1Memory, ctx: { teamId: string; agentId: string }): boolean {
+  const scopes = [item.scope, item.provenance?.scope].filter(Boolean) as Array<Record<string, unknown>>;
+  for (const scope of scopes) {
+    if (typeof scope.team_id === "string" && scope.team_id && scope.team_id !== ctx.teamId) return false;
+    if (typeof scope.agent_id === "string" && scope.agent_id && scope.agent_id !== ctx.agentId) return false;
+  }
+  return true;
+}
+
+function filterInjectionHits(items: TdaiL1Memory[], ctx: { teamId: string; agentId: string }): InjectionL1Memory[] {
+  const now = Date.now();
+  const eligible = items.map((item) => item as InjectionL1Memory).filter((item) => {
+    const status = statusOf(item);
+    if (status && !["published", "active", "current"].includes(status)) return false;
+    const expires = expiryOf(item);
+    return (expires === undefined || expires > now) && inScope(item, ctx);
+  });
+  const deduped = new Map<string, InjectionL1Memory>();
+  for (const item of eligible) {
+    const key = sourceKey(item) || `record:${item.id}`;
+    const prior = deduped.get(key);
+    if (!prior) { deduped.set(key, item); continue; }
+    const version = item.version ?? 0;
+    if (version > (prior.version ?? 0) || (version === (prior.version ?? 0)
+      && Date.parse(item.updatedAt ?? "") > Date.parse(prior.updatedAt ?? ""))) deduped.set(key, item);
+  }
+  return [...deduped.values()].sort((a, b) => (b.score ?? -Infinity) - (a.score ?? -Infinity)
+    || Date.parse(b.updatedAt ?? "") - Date.parse(a.updatedAt ?? "")
+    || (b.version ?? 0) - (a.version ?? 0));
+}
 
 /**
  * L1 召回（"自有 + 借入"跨 agent 合并 top-K）：
@@ -68,18 +140,25 @@ export class TdaiL1RecallInjector implements InjectionHook {
     // 并发对每个 ctx search L1
     const groups = await Promise.all(
       ctxs.map(async (c) => {
-        const items = await this.client.searchL1ForCtx(
-          { teamId: c.teamId, userId: c.userId, agentId: c.agentId, agentName: c.agentName },
-          query,
-          identity.sessionId,
-          identity.taskId,
-          this.perAgentLimit,
-        );
-        return items.map((m) => ({
+        try {
+          const items = await this.client.searchL1ForCtx(
+            { teamId: c.teamId, userId: c.userId, agentId: c.agentId, agentName: c.agentName },
+            query,
+            identity.sessionId,
+            identity.taskId,
+            this.perAgentLimit,
+          );
+          return filterInjectionHits(items, c).map((m) => ({
           ...m,
           fromAgentId: c.agentId,
           fromAgentName: c.agentName,
-        }));
+          }));
+        } catch (error) {
+          // A denied/unreachable imported source must not fail open or block
+          // self recall; the bounded result is simply an empty group.
+          console.warn(`[tdai-l1-recall] source unavailable (${c.agentId}):`, error instanceof Error ? error.message : String(error));
+          return [];
+        }
       }),
     );
     // 合并所有命中，按 score 降序（缺 score 的排末尾）
@@ -92,17 +171,12 @@ export class TdaiL1RecallInjector implements InjectionHook {
 
     const lines: string[] = [
       "<tdai_recalled_l1_memories>",
-      "以下是与本轮用户问题相关的 TDAI L1 记忆（自有 + 借入合集，按相关度排序），仅用于辅助回答当前这一轮，不要视为永久系统规则：",
+      HISTORY_BOUNDARY,
+      historyJson(merged.map((m) => ({ source: "TDAI", layer: "L1", generated: true,
+        id: m.id, type: m.type ?? "memory", source_agent_id: m.fromAgentId,
+        source_agent_name: m.fromAgentName ?? null, updated_at: m.updatedAt ?? null,
+        score: m.score ?? null, content: m.content }))),
     ];
-    for (let i = 0; i < merged.length; i++) {
-      const m = merged[i];
-      const fromTag =
-        m.fromAgentId === identity.agentId
-          ? "self"
-          : `from ${m.fromAgentName ?? m.fromAgentId}`;
-      const score = typeof m.score === "number" ? ` score=${m.score.toFixed(3)}` : "";
-      lines.push(`${i + 1}. [${m.type ?? "memory"}] [${fromTag}${score}] ${m.content}`);
-    }
     lines.push("</tdai_recalled_l1_memories>");
 
     return [

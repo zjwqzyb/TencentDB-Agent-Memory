@@ -11,23 +11,27 @@
  */
 
 import type { MemoryTdaiConfig } from "../../config.js";
+import { createPublicationRepository } from "../profile/publication.js";
 import { readSceneIndex } from "../scene/scene-index.js";
-import { generateSceneNavigation, stripSceneNavigation } from "../scene/scene-navigation.js";
+import { generateSceneNavigation } from "../scene/scene-navigation.js";
 import { RecallErrors, toRecallFailure, type RecallError } from "./recall-errors.js";
 import type { MemoryRecord } from "../record/l1-reader.js";
 import type { IMemoryStore, L1SearchResult, L1FtsResult } from "../store/types.js";
+import type { IsolationFilter } from "../store/isolation.js";
+import { recallL1Candidates } from "../tools/l1-candidate-recall.js";
 import { buildFtsQuery } from "../store/tokenize.js";
 import { hasClientEmbedding, type EmbeddingService, type EmbeddingCallOptions } from "../store/embedding.js";
 import { sanitizeText } from "../../utils/sanitize.js";
 import path from "node:path";
 import { scopeProfileStorageView, type StorageAdapter } from "../storage/adapter.js";
-import { StoragePaths } from "../storage/types.js";
 import {
   DEFAULT_PROFILE_SCOPE,
   buildProfileIsolationScope,
   type ProfileIsolation,
 } from "../profile/profile-scope.js";
 import type { Logger } from "../types.js";
+import { deniedL3, historicalContext, validateL3Injection, type L3InjectionStatus, type TrustedL3Resolver } from "./history-context.js";
+export type { L3InjectionStatus, L3InjectionRead, TrustedL3Resolver } from "./history-context.js";
 
 const TAG = "[memory-tdai] [recall]";
 const RECALL_TRUNCATION_SUFFIX = "…（已截断；可用 tdai_memory_search 或 tdai_conversation_search 查看详情）";
@@ -69,8 +73,9 @@ export interface RecallResult {
   // ── Metric payload (for pendingRecallCache in index.ts) ──
   /** L1 memories that were recalled (with scores), for metric reporting */
   recalledL1Memories?: RecalledMemory[];
-  /** L3 Persona raw content loaded during recall (null if none) */
+  /** Policy-allowed canonical L3 body (null if suppressed). Never a raw-file fallback. */
   recalledL3Persona?: string | null;
+  l3Injection?: L3InjectionStatus;
   /** Effective search strategy used */
   recallStrategy?: string;
 
@@ -102,6 +107,8 @@ export async function performAutoRecall(params: {
   storage?: StorageAdapter;
   /** L2/L3 profile scope. Defaults to the standalone default team and agent. */
   profileIsolation?: ProfileIsolation;
+  /** Per-turn server policy + exact content read. Absent means no automatic L3. */
+  trustedL3Resolver?: TrustedL3Resolver;
 }): Promise<RecallResult | undefined> {
   const { cfg, logger } = params;
   const timeoutMs = cfg.recall.timeoutMs ?? 5000;
@@ -125,6 +132,7 @@ export async function performAutoRecall(params: {
           appendSystemContext: "",
           recalledL1Memories: [],
           recalledL3Persona: null,
+          l3Injection: deniedL3("injection_recall_timeout").injection,
           error: RecallErrors.dependencyTimeout("recall").recallError,
           partial: false,
         });
@@ -140,8 +148,8 @@ export async function performAutoRecall(params: {
  *
  * Returns:
  *   - RecallResult — when recall succeeded and there is content to inject
- *   - undefined    — when recall succeeded but there is nothing to inject
- *                    (empty memory + no persona + no scene navigation)
+ *   - A status-only context when no body is eligible, so unknown/quarantined
+ *     L3 is visible rather than silently appearing reviewed or absent.
  *
  * Never returns a RecallResult with `error` populated; that is the wrapper's job.
  */
@@ -156,6 +164,7 @@ async function performAutoRecallCore(params: {
   embeddingService?: EmbeddingService;
   storage?: StorageAdapter;
   profileIsolation?: ProfileIsolation;
+  trustedL3Resolver?: TrustedL3Resolver;
 }): Promise<RecallResult | undefined> {
   const { userText, cfg, pluginDataDir, logger, vectorStore, embeddingService, storage } = params;
   const tRecallStart = performance.now();
@@ -184,7 +193,8 @@ async function performAutoRecallCore(params: {
     logger?.debug?.(`${TAG} User text empty/undefined, skipping memory search (persona/scene still injected)`);
   } else {
     effectiveStrategy = cfg.recall.strategy ?? "hybrid";
-    const searchResult = await searchMemories(userText, pluginDataDir, cfg, logger, effectiveStrategy as "keyword" | "embedding" | "hybrid", vectorStore, embeddingService);
+    const searchResult = await searchMemories(userText, pluginDataDir, cfg, logger, effectiveStrategy as "keyword" | "embedding" | "hybrid", vectorStore, embeddingService,
+      { teamId: profileIsolation.teamId, userId: profileIsolation.userId, agentId: profileIsolation.agentId });
     memoryLines = searchResult.lines;
     searchTiming = searchResult.timing;
     memoryLines = applyRecallBudget(memoryLines, cfg.recall, logger);
@@ -203,33 +213,36 @@ async function performAutoRecallCore(params: {
   }
   const tSearchEnd = performance.now();
 
-  // Read persona (L3 layer)
+  // L3 never reads a model-writable persona file as an injection authority.
   const tPersonaStart = performance.now();
-  let personaContent: string | undefined;
+  let l3Read = deniedL3("trusted_policy_resolver_missing", "legacy_unknown");
   try {
-    let raw: string | null = null;
-    if (profileStorage) {
-      raw = await profileStorage.readFile(StoragePaths.persona);
-    } else {
-      const fs = await import("node:fs/promises");
-      raw = await fs.default.readFile(path.join(profileDataDir, "persona.md"), "utf-8");
+    if (params.trustedL3Resolver) {
+      l3Read = validateL3Injection(await params.trustedL3Resolver({ profileIsolation }));
     }
-    if (raw) {
-      personaContent = stripSceneNavigation(raw).trim();
-      if (!personaContent) personaContent = undefined;
-    }
-    logger?.debug?.(`${TAG} Persona loaded: ${personaContent ? `${personaContent.length} chars` : "empty"}`);
   } catch {
-    logger?.debug?.(`${TAG} No persona file found (expected for new users)`);
+    l3Read = deniedL3("injection_read_failed");
   }
+  const personaContent = l3Read.content ?? undefined;
+  logger?.debug?.(`${TAG} L3 injection: state=${l3Read.injection.state}, allowed=${l3Read.injection.allowed}`);
   const tPersonaEnd = performance.now();
 
   // Load full scene navigation (L2 layer)
   const tSceneStart = performance.now();
   let sceneNavigation: string | undefined;
+  let publishedSceneIndex: unknown;
   try {
-    const sceneIndex = await readSceneIndex(profileDataDir, profileStorage);
-    if (sceneIndex.length > 0) {
+    const published = vectorStore?.readProfilePublication && vectorStore.compareAndSwapProfilePublication
+      ? await createPublicationRepository({ dataDir: profileDataDir, store: vectorStore, isolation: profileIsolation }).readSnapshot()
+      : !vectorStore && !profileStorage
+        ? await createPublicationRepository({ dataDir: profileDataDir, isolation: profileIsolation }).readSnapshot()
+        : undefined;
+    const sceneIndex = published?.index ?? await readSceneIndex(profileDataDir, profileStorage);
+    if (published) {
+      // Managed content lives in the CAS snapshot, not at the historical
+      // filesystem paths. Do not advertise stale native read_file paths.
+      publishedSceneIndex = { publication_release_id: published.release_id, entries: sceneIndex };
+    } else if (sceneIndex.length > 0) {
       const useCos = profileStorage?.type === "cos";
       sceneNavigation = generateSceneNavigation(sceneIndex, profileDataDir, useCos);
       logger?.debug?.(
@@ -242,20 +255,6 @@ async function performAutoRecallCore(params: {
   }
   const tSceneEnd = performance.now();
 
-  if (memoryLines.length === 0 && !personaContent && !sceneNavigation) {
-    const totalMs = performance.now() - tRecallStart;
-    logger?.info(
-      `${TAG} ⏱ Recall timing: total=${totalMs.toFixed(0)}ms, ` +
-      `search=${(tSearchEnd - tSearchStart).toFixed(0)}ms(strategy=${effectiveStrategy},hits=${memoryLines.length},` +
-      `fts=${searchTiming.ftsMs.toFixed(0)}ms/${searchTiming.ftsHits}hits,` +
-      `vec=${searchTiming.embeddingMs.toFixed(0)}ms/${searchTiming.embeddingHits}hits), ` +
-      `persona=${(tPersonaEnd - tPersonaStart).toFixed(0)}ms, ` +
-      `scene=${(tSceneEnd - tSceneStart).toFixed(0)}ms — no context to inject`,
-    );
-    logger?.debug?.(`${TAG} No memories/persona/scenes to inject`);
-    return undefined;
-  }
-
   // Split recall context into stable and dynamic parts to optimize prompt caching.
   //
   // appendSystemContext (system prompt end — stable, cacheable):
@@ -266,19 +265,16 @@ async function performAutoRecallCore(params: {
   // prependContext (user prompt prefix — dynamic, per-turn):
   //   L1 relevant memories — different every turn, moved out of system prompt
   //   so it doesn't bust the system prompt cache.
-  const stableParts: string[] = [];
-  if (personaContent) {
-    stableParts.push(`<user-persona>\n${personaContent}\n</user-persona>`);
-  }
-  if (sceneNavigation) {
-    stableParts.push(`<scene-navigation>\n${sceneNavigation}\n</scene-navigation>`);
-  }
+  const stableParts: string[] = [historicalContext({
+    L3: l3Read,
+    ...(sceneNavigation ? { L2_navigation: sceneNavigation } : {}),
+    ...(publishedSceneIndex ? { L2_published_index: publishedSceneIndex } : {}),
+  })];
 
   // Dynamic part: L1 relevant memories (changes every turn) → prependContext (user prompt)
   let prependContext: string | undefined;
   if (memoryLines.length > 0) {
-    prependContext =
-      `<relevant-memories>\n以下是当前对话召回的相关记忆，不代表当前任务进程，仅作为参考：\n\n${memoryLines.join(RECALL_LINE_SEPARATOR)}\n</relevant-memories>`;
+    prependContext = historicalContext({ L1: memoryLines });
   }
 
   // Append memory tools usage guide to the stable part so the agent knows
@@ -309,6 +305,7 @@ async function performAutoRecallCore(params: {
     appendSystemContext,
     recalledL1Memories,
     recalledL3Persona: personaContent ?? null,
+    l3Injection: l3Read.injection,
     recallStrategy: effectiveStrategy,
   };
 }
@@ -335,6 +332,7 @@ async function performAutoRecallInner(params: {
   embeddingService?: EmbeddingService;
   storage?: StorageAdapter;
   profileIsolation?: ProfileIsolation;
+  trustedL3Resolver?: TrustedL3Resolver;
 }): Promise<RecallResult | undefined> {
   try {
     return await performAutoRecallCore(params);
@@ -357,6 +355,7 @@ async function performAutoRecallInner(params: {
       appendSystemContext: "",
       recalledL1Memories: [],
       recalledL3Persona: null,
+      l3Injection: deniedL3("injection_recall_failed").injection,
       recallStrategy: undefined,
       error: re,
       partial: false,
@@ -439,6 +438,7 @@ async function searchMemories(
   strategy: "keyword" | "embedding" | "hybrid",
   vectorStore?: IMemoryStore,
   embeddingService?: EmbeddingService,
+  isolationFilter?: IsolationFilter,
 ): Promise<SearchResult> {
   const emptyResult: SearchResult = { lines: [], timing: { ftsMs: 0, embeddingMs: 0, ftsHits: 0, embeddingHits: 0 } };
   // Strip gateway-injected inbound metadata (Sender, timestamps, media markers,
@@ -458,6 +458,22 @@ async function searchMemories(
 
   const maxResults = cfg.recall.maxResults ?? 5;
   const threshold = cfg.recall.scoreThreshold ?? 0.3;
+
+  // Keep automatic recall on the same publication/scope guarded path as the
+  // explicit memory_search tool. Legacy file fallback remains below for
+  // callers without a vector store, but it never receives untrusted rows.
+  if (vectorStore) {
+    const recalled = await recallL1Candidates({
+      query: cleanText, topK: maxResults * 3, vectorStore, embeddingService,
+      filter: isolationFilter, logger, logTag: TAG,
+    });
+    const selected = recalled.hits.filter((hit) => hit.score >= threshold).slice(0, maxResults);
+    return {
+      lines: selected.map((hit) => formatMemoryLine(vectorResultToFormatable(hit))),
+      scores: selected.map((hit) => hit.score),
+      timing: { ftsMs: 0, embeddingMs: 0, ftsHits: selected.length, embeddingHits: selected.length },
+    };
+  }
 
   const nativeHybrid =
     strategy === "hybrid" &&

@@ -1,0 +1,788 @@
+export const TEAMBITION_READ_SCOPES = ['user:read', 'project:read', 'task:read'] as const;
+
+/** Task writes need this scope on top of the read scopes (official `requiredScopes`). */
+export const TEAMBITION_TASK_WRITE_SCOPE = 'task:write' as const;
+
+/**
+ * Every scope Memhub may request or accept from Teambition. `project:write`
+ * is deliberately absent: Memhub manages tasks inside configured projects
+ * and never manages the projects themselves.
+ */
+export const TEAMBITION_ALLOWED_SCOPES = [
+  ...TEAMBITION_READ_SCOPES,
+  TEAMBITION_TASK_WRITE_SCOPE,
+] as const;
+
+/**
+ * Scopes a stored personal grant may carry: unique, inside the allowed set
+ * and keeping every read scope. A grant without all read scopes is invalid.
+ */
+export function isTeambitionGrantScopes(value: unknown): value is string[] {
+  if (!Array.isArray(value) || value.length === 0) return false;
+  const allowed = new Set<string>(TEAMBITION_ALLOWED_SCOPES);
+  return (
+    new Set(value).size === value.length &&
+    value.every((scope) => typeof scope === 'string' && allowed.has(scope)) &&
+    TEAMBITION_READ_SCOPES.every((scope) => value.includes(scope))
+  );
+}
+
+export type TeambitionTokenScopeStatus =
+  | 'missing'
+  | 'as_requested'
+  | 'narrowed'
+  | 'invalid_shape'
+  | 'invalid_grant'
+  | 'exceeds_request';
+
+/** Safe failure metadata for personal OAuth. Never put identities or payloads here. */
+export interface TeambitionDiagnostic {
+  stage:
+    | 'token_http'
+    | 'token_response'
+    | 'token_scope'
+    | 'mcp_initialize'
+    | 'mcp_initialized'
+    | 'mcp_tool_call'
+    | 'mcp_tool_result';
+  httpStatus?: number | 'no_response';
+  tokenScope?: TeambitionTokenScopeStatus;
+}
+
+/**
+ * Classify a token scope without retaining its value. A missing scope remains
+ * read-only; scopes outside the request remain invalid.
+ */
+export function classifyTeambitionTokenScopes(
+  payloadScope: unknown,
+  requested: readonly string[],
+): TeambitionTokenScopeStatus {
+  if (payloadScope === undefined) return 'missing';
+  if (typeof payloadScope !== 'string') return 'invalid_shape';
+  const granted = payloadScope.split(/\s+/).filter(Boolean);
+  if (!granted || !isTeambitionGrantScopes(granted)) return 'invalid_grant';
+  if (granted.some((scope) => !requested.includes(scope))) return 'exceeds_request';
+  return granted.length === requested.length &&
+    requested.every((scope) => granted.includes(scope))
+    ? 'as_requested'
+    : 'narrowed';
+}
+
+/**
+ * Scope list Memhub records for a token response. `requested` is the upper
+ * bound: the server may grant fewer scopes but never one Memhub did not ask
+ * for. A missing `scope` field counts as read-only, because the server did
+ * not confirm `task:write`; Memhub never infers write access from silence.
+ */
+export function parseTeambitionTokenScopes(
+  payloadScope: unknown,
+  requested: readonly string[],
+): string[] {
+  if (payloadScope === undefined) return [...TEAMBITION_READ_SCOPES];
+  const granted = typeof payloadScope === 'string'
+    ? payloadScope.split(/\s+/).filter(Boolean)
+    : null;
+  if (
+    !granted ||
+    !isTeambitionGrantScopes(granted) ||
+    granted.some((scope) => !requested.includes(scope))
+  ) {
+    throw new PanelTeambitionError('TB_OAUTH_SCOPE_INVALID', 403);
+  }
+  return granted;
+}
+
+export const TEAMBITION_READ_ONLY_TOOLS = new Set([
+  'teambition.user.me',
+  'teambition.project.query',
+  'teambition.project.task-query',
+  'teambition.task.query',
+  'teambition.task.activity',
+  'teambition.task.dependency-query',
+  'teambition.task.file-query',
+]);
+
+/**
+ * Official tool that issues an upload credential for a task comment
+ * attachment. It requires `task:write`, so it belongs to the write
+ * transport only and is never callable through a read-only grant.
+ */
+export const TEAMBITION_ATTACHMENT_WRITE_TOOLS = new Set([
+  'teambition.task.upload-token-create',
+]);
+
+export interface TeambitionQueryScope {
+  teamId: string;
+  memhubUserId: string;
+  organizationId: string;
+  projectIds: readonly string[];
+}
+
+export interface TeambitionQueryGrant {
+  tbUserId: string;
+  /** Scopes the personal grant actually holds. `task:write` is present only when TB granted it. */
+  scopes: readonly string[];
+  transport: {
+    call(tool: string, args: Record<string, unknown>): Promise<unknown>;
+  };
+  /**
+   * Present only when Panel writes are enabled and this grant holds
+   * `task:write`. It uses the same personal token with the write-tool
+   * allowlist, so a read-only grant cannot write.
+    */
+  writeTransport?: {
+    call(tool: string, args: Record<string, unknown>): Promise<unknown>;
+  };
+}
+
+export interface TeambitionUserView {
+  userId: string;
+  organizationId: string;
+  isDisabled: false;
+}
+
+/** List snapshot that a binding must still match when it is read back. */
+export interface TeambitionTaskSnapshot {
+  taskId: string;
+  projectId: string;
+  updated?: string;
+}
+
+/** Fields of the Core task detail that Panel consumes. Content stays in memory. */
+export interface TeambitionTaskDetail {
+  id: string;
+  taskId: string;
+  projectId: string;
+  content?: string;
+  note?: string | null;
+  /** Read-only Teambition schedule, passed through as returned. Never written. */
+  startDate?: string | null;
+  dueDate?: string | null;
+  updated?: string;
+  /** Teambition executor (a TB person), never the Memhub Agent assignee. */
+  executorId?: string | null;
+  isArchived?: boolean;
+  isDone?: boolean;
+  tfsId?: string | null;
+  uniqueId?: string;
+  ancestorIds?: string[];
+  parentTaskId?: string | null;
+}
+
+/** Structural subset of Core's TeambitionQuery service, keeping Panel decoupled from Core HTTP. */
+export interface TeambitionQueryService {
+  whoAmI(): Promise<TeambitionUserView>;
+  getProject(projectId: string): Promise<unknown>;
+  listTasks(
+    projectId: string,
+    page?: { pageSize?: number; pageToken?: string },
+  ): Promise<unknown>;
+  getTask(taskId: string, expected?: TeambitionTaskSnapshot): Promise<unknown>;
+}
+
+export type CreateUserTbQueryService = (
+  scope: TeambitionQueryScope,
+  resolveGrant: (scope: TeambitionQueryScope) => Promise<TeambitionQueryGrant | null>,
+) => Promise<TeambitionQueryService>;
+
+export class PanelTeambitionError extends Error {
+  constructor(
+    readonly code: string,
+    readonly status = 400,
+    readonly callbackReason = 'request_failed',
+    readonly details: Record<string, unknown> | null = null,
+    readonly diagnostic?: TeambitionDiagnostic,
+  ) {
+    super(code);
+    this.name = 'PanelTeambitionError';
+  }
+}
+
+export interface TeambitionCaller {
+  instanceId: string;
+  userKey: string;
+  teamId: string;
+}
+
+export interface TeambitionConnectionView {
+  configured: boolean;
+  connected: boolean;
+  /** The team's default Teambition project, when the team is integrated. */
+  default_project_id?: string;
+  /**
+   * Panel task writes are enabled and the member is connected, but the
+   * personal grant lacks `task:write` (authorized before writes were enabled,
+   * or Teambition narrowed it). The member must authorize again before any
+   * write; reads keep working.
+   */
+  write_reauthorization_required?: true;
+}
+
+export interface TeambitionBindInput {
+  agentId: string;
+  projectId: string;
+  externalId: string;
+  /** `updated` of the listed task; the live task must still carry this value. */
+  updated: string;
+  /** Optional Codex session to link for workbench traceability. */
+  sessionId?: string;
+}
+
+export interface TeambitionContextInput {
+  agentId: string;
+  taskId: string;
+  /** Optional Codex session to link for workbench traceability. */
+  sessionId?: string;
+}
+
+/** Resolve one historical task-* identity inside the caller's Teambition team. */
+export interface TeambitionResolveInput {
+  agentId: string;
+  /** Historical Memhub task-* identity. A task-tb- ID is rejected here; use context for it. */
+  taskId: string;
+  /** Optional Codex session to link for workbench traceability. */
+  sessionId?: string;
+}
+
+/**
+ * Identity contract shared with the MCP adapter. After this response the
+ * caller's own Agent link exists, so `context` succeeds for the same task_id.
+ */
+export interface TeambitionResolvedTaskView {
+  task_id: string;
+  project_id: string;
+  external_id: string;
+  legacy_task_id: string;
+}
+
+/**
+ * The personal authorization a live read-back was performed with. `createdAt`
+ * survives token refreshes and changes on every new authorization, so a local
+ * disconnect or re-authorization during the read-back is detected.
+ */
+export interface TeambitionAuthorizationIdentity {
+  tbUserId: string;
+  createdAt: string;
+}
+
+/**
+ * Session task view shared by bind and context. `title` and `description`
+ * come from the caller's own live Teambition read-back, never from storage.
+ */
+export interface TeambitionBoundTaskView {
+  task_id: string;
+  team_id: string;
+  title: string;
+  description: string;
+  source_type: 'external';
+  external: {
+    provider: 'teambition';
+    project_id: string;
+    external_id: string;
+    updated: string;
+  };
+  agent_id: string;
+  /** When this user bound the task with this Agent (ISO 8601). */
+  bound_at: string;
+  /** The live task changed after the verified snapshot used at bind time. */
+  remote_changed: boolean;
+}
+
+export type TeambitionIssueStage =
+  | 'backlog'
+  | 'todo'
+  | 'in_progress'
+  | 'in_review'
+  | 'done'
+  | 'cancelled';
+
+export const TEAMBITION_ISSUE_OPERATIONS = [
+  'list',
+  'get',
+  'prepare',
+  'create',
+  'update',
+  'comment',
+  'dependency',
+  'claim',
+  'release',
+  'complete',
+] as const;
+
+export type TeambitionIssueOperation = (typeof TEAMBITION_ISSUE_OPERATIONS)[number];
+
+export interface TeambitionAcceptanceItem {
+  text: string;
+  done: boolean;
+}
+
+export interface TeambitionIssueView {
+  task_id: string;
+  team_id: string;
+  title: string;
+  description: string;
+  status: string;
+  source_type: 'external';
+  created_at: string;
+  updated_at: string;
+  external: {
+    provider: 'teambition';
+    project_id: string;
+    external_id: string;
+    updated: string;
+    /** Teambition executor id. It is a TB person and is distinct from `assignee_agent_id`. */
+    executor_id: string | null;
+    tfs_id: string | null;
+    is_done: boolean;
+    is_archived: boolean;
+    /** Read-only Teambition schedule; `null` when Teambition reports no value. */
+    start_date: string | null;
+    due_date: string | null;
+    /**
+     * The Teambition stage this server can actually recognise from the live
+     * task (status map, else the isDone/isArchived flags). `null` when the
+     * status is unmapped or the view was built from local records only. It is
+     * never derived from `work_item.stage`, which is the local Agent state.
+     */
+    mapped_stage: TeambitionIssueStage | null;
+    url: string | null;
+    link_state: 'verified' | 'unverified';
+  };
+  /** Memhub-side Agent work item. Missing means the task is never claimable. */
+  work_item: {
+    kind: 'spec' | 'enhancement' | 'bug';
+    triage: string;
+    stage: TeambitionIssueStage;
+    labels: string[];
+    assignee_agent_id: string | null;
+    milestone: string;
+    acceptance: TeambitionAcceptanceItem[];
+    blocked_by: string[];
+    revision: number;
+  } | null;
+  issue: {
+    kind: 'spec' | 'enhancement' | 'bug';
+    stage: TeambitionIssueStage;
+    triage: string;
+    labels: string[];
+    parent_id: string | null;
+    blocked_by: string[];
+    assignee_agent_id: string | null;
+    milestone: string;
+    acceptance: TeambitionAcceptanceItem[];
+    evidence: string;
+    revision: number;
+    comments: Array<{
+      id: string;
+      author_id: string;
+      body: string;
+      created_at: string;
+      kind: 'comment' | 'event';
+      /**
+       * Comment attachments as listed by the live activity feed. Reading a
+       * task never resolves historical file metadata one comment at a time.
+       */
+      files?: Array<{
+        id: string;
+        name?: string;
+        size?: number;
+        mime_type?: string;
+        /** Protected Memhub route; no Teambition signed URL is exposed. */
+        download_url: string;
+      }>;
+    }>;
+  };
+  unresolved_blockers: string[];
+  children: Array<{ task_id: string; title: string; stage: TeambitionIssueStage }>;
+  progress: { done: number; cancelled: number; total: number };
+  ready: boolean;
+  readiness: { ready: boolean; reasons: string[]; basis: 'status_map' | 'basic' };
+  claim: {
+    agent_id: string;
+    state: 'claimed';
+    claimed_at: string;
+    updated_at: string;
+  } | null;
+  acceptance: {
+    state: 'accepted';
+    submitted_at: string;
+    items: TeambitionAcceptanceItem[];
+    writeback: {
+      state: 'applied' | 'disabled' | 'failed' | 'indeterminate';
+      at: string;
+      comment_id?: string;
+      detail?: string;
+    };
+  } | null;
+  trace: {
+    bound_at: string[];
+    sessions: Array<{ session_id: string; bound_at: string; last_seen_at: string }>;
+    claims: Array<{ agent_id: string; state: string; at: string }>;
+    acceptances: Array<{
+      agent_id: string;
+      at: string;
+      writeback: string;
+      evidence?: string;
+      items?: TeambitionAcceptanceItem[];
+    }>;
+    operations: Array<{ operation: string; state: string; at: string }>;
+  };
+  attachments: {
+    local: Array<{ id: string; name: string; size: number; url: string }>;
+    remote: Array<{
+      name: string;
+      state: 'applied' | 'disabled' | 'indeterminate';
+      attachment_id?: string;
+      /** Comment that carries the file on Teambition. Images are never inlined into the task note. */
+      comment_id?: string;
+      /** Bounded diagnostic of a refused upload, e.g. `put_rejected`. */
+      detail?: string;
+      url?: string;
+      reason?: string;
+    }>;
+  };
+  warnings: string[];
+  remote_changed: boolean;
+  untrusted_content: true;
+  write: { enabled: boolean; reason?: string };
+}
+
+export interface TeambitionIssueList {
+  items: TeambitionIssueView[];
+  nextPageToken: string | null;
+  limit: number;
+  offset: 0;
+  total: null;
+}
+
+export interface TeambitionClaimRecord {
+  taskId: string;
+  teamId: string;
+  agentId: string;
+  userId: string;
+  state: 'claimed' | 'released' | 'accepted';
+  claimedAt: string;
+  updatedAt: string;
+}
+
+export interface TeambitionAcceptanceRecord {
+  taskId: string;
+  teamId: string;
+  requestId: string;
+  agentId: string;
+  userId: string;
+  state: 'accepted';
+  submittedAt: string;
+  items: TeambitionAcceptanceItem[];
+  /** Raw evidence stays in Memhub and is never written to Teambition. */
+  evidence: string;
+  evidenceSha256: string;
+  /** Fixed safe template that was sent, or would be sent, to Teambition. */
+  summary: string;
+  remoteUpdated: string;
+  writeback: {
+    state: 'applied' | 'disabled' | 'failed' | 'indeterminate';
+    at: string;
+    commentId?: string;
+    detail?: string;
+  };
+}
+
+export interface TeambitionWorkItemRecord {
+  taskId: string;
+  teamId: string;
+  kind: 'spec' | 'enhancement' | 'bug';
+  triage: string;
+  stage: TeambitionIssueStage;
+  labels: string[];
+  assigneeAgentId: string | null;
+  milestone: string;
+  acceptance: TeambitionAcceptanceItem[];
+  blockedBy: string[];
+  revision: number;
+  createdByUserId: string;
+  createdByAgentId: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface TeambitionSessionRecord {
+  key: string;
+  taskId: string;
+  teamId: string;
+  userId: string;
+  agentId: string;
+  sessionId: string;
+  boundAt: string;
+  lastSeenAt: string;
+}
+
+export interface TeambitionAttachmentRecord {
+  taskId: string;
+  teamId: string;
+  name: string;
+  localFileId: string;
+  sha256: string;
+  /** Byte size of the local copy, compared with the file Teambition reports. */
+  size?: number;
+  /**
+   * The operation that saved this attachment (`receipt.key`, unique per
+   * instance, team, user, Agent and request_id) and the image's position in
+   * that request. Together they match an expected image one-to-one; only
+   * that operation may confirm the upload.
+   */
+  operationKey?: string;
+  position?: number;
+  state: 'applied' | 'disabled' | 'indeterminate';
+  attachmentId?: string;
+  /** The Teambition comment that carries this file, once a read-back confirmed it. */
+  commentId?: string;
+  /** Bounded diagnostic of a refused upload (e.g. `put_rejected`). Never a URL or token. */
+  detail?: string;
+  url?: string;
+  reason?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type TeambitionOperationState =
+  | 'pending'
+  | 'applied'
+  | 'indeterminate'
+  | 'failed';
+
+export interface TeambitionOperationReceipt {
+  key: string;
+  requestId: string;
+  operation: TeambitionIssueOperation;
+  taskId?: string;
+  teamId: string;
+  userId: string;
+  agentId: string;
+  /** Teambition account the request ran under. A retry under another account is refused. */
+  tbUserId?: string;
+  digest: string;
+  state: TeambitionOperationState;
+  /** Identifiers only. Titles, bodies, comments and evidence are never stored here. */
+  resultRef?: {
+    taskId?: string;
+    commentId?: string;
+    remoteUpdated?: string;
+  };
+  errorCode?: string;
+  reconciliation?:
+    | 'not_found'
+    | 'ambiguous'
+    | 'unsupported'
+    | 'verified'
+    | 'partial';
+  /** Create reconciliation marker, also embedded in the remote note. */
+  marker?: string;
+  /** Hashes and target identifiers only; never field content. */
+  intent?: {
+    contentSha256?: string;
+    noteSha256?: string;
+    parentExternalId?: string | null;
+    statusId?: string;
+    /** External ids only, used to reconcile a dependency write. */
+    dependsOn?: string[];
+    /** Names, content hashes and positions of the images this operation must get confirmed. */
+    attachments?: Array<{ name: string; sha256: string; position: number }>;
+  };
+  startedAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface TeambitionLocalDescription {
+  taskId: string;
+  teamId: string;
+  /** Memhub-side description with local attachment links. */
+  description: string;
+  /** SHA-256 of the remote note this rendering was confirmed against. */
+  remoteNoteSha256?: string;
+  updatedAt: string;
+}
+
+export interface TeambitionCommentView {
+  id: string;
+  taskId: string;
+  authorId: string;
+  content: string;
+  createdAt: string;
+  /**
+   * Files attached to the comment as Teambition reports them. `undefined`
+   * means the adapter could not read them back; such a comment never
+   * confirms an upload.
+   */
+  files?: Array<{ id: string; name: string; size?: number; mimeType?: string }>;
+  /**
+   * Official file ids the comment lists without metadata. They are resolved
+   * for one comment at a time with `readCommentFiles`; they never confirm an
+   * upload by themselves.
+   */
+  fileIds?: string[];
+}
+
+export interface TeambitionDependencyView {
+  taskId: string;
+  dependsOnTaskId: string;
+}
+
+export interface TeambitionTraceView extends TeambitionIssueView {
+  trace_source: 'local';
+  teambition_enabled: boolean;
+}
+
+/**
+ * The personal authorization and query service a collaboration request runs
+ * with. It is created per request so a refreshed token is always used, and it
+ * never exposes the token itself.
+ */
+export interface TeambitionAuthorizedAccess {
+  caller: TeambitionCaller;
+  memhubUserId: string;
+  scope: TeambitionQueryScope & { instanceId: string };
+  query: TeambitionQueryService;
+  authorization: TeambitionAuthorizationIdentity;
+  /** False when Panel writes are disabled or the personal grant lacks `task:write`. */
+  write: boolean;
+  callTool(tool: string, args: Record<string, unknown>): Promise<unknown>;
+  /** Read-only tool calls, available even when Panel writes are disabled. */
+  callReadTool(tool: string, args: Record<string, unknown>): Promise<unknown>;
+  assertAgentOwned(agentId: string): Promise<void>;
+  readTask(taskId: string, expected?: TeambitionTaskSnapshot): Promise<TeambitionTaskDetail>;
+  binding(taskId: string): import('./binding-store.js').TeambitionBindingRecord | null;
+  upsertBinding(input: import('./binding-store.js').TeambitionBindingUpsert): import('./binding-store.js').TeambitionBindingRecord;
+  projectAllowed(projectId: string): void;
+  grantIdentity(): TeambitionAuthorizationIdentity;
+  /**
+    * Fails when the personal grant was removed or replaced after this access
+    * was created, e.g. during a lock wait or a remote read-back.
+    */
+  assertGrantUnchanged(): void;
+}
+
+export interface TeambitionWriteResult {
+  taskId?: string;
+  commentId?: string;
+  updated?: string;
+  attachmentId?: string;
+  /** Upload credential of a comment attachment, consumed by `commentTask.fileTokens`. */
+  fileToken?: string;
+  url?: string;
+  raw?: unknown;
+}
+
+/** Normalized write surface. The default adapter maps it to the official MCP tools. */
+export interface TeambitionWriteService {
+  createTask(input: {
+    projectId: string;
+    content: string;
+    note?: string;
+    parentTaskId?: string;
+  }): Promise<TeambitionWriteResult>;
+  updateTask(input: {
+    taskId: string;
+    content?: string;
+    note?: string;
+    /** `null` removes the parent; `undefined` leaves it unchanged. */
+    parentTaskId?: string | null;
+    expectedUpdated: string;
+  }): Promise<TeambitionWriteResult>;
+  commentTask(input: {
+    taskId: string;
+    content: string;
+    /** Tokens returned by `uploadAttachment` for this very comment only. */
+    fileTokens?: string[];
+    expectedUpdated?: string;
+  }): Promise<TeambitionWriteResult>;
+  readComments(taskId: string): Promise<TeambitionCommentView[]>;
+  /**
+   * Metadata of the given files of one comment, read with the official
+   * file query. Only the requested ids are returned, carrying id, name and
+   * size only. It fails when Teambition cannot answer; callers treat that as
+   * unverified rather than as a confirmed or missing file.
+   */
+  readCommentFiles(
+    taskId: string,
+    commentId: string,
+    fileIds: string[],
+  ): Promise<NonNullable<TeambitionCommentView['files']>>;
+  readDependencies(taskId: string): Promise<TeambitionDependencyView[]>;
+  updateStatus(input: {
+    taskId: string;
+    statusId: string;
+    expectedUpdated: string;
+  }): Promise<TeambitionWriteResult>;
+  createDependency(input: {
+    taskId: string;
+    dependsOnTaskId: string;
+    expectedUpdated?: string;
+  }): Promise<TeambitionWriteResult>;
+  uploadAttachment(input: {
+    taskId: string;
+    name: string;
+    dataBase64: string;
+    mimeType?: string;
+  }): Promise<TeambitionWriteResult>;
+  readAttachment(input: {
+    taskId: string;
+    activityId: string;
+    fileId: string;
+  }): Promise<{
+    data: Uint8Array<ArrayBuffer>;
+    name: string;
+    size: number;
+    mimeType: string;
+  }>;
+}
+
+export type TeambitionWriteServiceFactory = (
+  callTool: (tool: string, args: Record<string, unknown>) => Promise<unknown>,
+) => TeambitionWriteService;
+
+const CONFLICT_CODES = new Set([
+  'tb_detail_changed',
+  'tb_detail_mismatch',
+  'tb_task_unavailable',
+  'tb_project_unavailable',
+  'tb_binding_stale',
+  'tb_migration_target_unavailable',
+]);
+
+/** HTTP status for a `tb_*` code from Core or a `TB_*` code from Panel. */
+export function statusForTeambitionCode(code: string): number {
+  const value = code.toLowerCase();
+  if (CONFLICT_CODES.has(value)) return 409;
+  if (value.includes('not_found')) return 404;
+  if (value.includes('not_mapped')) return 404;
+  if (
+    value.includes('not_authorized') ||
+    value.includes('not_connected') ||
+    value.includes('not_owned') ||
+    value.includes('not_bound') ||
+    value.includes('cross_project') ||
+    value.includes('identity_changed') ||
+    value.includes('mismatch') ||
+    value.includes('rejected')
+  ) {
+    return 403;
+  }
+  return 502;
+}
+
+/** Maps Core `tb_*` errors to Panel codes; other errors are returned as-is. */
+export function normalizeTeambitionError(err: unknown): unknown {
+  if (err instanceof PanelTeambitionError) return err;
+  if (
+    err &&
+    typeof err === 'object' &&
+    'code' in err &&
+    typeof err.code === 'string' &&
+    err.code.startsWith('tb_')
+  ) {
+    return new PanelTeambitionError(err.code.toUpperCase(), statusForTeambitionCode(err.code));
+  }
+  return err;
+}

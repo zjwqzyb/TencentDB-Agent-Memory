@@ -65,7 +65,18 @@ function envBoolFirst(keys: string[], fallback: boolean): boolean {
  * 重启/多次启动保持稳定（换密钥会导致已存 identity 绑定无法解密）。
  */
 function resolveSessionSecret(identityStorePath: string): string {
-  const secretPath = env('PANEL_AUTH_SESSION_SECRET_FILE', join(dirname(identityStorePath), 'panel-session-secret'));
+  return resolvePersistedSecret(
+    env('PANEL_AUTH_SESSION_SECRET_FILE', join(dirname(identityStorePath), 'panel-session-secret')),
+  );
+}
+
+function resolveTeambitionSecret(identityStorePath: string): string {
+  return resolvePersistedSecret(
+    env('PANEL_TEAMBITION_SECRET_FILE', join(dirname(identityStorePath), 'panel-teambition-secret')),
+  );
+}
+
+function resolvePersistedSecret(secretPath: string): string {
   try {
     if (existsSync(secretPath)) {
       const existing = readFileSync(secretPath, 'utf8').trim();
@@ -83,6 +94,65 @@ function resolveSessionSecret(identityStorePath: string): string {
     throw new Error(`failed to persist auto-generated session secret at ${secretPath}: ${(err as Error).message}`);
   }
   return generated;
+}
+
+export interface PanelTeambitionTeamScope {
+  teamId: string;
+  organizationId: string;
+  projectIds: string[];
+  /**
+     * The one project a Teambition-integrated team works in. Historical
+     * task-* identities are resolved inside it and other projects are
+     * rejected. unset keeps the scope's project list as-is.
+     */
+  defaultProjectId?: string;
+  /**
+   * Optional mapping from a verified Teambition taskflow status id to an
+   * internal issue stage. Deployments add it only after a read-only pilot
+   * confirms the semantics; an empty mapping keeps readiness conservative.
+   */
+  statusMap?: Record<string, string>;
+}
+
+/** Teambition personal OAuth. Every deployment value is explicit; the feature is off by default. */
+export interface PanelTeambitionConfig {
+  enabled: boolean;
+  clientId: string;
+  issuer: string;
+  authorizationUrl: string;
+  tokenUrl: string;
+  revocationUrl: string;
+  mcpUrl: string;
+  callbackUrl: string;
+  teamScopes: PanelTeambitionTeamScope[];
+  grantStorePath: string;
+  /** Team-level TB task identity mapping. Stores identifiers only, never task content. */
+  bindingStorePath: string;
+  /** Claims, acceptances, write receipts and Memhub-side descriptions. */
+  collaborationStorePath: string;
+  /**
+    * Legacy task-* -> Teambition task mapping produced by the migration
+    * tool. Empty keeps historical resolution closed; the file is read once
+    * and validated against the team scopes before any lookup is served.
+    */
+  migrationPath: string;
+  secret: string;
+  stateTtlSeconds: number;
+  timeoutMs: number;
+  /**
+    * Writes stay closed until a real Teambition write pilot confirms the
+    * tool arguments and failure semantics. The local harness turns this on
+    * only against its simulated upstream.
+    */
+  writeEnabled: boolean;
+  /** Dependency writes need their own pilot because the read shape is unknown. */
+  dependencyWriteEnabled: boolean;
+  /** Remote image upload/read-back is a separate unverified capability. */
+  attachmentWriteEnabled: boolean;
+  /** Optional original-task link, e.g. https://example/project/{project_id}/task/{external_id}. */
+  taskUrlTemplate: string;
+  /** Optional public Memhub base URL used in safe acceptance summaries. */
+  publicBaseUrl: string;
 }
 
 export interface PanelConfig {
@@ -103,6 +173,7 @@ export interface PanelConfig {
   };
   /** 默认 Agent 模板文件的本地存储目录根（存 Panel 本地，按 {dir}/{instanceId}/{team_id}/template.json）。 */
   agentTemplateDir: string;
+  taskAttachmentDir: string;
   /**
    * 「可观测」功能开关（env PANEL_FEATURE_ANALYTICS_ENABLED）。
    *
@@ -125,6 +196,7 @@ export interface PanelConfig {
     allowLoopback: boolean;
   };
   auth: PanelAuthConfig;
+  teambition: PanelTeambitionConfig;
 }
 
 export interface PanelAuthConfig {
@@ -241,6 +313,142 @@ function buildAuthConfig(): PanelAuthConfig {
   };
 }
 
+function buildTeambitionConfig(): PanelTeambitionConfig {
+  const enabled = envBool('PANEL_TEAMBITION_ENABLED', false);
+  const rawScopes = env('PANEL_TEAMBITION_TEAM_SCOPES', '[]');
+  let parsedScopes: unknown;
+  try {
+    parsedScopes = JSON.parse(rawScopes);
+  } catch {
+    throw new Error('PANEL_TEAMBITION_TEAM_SCOPES must be a JSON array');
+  }
+  if (!Array.isArray(parsedScopes)) {
+    throw new Error('PANEL_TEAMBITION_TEAM_SCOPES must be a JSON array');
+  }
+  const teamScopes: PanelTeambitionTeamScope[] = [];
+  const seenTeamIds = new Set<string>();
+  for (const item of parsedScopes) {
+    if (!item || typeof item !== 'object') {
+      throw new Error('PANEL_TEAMBITION_TEAM_SCOPES contains an invalid team scope');
+    }
+    const scope = item as Partial<PanelTeambitionTeamScope>;
+    if (
+      typeof scope.teamId !== 'string' ||
+      typeof scope.organizationId !== 'string' ||
+      !Array.isArray(scope.projectIds) ||
+      scope.projectIds.some((projectId) => typeof projectId !== 'string')
+    ) {
+      throw new Error('PANEL_TEAMBITION_TEAM_SCOPES contains an invalid team scope');
+    }
+    const statusMap = parseTeambitionStatusMap(scope.statusMap);
+    if (
+      scope.defaultProjectId !== undefined &&
+      (typeof scope.defaultProjectId !== 'string' ||
+        !scope.defaultProjectId ||
+        !(scope.projectIds as string[]).includes(scope.defaultProjectId))
+    ) {
+      throw new Error(
+        'PANEL_TEAMBITION_TEAM_SCOPES contains an invalid team scope: defaultProjectId must be one of projectIds',
+      );
+    }
+    if (seenTeamIds.has(scope.teamId)) {
+      throw new Error('PANEL_TEAMBITION_TEAM_SCOPES contains a duplicate team_id');
+    }
+    seenTeamIds.add(scope.teamId);
+    teamScopes.push({
+      teamId: scope.teamId,
+      organizationId: scope.organizationId,
+      projectIds: scope.projectIds as string[],
+      ...(scope.defaultProjectId === undefined ? {} : { defaultProjectId: scope.defaultProjectId }),
+      statusMap,
+    });
+  }
+  const taskUrlTemplate = env('PANEL_TEAMBITION_TASK_URL_TEMPLATE', '');
+  if (taskUrlTemplate) {
+    let parsed: URL;
+    try {
+      parsed = new URL(taskUrlTemplate);
+    } catch {
+      throw new Error('PANEL_TEAMBITION_TASK_URL_TEMPLATE must be an absolute URL');
+    }
+    if (
+      parsed.protocol !== 'https:' ||
+      parsed.username ||
+      parsed.password ||
+      !taskUrlTemplate.includes('{external_id}')
+    ) {
+      throw new Error('PANEL_TEAMBITION_TASK_URL_TEMPLATE is invalid');
+    }
+  }
+  const publicBaseUrl = env('PANEL_TEAMBITION_PUBLIC_BASE_URL', '').replace(/\/+$/, '');
+  if (publicBaseUrl) {
+    let parsed: URL;
+    try {
+      parsed = new URL(publicBaseUrl);
+    } catch {
+      throw new Error('PANEL_TEAMBITION_PUBLIC_BASE_URL must be an absolute URL');
+    }
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password) {
+      throw new Error('PANEL_TEAMBITION_PUBLIC_BASE_URL is invalid');
+    }
+  }
+  const identityStorePath = env('PANEL_AUTH_IDENTITY_STORE_PATH', './data/panel-auth-identities.json');
+  return {
+    enabled,
+    clientId: env('PANEL_TEAMBITION_CLIENT_ID', ''),
+    issuer: env('PANEL_TEAMBITION_ISSUER', 'https://account.teambition.com'),
+    authorizationUrl: env(
+      'PANEL_TEAMBITION_AUTHORIZATION_URL',
+      'https://account.teambition.com/oauth2/mcp/authorize',
+    ),
+    tokenUrl: env('PANEL_TEAMBITION_TOKEN_URL', 'https://account.teambition.com/oauth2/mcp/token'),
+    revocationUrl: env(
+      'PANEL_TEAMBITION_REVOCATION_URL',
+      'https://account.teambition.com/oauth2/mcp/revoke',
+    ),
+    mcpUrl: env('PANEL_TEAMBITION_MCP_URL', 'https://open.teambition.com/api/mcp/v2'),
+    callbackUrl: env('PANEL_TEAMBITION_CALLBACK_URL', ''),
+    teamScopes,
+    grantStorePath: env(
+      'PANEL_TEAMBITION_GRANT_STORE_PATH',
+      join(env('KNOWLEDGE_DATA_DIR', './data'), 'teambition-grants.json'),
+    ),
+    bindingStorePath: env(
+      'PANEL_TEAMBITION_BINDING_STORE_PATH',
+      join(env('KNOWLEDGE_DATA_DIR', './data'), 'teambition-bindings.json'),
+    ),
+    collaborationStorePath: env(
+      'PANEL_TEAMBITION_COLLABORATION_STORE_PATH',
+      join(env('KNOWLEDGE_DATA_DIR', './data'), 'teambition-collaboration.json'),
+    ),
+    migrationPath: env('PANEL_TEAMBITION_MIGRATION_PATH', ''),
+    secret: enabled ? resolveTeambitionSecret(identityStorePath) : '',
+    stateTtlSeconds: envInt('PANEL_TEAMBITION_STATE_TTL_SECONDS', 300),
+    timeoutMs: envInt('PANEL_TEAMBITION_TIMEOUT_MS', 10_000),
+    writeEnabled: envBool('PANEL_TEAMBITION_WRITE_ENABLED', false),
+    dependencyWriteEnabled: envBool('PANEL_TEAMBITION_DEPENDENCY_WRITE_ENABLED', false),
+    attachmentWriteEnabled: envBool('PANEL_TEAMBITION_ATTACHMENT_WRITE_ENABLED', false),
+    taskUrlTemplate,
+    publicBaseUrl,
+  };
+}
+
+function parseTeambitionStatusMap(value: unknown): Record<string, string> {
+  if (value === undefined) return {};
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error('PANEL_TEAMBITION_TEAM_SCOPES contains an invalid statusMap');
+  }
+  const allowed = new Set(['backlog', 'todo', 'in_progress', 'in_review', 'done', 'cancelled']);
+  const statusMap: Record<string, string> = {};
+  for (const [statusId, stage] of Object.entries(value as Record<string, unknown>)) {
+    if (!statusId || typeof stage !== 'string' || !allowed.has(stage)) {
+      throw new Error('PANEL_TEAMBITION_TEAM_SCOPES contains an invalid statusMap');
+    }
+    statusMap[statusId] = stage;
+  }
+  return statusMap;
+}
+
 export function loadPanelConfig(): PanelConfig {
   const level = env('LOG_LEVEL', 'info') as LogLevel;
   const format = env('LOG_FORMAT', 'json') as 'json' | 'pretty';
@@ -268,6 +476,7 @@ export function loadPanelConfig(): PanelConfig {
       sync: envBool('KNOWLEDGE_LLM_BINDING_SYNC', true),
       proxyBaseUrl: env('KNOWLEDGE_LLM_PROXY_BASE_URL', 'http://127.0.0.1:8096'),
     },
+    taskAttachmentDir: env('PANEL_TASK_ATTACHMENT_DIR', join(env('KNOWLEDGE_DATA_DIR', './data'), 'task-attachments')),
     agentTemplateDir: env('TDAI_AGENT_TEMPLATE_DIR', './data/agent-templates'),
     // 默认关闭（保守）：可观测页依赖内核 ClickHouse 埋点，未接入的部署不展示入口。
     featureAnalyticsEnabled: envBool('PANEL_FEATURE_ANALYTICS_ENABLED', false),
@@ -289,5 +498,6 @@ export function loadPanelConfig(): PanelConfig {
       allowLoopback: envBool('PANEL_MODEL_TEST_ALLOW_LOOPBACK', false),
     },
     auth: buildAuthConfig(),
+    teambition: buildTeambitionConfig(),
   };
 }

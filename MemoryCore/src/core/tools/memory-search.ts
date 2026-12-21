@@ -10,6 +10,7 @@
  * The tool is registered via `api.registerTool()` in index.ts.
  */
 
+import { readProvenance, sourceMessageIds, normalizeMemoryMetadata, type EvidenceEnvelope } from "../provenance/contract.js";
 import type { IMemoryStore, IsolationFilter, L1SearchResult } from "../store/types.js";
 import { hasClientEmbedding, type EmbeddingService } from "../store/embedding.js";
 import type { Logger } from "../types.js";
@@ -20,6 +21,8 @@ import { recallL1Candidates } from "./l1-candidate-recall.js";
 // ============================
 
 export interface MemorySearchResultItem {
+  source_message_ids?: string[];
+  provenance?: EvidenceEnvelope;
   id: string;
   content: string;
   type: string;
@@ -48,6 +51,8 @@ const TAG = "[memory-tdai][tdai_memory_search]";
 function toSearchItem(r: L1SearchResult): MemorySearchResultItem {
   return {
     id: r.record_id,
+    source_message_ids: sourceMessageIds(normalizeMemoryMetadata(r.metadata_json)),
+    provenance: readProvenance(normalizeMemoryMetadata(r.metadata_json), r.content),
     content: r.content,
     type: r.type,
     priority: r.priority,
@@ -84,6 +89,9 @@ export async function executeMemorySearch(params: {
   vectorStore?: IMemoryStore;
   embeddingService?: EmbeddingService;
   logger?: Logger;
+  /** Review-only: expose candidate lifecycle records. Normal search is published-only. */
+  includeCandidates?: boolean;
+  now?: Date | string;
 }): Promise<MemorySearchResult> {
   const {
     query,
@@ -94,6 +102,8 @@ export async function executeMemorySearch(params: {
     vectorStore,
     embeddingService,
     logger,
+    includeCandidates,
+    now,
   } = params;
 
   logger?.debug?.(
@@ -139,6 +149,8 @@ export async function executeMemorySearch(params: {
     embeddingService,
     logger,
     filter: isolationFilter,
+    includeCandidates,
+    now,
     logTag: TAG,
   });
 

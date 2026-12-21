@@ -82,6 +82,7 @@ import type {
 } from "./generated/types.js";
 
 export interface ConversationItem extends GeneratedConversationItem {
+  event_time?: string | null;
   /** L0 session isolation dimension returned by query/search responses. */
   session_id?: string;
   /** Team ownership dimension. */
@@ -109,7 +110,11 @@ import {
 /** conversationAdd with session_id defaulting to compatibility bucket. */
 export const conversationAddRequestSchema = z.object({
   session_id: z.string().min(1).default(DEFAULT_ISOLATION_ID),
-  messages: z.array(_conversationItemSchema).min(1).max(100),
+  messages: z.array(_conversationItemSchema.and(z.object({
+    // Explicit null survives query -> import without turning collection time
+    // (the historical timestamp response field) into a claimed event time.
+    event_time: z.iso.datetime().nullable().optional(),
+  }))).min(1).max(100),
 });
 export type ConversationAddRequest = z.infer<typeof conversationAddRequestSchema>;
 
@@ -148,6 +153,8 @@ export type CoreCountRequest = z.infer<typeof coreCountRequestSchema>;
 // ============================
 
 export interface AtomicDetail extends GeneratedAtomicDetail {
+  source_message_ids?: string[];
+  provenance?: import("../core/provenance/contract.js").EvidenceEnvelope;
   /** Monotonic L1 memory version, starts from 0 and increments on update/merge. */
   version: number;
   team_id?: string;
@@ -172,6 +179,7 @@ export interface ScenarioEntry extends Omit<GeneratedScenarioEntry, "version"> {
   summary?: string;
   team_id?: string;
   agent_id?: string;
+  publication_release_id?: string | null;
 }
 
 export interface ScenarioListData {
@@ -180,9 +188,11 @@ export interface ScenarioListData {
 }
 
 export interface ScenarioFile extends Omit<GeneratedScenarioFile, "version"> {
+  provenance?: import("../core/provenance/contract.js").EvidenceEnvelope;
   version?: number;
   team_id?: string;
   agent_id?: string;
+  publication_release_id?: string | null;
 }
 
 export interface ScenarioWriteData extends Omit<GeneratedScenarioWriteData, "version"> {
@@ -192,9 +202,12 @@ export interface ScenarioWriteData extends Omit<GeneratedScenarioWriteData, "ver
 }
 
 export interface CoreFile extends Omit<GeneratedCoreFile, "version"> {
+  provenance?: import("../core/provenance/contract.js").EvidenceEnvelope;
+  injection?: import("../core/profile/injection-policy.js").InjectionDecision;
   version?: number;
   team_id?: string;
   agent_id?: string;
+  publication_release_id?: string | null;
 }
 
 export interface CoreWriteData extends Omit<GeneratedCoreWriteData, "version"> {

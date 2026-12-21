@@ -1,0 +1,287 @@
+._memory-workbench-teambition {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 16px;
+  margin-bottom: 16px;
+  padding: 16px;
+}
+
+._memory-workbench-teambition-summary {
+  display: flex;
+  align-items: center;
+  flex: 1;
+  gap: 10px;
+  min-width: 220px;
+  color: var(--tea-color-text-secondary);
+}
+
+._memory-workbench-teambition-name {
+  min-width: 0;
+}
+
+._memory-workbench-teambition-name h2 {
+  margin: 0;
+  font-size: 14px;
+  line-height: 20px;
+  color: var(--tea-color-text-primary);
+}
+
+._memory-workbench-teambition-name p {
+  margin: 2px 0 0;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--tea-color-text-secondary);
+}
+
+._memory-workbench-teambition-status {
+  margin-left: 6px;
+  padding: 2px 8px;
+  border-radius: 4px;
+  background: var(--tea-color-bg-secondary-default);
+  color: var(--tea-color-text-secondary);
+  font-size: 12px;
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+._memory-workbench-teambition-status.is-connected {
+  background: var(--tea-color-bg-success-lighten-default);
+  color: var(--tea-color-text-success-default);
+}
+
+._memory-workbench-teambition-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+._memory-workbench-teambition-actions button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+._memory-workbench-teambition-refresh {
+  width: 32px;
+  min-width: 32px;
+  height: 32px;
+  padding: 0;
+  justify-content: center;
+}
+
+._memory-workbench-teambition-error {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex-basis: 100%;
+}
+
+._memory-workbench-teambition-loading {
+  flex-basis: 100%;
+  margin: 0;
+  color: var(--tea-color-text-secondary);
+  font-size: 12px;
+}
+
+._memory-workbench-teambition-browser {
+  display: flex;
+  flex-direction: column;
+  flex-basis: 100%;
+  gap: 12px;
+  min-width: 0;
+  padding-top: 16px;
+  border-top: 1px solid var(--tea-color-border-secondary-default);
+}
+
+._memory-workbench-teambition-browser button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+
+._memory-workbench-teambition-filters {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 12px;
+}
+
+._memory-workbench-teambition-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+._memory-workbench-teambition-label {
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--tea-color-text-secondary);
+}
+
+._memory-workbench-teambition-empty {
+  margin: 0;
+  padding: 12px 0;
+  font-size: 12px;
+  line-height: 20px;
+  color: var(--tea-color-text-secondary);
+  text-align: center;
+}
+
+._memory-workbench-teambition-tasks {
+  min-width: 0;
+}
+
+._memory-workbench-teambition-tasks-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+}
+
+._memory-workbench-teambition-tasks-head h3 {
+  margin: 0;
+  font-size: 14px;
+  line-height: 20px;
+  color: var(--tea-color-text-primary);
+}
+
+._memory-workbench-teambition-tasks-head > span {
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--tea-color-bg-secondary-default);
+  color: var(--tea-color-text-secondary);
+  font-size: 11px;
+  line-height: 16px;
+  white-space: nowrap;
+}
+
+._memory-workbench-teambition-tasks-head button {
+  margin-left: auto;
+}
+
+._memory-workbench-teambition-task-list {
+  margin: 8px 0 0;
+  padding: 0;
+  border-top: 1px solid var(--tea-color-border-secondary-default);
+  list-style: none;
+}
+
+._memory-workbench-teambition-task-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  min-width: 0;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--tea-color-border-secondary-default);
+}
+
+._memory-workbench-teambition-task-info {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 200px;
+}
+
+._memory-workbench-teambition-task-title {
+  align-self: flex-start;
+  justify-content: flex-start;
+  max-width: 100%;
+  padding: 0;
+  border: 0;
+  border-radius: 2px;
+  background: transparent;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--tea-color-text-primary);
+  text-align: left;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+._memory-workbench-teambition-task-title:hover {
+  color: var(--tea-color-text-brand-default);
+  text-decoration: underline;
+}
+
+._memory-workbench-teambition-task-title:focus-visible {
+  outline: 2px solid var(--tea-color-text-brand-default);
+  outline-offset: 2px;
+}
+
+._memory-workbench-teambition-task-title:disabled {
+  color: var(--tea-color-text-primary);
+  text-decoration: none;
+  cursor: default;
+}
+
+._memory-workbench-teambition-task-meta {
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--tea-color-text-secondary);
+  overflow-wrap: anywhere;
+}
+
+._memory-workbench-teambition-task-execution {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  color: var(--tea-color-text-secondary);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+._memory-workbench-teambition-task-actions {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-left: auto;
+}
+
+._memory-workbench-teambition-pagination {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 12px;
+  min-height: 32px;
+  margin-top: 8px;
+}
+
+._memory-workbench-teambition-pagination > span {
+  min-width: 56px;
+  font-size: 12px;
+  color: var(--tea-color-text-secondary);
+  text-align: center;
+  white-space: nowrap;
+}
+
+._memory-workbench-teambition .is-spinning {
+  animation: memory-workbench-teambition-spin 0.9s linear infinite;
+}
+
+@keyframes memory-workbench-teambition-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  ._memory-workbench-teambition .is-spinning {
+    animation: none;
+  }
+}
+
+@media (max-width: 640px) {
+  ._memory-workbench-teambition-task-actions {
+    width: 100%;
+    margin-left: 0;
+    justify-content: flex-end;
+  }
+}

@@ -71,6 +71,8 @@ cp config/metadata-instances.example.json config/metadata-instances.json
 
 环境变量说明见 `.env.example`，实例注册表字段说明见 `config/metadata-instances.README.md`。
 
+团队原型的索赔单编辑器使用 Panel 同源路径 `/prototype-editor/`。在 erp-front 的 `apps/prototype` 目录运行 `pnpm exec vite build --base=/prototype-editor/`，将构建目录的绝对路径设为 Panel 的 `PROTOTYPE_EDITOR_DIST_DIR`。也可将构建产物放入 Panel 静态目录的 `prototype-editor/` 子目录。两种方式均通过成员现有的 Panel 登录身份访问共享版本。
+
 ### 3. 启动后端
 
 ```bash

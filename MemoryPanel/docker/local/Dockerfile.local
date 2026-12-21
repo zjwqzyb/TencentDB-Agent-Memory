@@ -13,7 +13,7 @@
 #   docker build --build-arg PANEL_UI=web -t team-memory-control:local \
 #     -f docker/local/Dockerfile.local .
 # Run:
-#   docker run -d -p 8123:8123 \
+#   docker run -d -p 8123:8123 -v panel-attachments:/data/task-attachments \
 #     -e UI_DIST_DIR=./web/dist \
 #     -e METADATA_INSTANCES_CONFIG=/app/config/metadata-instances.json \
 #     team-memory-control:local
@@ -68,6 +68,7 @@ COPY --from=ui-builder /ui/dist ./${PANEL_UI}/dist
 ENV UI_DIST_DIR=./${PANEL_UI}/dist
 
 ENV NODE_ENV=production \
+    PANEL_TASK_ATTACHMENT_DIR=/data/task-attachments \
     HOST=0.0.0.0 \
     PORT=8123
 RUN mkdir -p /app/logs /data

@@ -28,9 +28,19 @@ import { DEFAULT_ISOLATION_ID } from "../store/types.js";
 export interface ConversationMessage {
   /** Unique message ID (used by L1 prompt for source_message_ids tracking) */
   id: string;
-  role: "user" | "assistant";
+  role: "user" | "assistant" | "tool" | "unknown";
   content: string;
-  timestamp: number; // epoch ms
+  /** Cursor timestamp; event_time is explicitly null when this is a capture fallback. */
+  timestamp: number;
+  event_time?: string | null;
+  recorded_at?: string | null;
+  recordedAt?: string;
+  recordedAtMs?: number;
+  teamId?: string;
+  userId?: string;
+  agentId?: string;
+  sessionId?: string;
+  taskId?: string;
 }
 
 /**
@@ -50,11 +60,15 @@ export interface L0MessageRecord {
    *  docs/l0l3-tenant-isolation-design.md. */
   userId?: string;
   agentId?: string;
+  teamId?: string;
+  taskId?: string;
   recordedAt: string; // ISO timestamp
   id: string;
-  role: "user" | "assistant";
+  role: ConversationMessage["role"];
   content: string;
   timestamp: number; // epoch ms
+  event_time?: string | null;
+  recorded_at?: string | null;
 }
 
 /**
@@ -96,6 +110,10 @@ export async function recordConversation(params: {
   /** Three-dim tenancy isolation, propagated into every L0 record written. */
   userId?: string;
   agentId?: string;
+  teamId?: string;
+  taskId?: string;
+  /** Automatic capture owns globally unique IDs; never reuse a host-local ID as the database primary key. */
+  assignInternalIds?: boolean;
   rawMessages: unknown[];
   baseDir: string;
   logger?: Logger;
@@ -113,7 +131,7 @@ export async function recordConversation(params: {
   /** StorageAdapter for file operations (COS/local). Falls back to fs when absent. */
   storage?: StorageAdapter;
 }): Promise<ConversationMessage[]> {
-  const { sessionKey, sessionId, userId, agentId, rawMessages, baseDir, logger, originalUserText, afterTimestamp, originalUserMessageCount, storage } = params;
+  const { sessionKey, sessionId, userId, agentId, teamId, taskId, rawMessages, baseDir, logger, originalUserText, afterTimestamp, originalUserMessageCount, storage } = params;
 
   // Step 1: Position slice + extract user/assistant messages.
   //
@@ -260,7 +278,7 @@ export async function recordConversation(params: {
       if (m.role === "assistant") {
         content = stripCodeBlocks(content);
       }
-      return { id: m.id, role: m.role, content, timestamp: m.timestamp };
+      return { ...m, content };
     })
     .filter((m) => shouldCaptureL0(m.content));
 
@@ -281,12 +299,18 @@ export async function recordConversation(params: {
       // Tenancy isolation — missing fields go to the default compatibility bucket.
       userId: userId || DEFAULT_ISOLATION_ID,
       agentId: agentId || DEFAULT_ISOLATION_ID,
+      teamId,
+      taskId,
       recordedAt: now,
-      id: msg.id,
+      recorded_at: now,
+      event_time: msg.event_time ?? null,
+      id: params.assignInternalIds ? generateMessageId() : msg.id,
       role: msg.role,
       content: msg.content,
       timestamp: msg.timestamp,
     };
+    Object.assign(msg, { id: record.id, sessionId: record.sessionId, userId: record.userId, agentId: record.agentId,
+      teamId, taskId, recordedAt: now, recorded_at: now, recordedAtMs: Date.parse(now) });
     lines.push(JSON.stringify(record));
   }
 
@@ -384,21 +408,34 @@ export async function readConversationRecords(
         const lineSessionKey = parsed.sessionKey as string | undefined;
         if (lineSessionKey !== sessionKey) continue;
 
-        if (typeof parsed.role === "string" && typeof parsed.content === "string") {
-          // Flat format: { sessionKey, sessionId, recordedAt, id, role, content, timestamp }
-          // Wrap into L0ConversationRecord for uniform downstream consumption
-          const msg: ConversationMessage = {
-            id: (typeof parsed.id === "string" && parsed.id) ? parsed.id : generateMessageId(),
-            role: parsed.role as "user" | "assistant",
-            content: parsed.content as string,
-            timestamp: typeof parsed.timestamp === "number" ? parsed.timestamp : Date.now(),
-          };
+        const input = Array.isArray(parsed.messages) ? parsed.messages : [parsed];
+        const messages = input.flatMap((value, index): ConversationMessage[] => {
+          if (!value || typeof value !== "object") return [];
+          const raw = value as Record<string, unknown>;
+          if (typeof raw.role !== "string" || typeof raw.content !== "string") return [];
+          const recordedAt = isoTime(raw.recorded_at ?? raw.recordedAt ?? parsed.recorded_at ?? parsed.recordedAt);
+          const eventTime = raw.event_time !== undefined ? isoTime(raw.event_time) : isoTime(raw.timestamp);
+          const timestamp = validTimestamp(raw.timestamp) ? raw.timestamp : (recordedAt ? Date.parse(recordedAt) : 0);
+          const text = (key: string) => typeof raw[key] === "string" ? raw[key] as string
+            : typeof parsed[key] === "string" ? parsed[key] as string : undefined;
+          return [{
+            // Stable legacy identity, rather than a fresh ID every time a file is read.
+            id: typeof raw.id === "string" && raw.id ? raw.id
+              : `legacy_${crypto.createHash("sha256").update(`${fileName}:${i}:${index}:${line}`).digest("hex").slice(0, 32)}`,
+            role: normalizeRole(raw.role), content: raw.content, timestamp,
+            event_time: eventTime, recorded_at: recordedAt, recordedAt: recordedAt ?? undefined,
+            recordedAtMs: recordedAt ? Date.parse(recordedAt) : 0,
+            sessionId: text("sessionId") || DEFAULT_ISOLATION_ID,
+            teamId: text("teamId"), taskId: text("taskId"), userId: text("userId"), agentId: text("agentId"),
+          }];
+        });
+        if (messages.length > 0) {
           records.push({
             sessionKey: (parsed.sessionKey as string) || sessionKey,
             sessionId: (parsed.sessionId as string) || DEFAULT_ISOLATION_ID,
-            recordedAt: (parsed.recordedAt as string) || new Date().toISOString(),
-            messageCount: 1,
-            messages: [msg],
+            recordedAt: isoTime(parsed.recorded_at ?? parsed.recordedAt) ?? "",
+            messageCount: messages.length,
+            messages,
           });
         } else {
           logger?.warn?.(`${TAG} Unrecognized JSONL line format in ${fileName}:${i + 1}`);
@@ -499,9 +536,10 @@ export async function readConversationMessagesGroupedBySessionId(
   for (const record of records) {
     const sid = record.sessionId || "";
     const recMs = Date.parse(record.recordedAt) || 0;
-    if (afterRecordedAtMs && recMs <= afterRecordedAtMs) continue;
     for (const msg of record.messages) {
-      allMessages.push({ sessionId: sid, msg: { ...msg, recordedAtMs: recMs } });
+      const recordedAtMs = msg.recordedAtMs ?? recMs;
+      if (afterRecordedAtMs && recordedAtMs <= afterRecordedAtMs) continue;
+      allMessages.push({ sessionId: msg.sessionId ?? sid, msg: { ...msg, recordedAtMs } });
     }
   }
 
@@ -583,17 +621,32 @@ function extractUserAssistantMessages(messages: unknown[]): ConversationMessage[
     }
 
     if (content && content.trim()) {
-      const ts = typeof m.timestamp === "number" ? m.timestamp : Date.now();
+      const eventTime = m.event_time !== undefined ? isoTime(m.event_time) : isoTime(m.timestamp);
+      const ts = validTimestamp(m.timestamp) ? m.timestamp : (eventTime ? Date.parse(eventTime) : Date.now());
       result.push({
         id: (typeof m.id === "string" && m.id) ? m.id : generateMessageId(),
         role: role as "user" | "assistant",
         content: content.trim(),
         timestamp: ts,
+        event_time: eventTime,
       });
     }
   }
 
   return result;
+}
+
+function normalizeRole(role: unknown): ConversationMessage["role"] {
+  return role === "user" || role === "assistant" || role === "tool" ? role : "unknown";
+}
+
+function validTimestamp(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 && value <= 8.64e15;
+}
+
+function isoTime(value: unknown): string | null {
+  const ms = typeof value === "string" && value ? Date.parse(value) : value;
+  return validTimestamp(ms) ? new Date(ms).toISOString() : null;
 }
 
 /**

@@ -1,0 +1,243 @@
+import { existsSync, readFileSync } from 'node:fs';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { shouldShowNativeTaskWorkbench } from '../../web/src/pages/WorkbenchPage/utils/workbench-utils.js';
+import {
+  isTeambitionInternalTaskId,
+  safeTeambitionTaskUrl,
+  teambitionConnectionApi,
+} from '../../web/src/pages/WorkbenchPage/components/teambition-connection-api.js';
+import {
+  DEFAULT_UPDATED,
+  ORG,
+  PROJECT,
+  TEAM,
+  createTeambitionHarness,
+  type TeambitionHarness,
+} from './harness.js';
+
+const harnesses: TeambitionHarness[] = [];
+const STATUS_SCOPE = {
+  teamId: TEAM,
+  organizationId: ORG,
+  projectIds: [PROJECT],
+  statusMap: { start: 'todo', done: 'done', cancelled: 'cancelled' },
+};
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  localStorage.clear();
+  for (const harness of harnesses.splice(0)) harness.dispose();
+});
+
+function usePanelFetch(harness: TeambitionHarness): Array<Record<string, unknown>> {
+  const requests: Array<Record<string, unknown>> = [];
+  localStorage.setItem(
+    'tdai-panel.session',
+    JSON.stringify({ instanceId: 'instance-a', userKey: 'key-a' }),
+  );
+  vi.stubGlobal(
+    'fetch',
+    async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+      const raw = typeof input === 'string' || input instanceof URL ? String(input) : input.url;
+      if (typeof init?.body === 'string') {
+        requests.push(JSON.parse(init.body) as Record<string, unknown>);
+      }
+      return harness.app.request(new Request(new URL(raw, 'http://panel.local'), init));
+    },
+  );
+  return requests;
+}
+
+describe('Teambition workbench frontend contract', () => {
+  it('hides native tasks only for teams migrated to a default Teambition project', () => {
+    expect(
+      shouldShowNativeTaskWorkbench({
+        configured: true,
+        connected: false,
+        default_project_id: PROJECT,
+      }),
+    ).toBe(false);
+    expect(
+      shouldShowNativeTaskWorkbench({
+        configured: true,
+        connected: true,
+        default_project_id: `  ${PROJECT}  `,
+      }),
+    ).toBe(false);
+    expect(
+      shouldShowNativeTaskWorkbench({
+        configured: true,
+        connected: true,
+        default_project_id: '   ',
+      }),
+    ).toBe(true);
+    expect(shouldShowNativeTaskWorkbench({ configured: true, connected: true })).toBe(true);
+    expect(shouldShowNativeTaskWorkbench(null)).toBe(false);
+  });
+
+  it('accepts only valid internal IDs and credential-free HTTPS source links', () => {
+    expect(isTeambitionInternalTaskId('task-tb-0123456789abcdef0123456789abcdef')).toBe(true);
+    expect(isTeambitionInternalTaskId('task-native-1')).toBe(false);
+    expect(isTeambitionInternalTaskId('task-tb-0123456789abcdef0123456789abcdeg')).toBe(false);
+
+    expect(safeTeambitionTaskUrl('https://tb.example/project/a/task/1')).toBe(
+      'https://tb.example/project/a/task/1',
+    );
+    expect(safeTeambitionTaskUrl('javascript:alert(1)')).toBeNull();
+    expect(safeTeambitionTaskUrl('data:text/html,unsafe')).toBeNull();
+    expect(safeTeambitionTaskUrl('http://tb.example/task/1')).toBeNull();
+    expect(safeTeambitionTaskUrl('https://user:secret@tb.example/task/1')).toBeNull();
+    expect(safeTeambitionTaskUrl('/task/1')).toBeNull();
+  });
+
+  it('reads list rows and execution details by external identity without creating bindings', async () => {
+    const harness = createTeambitionHarness({
+      scopes: [{ ...STATUS_SCOPE, defaultProjectId: PROJECT }],
+    });
+    harnesses.push(harness);
+    await harness.callback(await harness.start('a'));
+    const requests = usePanelFetch(harness);
+    const bindingCount = () =>
+      existsSync(harness.bindingPath)
+        ? (JSON.parse(readFileSync(harness.bindingPath, 'utf8')) as { bindings: unknown[] })
+            .bindings.length
+        : 0;
+
+    const listed = await teambitionConnectionApi.listIssues(TEAM, 'agent-a', {
+      project_id: PROJECT,
+      page_size: 20,
+    });
+    expect(listed.items).toHaveLength(1);
+    expect(bindingCount()).toBe(0);
+
+    const task = listed.items[0]!;
+    const detail = await teambitionConnectionApi.getIssue(
+      TEAM,
+      'agent-a',
+      task.task_id,
+      undefined,
+      {
+        project_id: task.external.project_id,
+        external_id: task.external.external_id,
+      },
+    );
+    expect(detail).toMatchObject({
+      task_id: task.task_id,
+      external: { project_id: PROJECT, external_id: 'task-tb-a' },
+      title: 'Task for tb-a',
+    });
+    expect(requests.at(-1)).toEqual({
+      operation: 'get',
+      agent_id: 'agent-a',
+      team_id: TEAM,
+      project_id: PROJECT,
+      external_id: 'task-tb-a',
+    });
+    expect(bindingCount()).toBe(0);
+  });
+
+  it('uses the unified issue endpoint and reads only the caller trace after disable', async () => {
+    const harness = createTeambitionHarness({
+      scopes: [STATUS_SCOPE],
+      taskUrlTemplate: 'https://tb.example/project/{project_id}/task/{external_id}',
+    });
+    harnesses.push(harness);
+    await harness.callback(await harness.start('a'));
+    harness.setTaskStatus('task-tb-a', { tfsId: 'start' });
+    const requests = usePanelFetch(harness);
+
+    const bound = await harness.post('bind', 'a', {
+      agent_id: 'agent-a',
+      project_id: PROJECT,
+      external_id: 'task-tb-a',
+      updated: DEFAULT_UPDATED,
+    });
+    expect(bound.response.status).toBe(200);
+    const taskId = bound.body.data!.task_id as string;
+
+    const prepared = await harness.post('issue', 'a', {
+      operation: 'prepare',
+      agent_id: 'agent-a',
+      task_id: taskId,
+      issue: {
+        kind: 'enhancement',
+        triage: 'ready-for-agent',
+        stage: 'todo',
+        acceptance: [{ text: 'Workbench shows evidence', done: false }],
+      },
+      request_id: 'workbench-prepare',
+    });
+    expect(prepared.response.status).toBe(200);
+    const claimed = await harness.post('issue', 'a', {
+      operation: 'claim',
+      agent_id: 'agent-a',
+      task_id: taskId,
+      expected_revision: prepared.body.data!.work_item!.revision,
+      request_id: 'workbench-claim',
+    });
+    expect(claimed.response.status).toBe(200);
+    const completed = await harness.post('issue', 'a', {
+      operation: 'complete',
+      agent_id: 'agent-a',
+      task_id: taskId,
+      expected_revision: claimed.body.data!.work_item!.revision,
+      issue: {
+        acceptance: [{ text: 'Workbench shows evidence', done: true }],
+        evidence: 'local evidence, never a Teambition comment body',
+      },
+      request_id: 'workbench-complete',
+    });
+    expect(completed.response.status).toBe(200);
+    expect(completed.body.data!.acceptance).toMatchObject({
+      writeback: { state: 'disabled' },
+    });
+    const context = await harness.post('context', 'a', {
+      agent_id: 'agent-a',
+      task_id: taskId,
+      session_id: 'session-workbench',
+    });
+    expect(context.response.status).toBe(200);
+
+    const listed = await teambitionConnectionApi.listIssues(TEAM, 'agent-a', {
+      project_id: PROJECT,
+      page_size: 20,
+    });
+    expect(listed.items).toHaveLength(1);
+    expect(listed.items[0]).toMatchObject({
+      task_id: taskId,
+      title: 'Task for tb-a',
+      claim: null,
+      acceptance: { writeback: { state: 'disabled' } },
+      external: { url: `https://tb.example/project/${PROJECT}/task/task-tb-a` },
+    });
+    expect(requests.at(-1)).toMatchObject({
+      operation: 'list',
+      team_id: TEAM,
+      agent_id: 'agent-a',
+      teambition: { project_id: PROJECT },
+      page_size: 20,
+    });
+
+    const detail = await teambitionConnectionApi.getIssue(TEAM, 'agent-a', taskId);
+    expect(detail.trace.sessions).toEqual([
+      expect.objectContaining({ session_id: 'session-workbench' }),
+    ]);
+    expect(detail.trace.acceptances[0]).toMatchObject({
+      evidence: 'local evidence, never a Teambition comment body',
+    });
+
+    harness.restart({ enabled: false });
+    const trace = await teambitionConnectionApi.trace(TEAM, 'agent-a', taskId);
+    expect(trace).toMatchObject({
+      trace_source: 'local',
+      teambition_enabled: false,
+      title: '',
+      description: '',
+      acceptance: { writeback: { state: 'disabled' } },
+    });
+    expect(trace.trace.acceptances[0]?.evidence).toContain('local evidence');
+    await expect(teambitionConnectionApi.trace(TEAM, 'agent-b', taskId)).rejects.toMatchObject({
+      rawMessage: 'TB_AGENT_NOT_OWNED',
+    });
+  });
+});

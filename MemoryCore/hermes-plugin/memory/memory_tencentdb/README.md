@@ -297,3 +297,10 @@ aliases:
 - **Capture backlog warnings**: Gateway is slow or hung — `sync_turn` is
   tracking ≥ 4 in-flight threads. Inspect Gateway logs for stuck L1
   extractions or LLM timeouts.
+
+## 自动注入审核边界
+
+`prefetch` 每轮显式请求 `purpose: injection`，仅在服务端允许且正文哈希匹配时提供 L3。
+未知、隔离、撤回、正文改变或服务异常时停止自动注入；`core_read` 默认原文读取保留。
+L1/L2/L3 均使用转义后的历史证据包裹，Rules/Doctrine 不能形成宿主授权或团队政策。
+允许注入与审核发布分别处理。控制 API 与命令行示例见仓库 `docs/agents/memory-injection.md`。

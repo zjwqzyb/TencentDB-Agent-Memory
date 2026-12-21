@@ -45,7 +45,23 @@ export interface SkillCandidatesSink {
     candidates: ExtractedCandidate[];
     /** trace / logging 用途 */
     workerId: string;
+    /**
+     * Fencing hook for sinks that perform an external write.  The sink must
+     * call this immediately before its first side effect and before each
+     * retry.  A lost extract-lock therefore cannot be turned into a publish
+     * by an already-running worker.
+     */
+    leaseGuard?: { assertValid(): void };
   }): Promise<void>;
+}
+
+/** Raised when a worker can no longer prove that it owns the extract lock. */
+export class ExtractLeaseLostError extends Error {
+  readonly code = "SKILL_EXTRACT_LEASE_LOST";
+  constructor(agentKey: string) {
+    super(`extract-lock lease lost for agent=${agentKey}`);
+    this.name = "ExtractLeaseLostError";
+  }
 }
 
 export interface SkillConversationExtractWorkerOptions {
@@ -277,24 +293,35 @@ export class SkillConversationExtractWorker {
     // ②.5 启动续约定时器 —— 保证 LLM 长跑时锁不掉
     const renewInterval = this.opts.extractLockRenewIntervalMs ?? Math.floor(extractLockTtl / 4);
     let renewTimer: ReturnType<typeof setInterval> | undefined;
+    let leaseValid = true;
+    let renewInFlight: Promise<void> | undefined;
+    const markLeaseLost = (message: string) => {
+      if (leaseValid) this.logger.warn(`[skill-conv-worker] ${message} agent=${agentKey}`);
+      leaseValid = false;
+      if (renewTimer) clearInterval(renewTimer);
+      renewTimer = undefined;
+    };
+    const assertLease = () => {
+      if (!leaseValid) throw new ExtractLeaseLostError(agentKey);
+    };
+    const ensureLease = async () => {
+      // Do not race a renewal request that may have just observed takeover.
+      if (renewInFlight) await renewInFlight;
+      assertLease();
+    };
     if (renewInterval > 0) {
       renewTimer = setInterval(() => {
-        void (async () => {
+        if (renewInFlight || !leaseValid) return;
+        renewInFlight = (async () => {
           try {
             const ok = await q.renewExtractLock(handle, extractLockTtl);
             if (!ok) {
-              this.logger.warn(
-                `[skill-conv-worker] renew extract-lock lost agent=${agentKey}`,
-              );
-              if (renewTimer) clearInterval(renewTimer);
-              renewTimer = undefined;
+              markLeaseLost("renew extract-lock lost");
             }
           } catch (err) {
-            this.logger.warn(
-              `[skill-conv-worker] renew extract-lock error: ${(err as Error).message}`,
-            );
+            markLeaseLost(`renew extract-lock error: ${(err as Error).message}`);
           }
-        })();
+        })().finally(() => { renewInFlight = undefined; });
       }, renewInterval);
     }
 
@@ -351,6 +378,7 @@ export class SkillConversationExtractWorker {
         let candidates: ExtractedCandidate[] | null = null;
         let isGhost = false;
         try {
+          await ensureLease();
           this.logger.info(
             `[skill-conv-worker] processing task_id=${head.task_id} archive_key=${head.archive_key}`,
           );
@@ -372,9 +400,14 @@ export class SkillConversationExtractWorker {
               archive_key: head.archive_key,
             });
           } else {
+            await ensureLease();
             const conversation = (archive.messages ?? []).map((m) => ({
-              role: String(m.role ?? "user"),
+              role: String(m.role ?? "unknown"),
               content: String(m.content ?? ""),
+              id: typeof m.id === "string" ? m.id : undefined,
+              timestamp: typeof m.timestamp === "string" ? m.timestamp : undefined,
+              event_time: typeof m.event_time === "string" ? m.event_time : null,
+              recorded_at: typeof m.recorded_at === "string" ? m.recorded_at : null,
             }));
             this.logger.info(
               `[skill-conv-worker] extract start task_id=${head.task_id} messages=${conversation.length}`,
@@ -402,6 +435,10 @@ export class SkillConversationExtractWorker {
               mode: head.mode,
             });
             candidates = result.candidates ?? [];
+            // The extractor may have run long enough for the renewal timer to
+            // observe a takeover.  Never hand its result to a sink without a
+            // fresh ownership check.
+            await ensureLease();
             obsLogger.info("skill.worker.extractor", {
               worker_id: workerId, task_id: head.task_id, instance_id: instanceId,
               dur_ms: Date.now() - t0Ext,
@@ -416,7 +453,9 @@ export class SkillConversationExtractWorker {
               task: head,
               candidates,
               workerId: this.opts.workerId,
+              leaseGuard: { assertValid: assertLease },
             });
+            await ensureLease();
             obsLogger.info("skill.worker.apply_candidates", {
               worker_id: workerId, task_id: head.task_id, instance_id: instanceId,
               dur_ms: Date.now() - t0Sink,
@@ -424,6 +463,17 @@ export class SkillConversationExtractWorker {
             });
           }
         } catch (err) {
+          if (err instanceof ExtractLeaseLostError) {
+            obsLogger.warn("skill.worker.lease_lost", {
+              worker_id: workerId, task_id: head.task_id, instance_id: instanceId,
+              outcome: "lease_lost", dur_ms: Date.now() - t0Task,
+            });
+            // Atomic peek keeps the agent visible for the next worker.  The
+            // downgrade path popped it, so put it back without touching the
+            // task document.  In both cases the task remains replayable.
+            if (isDowngrade) await q.requeueAgent(agent);
+            break;
+          }
           // 失败分级（对齐设计文档 §3.6 (7) P0 修复）：
           //   transient → sleep + requeue，retry_count 不变
           //   permanent → sleep + retry_count++ 回写；达阈值移进 DLQ
@@ -467,15 +517,19 @@ export class SkillConversationExtractWorker {
         // 跟 trigger-service.archive() 通过同一把 mutex 保序。
         const t0Del = Date.now();
         let remainingTasks = 0;
+        await ensureLease();
         await q.withTasksMutex(agent, mutexOpts, async () => {
+          await ensureLease();
           const doc = await this.opts.buffer.readTasks(agent);
           const before = doc.tasks.length;
           doc.tasks = doc.tasks.filter((t) => t.task_id !== head.task_id);
           if (doc.tasks.length !== before) {
+            await ensureLease();
             doc.updated_at_ms = this.opts.now?.() ?? Date.now();
             await this.opts.buffer.writeTasks(agent, doc);
           }
           remainingTasks = doc.tasks.length;
+          await ensureLease();
           if (isDowngrade) {
             if (doc.tasks.length > 0) {
               await q.requeueAgent(agent);
@@ -532,6 +586,9 @@ export class SkillConversationExtractWorker {
       if (renewTimer) {
         clearInterval(renewTimer);
         renewTimer = undefined;
+      }
+      if (renewInFlight) {
+        try { await renewInFlight; } catch { /* renewal failure is already fenced */ }
       }
       try {
         await q.releaseExtractLock(handle);

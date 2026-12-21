@@ -14,6 +14,8 @@
 
 本地 standalone Gateway 推荐：`http://127.0.0.1:8420`，`apiKey = "local"`，`instanceId = "default"`，isolation 三元组均为 `"default"`（对齐 `DEFAULT_ISOLATION_ID`）。若 Gateway 启用了 `TDAI_GATEWAY_API_KEY`，`server.apiKey` 须一致。
 
+自动注入边界和支持矩阵见 [injection-boundary.md](docs/injection-boundary.md)。L3 默认未知且不注入；仅服务端对当前正文显式允许后，才作为历史证据注入。每轮刷新，服务失败不复用旧正文；手动原文核查保留。
+
 更多设计说明见：`../docs/design/2026-07-20-v3-plugin-install-dual-mode-design.md`、`docs/architecture.md`。
 
 ## 架构

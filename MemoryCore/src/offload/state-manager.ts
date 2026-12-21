@@ -107,6 +107,8 @@ export class OffloadStateManager {
   // ─── Fault tolerance fields ─────────────────────────────────────────────
   /** Per-chunk consecutive L1 failure count. Key = first toolCallId of the chunk. */
   _l1ChunkFailCounts = new Map<string, number>();
+  /** Chunks that exhausted automatic retries and require an explicit replay. */
+  _l1ManualReplayRequired = new Set<string>();
   /** Consecutive L1.5 all-null response count. Reset to 0 on successful judgment. */
   l15ConsecutiveNullCount = 0;
 
@@ -179,6 +181,22 @@ export class OffloadStateManager {
 
   isProcessed(toolCallId: string): boolean {
     return this.processedToolCallIds.has(toolCallId);
+  }
+
+  /** Keep failed input durable without allowing an automatic hot retry loop. */
+  requireL1ManualReplay(chunkKey: string): void {
+    this._l1ManualReplayRequired.add(chunkKey);
+  }
+
+  isL1ManualReplayRequired(chunkKey: string): boolean {
+    return this._l1ManualReplayRequired.has(chunkKey);
+  }
+
+  /** Explicit operator action to make one exhausted chunk eligible again. */
+  replayL1Chunk(chunkKey: string): boolean {
+    const existed = this._l1ManualReplayRequired.delete(chunkKey);
+    if (existed) this._l1ChunkFailCounts.delete(chunkKey);
+    return existed;
   }
 
   // ─── Active MMD ──────────────────────────────────────────────────────────
@@ -302,6 +320,7 @@ export class OffloadStateManager {
       this._reconcileRetries = new Map();
       this._pendingParams = new Map();
       this._l1ChunkFailCounts = new Map();
+      this._l1ManualReplayRequired = new Set();
       this.l15ConsecutiveNullCount = 0;
     } catch {
       this.confirmedOffloadIds = new Set();

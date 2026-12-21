@@ -12,6 +12,9 @@
 
 import type * as http from "node:http";
 import type { ZodType } from "zod";
+import { memoryInjectionGetSchema, memoryInjectionUpdateSchema, type ProfileReader } from "../service/memory-injection-service.js";
+import { MemoryPublicationService, memoryPublicationGetSchema, memoryPublicationUpdateSchema, type PublicationResolver } from "../service/memory-publication-service.js";
+import { redactInjectionMetadata } from "../../core/profile/injection-policy.js";
 import {
   successEnvelope,
   errorEnvelope,
@@ -54,6 +57,8 @@ const TAG = "[META-V3]";
 export interface V3MetaRouterDeps {
   getMetadataService: (instanceId: string) => MetadataService | undefined | Promise<MetadataService | undefined>;
   logger: Logger;
+  resolvePublication?: (instanceId: string, teamId: string, agentId: string) => ReturnType<PublicationResolver>;
+  readL3Content?: (instanceId: string, teamId: string, agentId: string) => Promise<string | null>;
   /**
    * 返回当前 Core 部署支持的 agent 列表。
    * 供 §6.A supported-agents 接口回响,以及 groups/create + update 时的 agents
@@ -66,6 +71,8 @@ export interface V3MetaRouterDeps {
 /** 供 handler 消费的运行时依赖(bind 层传入的第 4 参数)。 */
 export interface V3MetaRouterRuntimeDeps {
   getSupportedAgents: () => import("../types.js").SupportedAgent[];
+  readL3Content?: ProfileReader;
+  resolvePublication?: PublicationResolver;
 }
 
 type Ctx = V3AuthContext;
@@ -303,6 +310,22 @@ const routeTable: Record<string, Handler> = {
   }),
 
   // Asset
+  [`${V3_PREFIX}/memory-publication/get`]: bind(memoryPublicationGetSchema, (d, c, s, _r, deps) => {
+    if (!deps.resolvePublication) throw new MetadataError("publication_unavailable", "Publication storage unavailable");
+    return new MemoryPublicationService(s, deps.resolvePublication).get(d, c);
+  }),
+  [`${V3_PREFIX}/memory-publication/update`]: bind(memoryPublicationUpdateSchema, (d, c, s, _r, deps) => {
+    if (!deps.resolvePublication) throw new MetadataError("publication_unavailable", "Publication storage unavailable");
+    return new MemoryPublicationService(s, deps.resolvePublication).update(d, c);
+  }),
+  [`${V3_PREFIX}/memory-injection/get`]: bind(memoryInjectionGetSchema, (d, c, s, _r, deps) => {
+    if (!deps.readL3Content) throw new MetadataError("injection_unavailable", "Profile storage unavailable");
+    return s.memoryInjection.get(d, c, deps.readL3Content);
+  }),
+  [`${V3_PREFIX}/memory-injection/update`]: bind(memoryInjectionUpdateSchema, (d, c, s, _r, deps) => {
+    if (!deps.readL3Content) throw new MetadataError("injection_unavailable", "Profile storage unavailable");
+    return s.memoryInjection.update(d, c, deps.readL3Content);
+  }),
   [`${V3_PREFIX}/asset/create`]: bind(S.assetCreateSchema, (d, c, s) => s.createAssetForCaller(d, c)),
   // 调用者视角读（水平越权修复）：无权访问返回 null → 404，不泄露资产存在性
   [`${V3_PREFIX}/asset/get`]: bind(S.assetGetSchema, async (d, c, s) => orNotFound(await s.getAssetForCaller(d.asset_id, c), "asset_not_found", d.asset_id)),
@@ -514,10 +537,6 @@ function mapErrorCode(code: string): number {
     case "invalid_issue":
     case "invalid_user_ids":
       return 400;
-    case "invalid_prototype":
-      return 422;
-    case "prototype_unavailable":
-      return 503;
     case "user_inactive":
       return 403;
     case "user_key_not_found":
@@ -527,9 +546,17 @@ function mapErrorCode(code: string): number {
       return 404;
     case "EXTRACTION_ALREADY_CONFIGURED":
     case "WRITE_CONFLICT":
+    case "injection_conflict":
+    case "publication_conflict":
     case "TEST_REQUIRED":
     case "TEST_STALE":
       return 409;
+    case "prototype_unavailable":
+    case "publication_unavailable":
+      return 503;
+    case "invalid_prototype":
+    case "invalid_publication":
+      return 422;
     case "PERMISSION_DENIED":
       return 403;
     case "AGENTS_OVERLAP":
@@ -639,8 +666,14 @@ export async function handleV3MetaRoute(
         deps.logger.debug?.(`${TAG} ${pathname} instance=${instanceId} user=${ctx.userId ?? "(admin)"}`);
         const runtime: V3MetaRouterRuntimeDeps = {
           getSupportedAgents: deps.getSupportedAgents,
+          resolvePublication: deps.resolvePublication ? (team, agent) => deps.resolvePublication!(instanceId, team, agent) : undefined,
+          readL3Content: deps.readL3Content ? (team, agent) => deps.readL3Content!(instanceId, team, agent) : undefined,
         };
-        const envelope = await handler(body, ctx, svc, requestId, runtime);
+        const rawEnvelope = await handler(body, ctx, svc, requestId, runtime);
+        // Memory injection metadata is unrelated to opaque, versioned component properties.
+        const versionedContent = pathname.startsWith(V3_PREFIX + "/prototype/page/")
+          || pathname.startsWith(V3_PREFIX + "/prototype/contract/");
+        const envelope = versionedContent ? rawEnvelope : redactInjectionMetadata(rawEnvelope);
         const httpStatus = envelope.code === 0 ? 200 : envelope.code >= 400 && envelope.code < 600 ? envelope.code : 200;
         logMetaApiResponse(traceCtx, envelope, httpStatus);
         sendJson(res, httpStatus, envelope);

@@ -12,18 +12,20 @@
  *   lib 层 cascadeDeleteWikiPagesWithRefs 做引用级联。
  */
 
-import { join, resolve, normalize, dirname } from "node:path";
+import { join, resolve, normalize, dirname, relative } from "node:path";
 import {
   rmSync,
   mkdirSync,
   writeFileSync,
   readFileSync,
   readdirSync,
-  statSync,
+  lstatSync,
   existsSync,
 } from "node:fs";
 import { randomUUID } from "node:crypto";
 
+import { projectWikiRead } from "../engines/wiki/ingest-v2/provenance.js";
+import { resolveWikiContentPath } from "../engines/wiki/ingest-v2/safe-path.js";
 import type {
   AuditAction,
   IKnowledgeStore,
@@ -891,6 +893,7 @@ export class WikiService {
     const projectPath = this.dirFor(serviceId, teamId, wikiId);
     const wikiDir = join(projectPath, "wiki");
     if (!existsSync(wikiDir)) return [];
+    if (lstatSync(wikiDir).isSymbolicLink()) return [];
 
     const items: { id: string; title: string; type: string; path: string; description?: string; locked?: boolean }[] = [];
     this.scanPagesRecursive(wikiDir, wikiDir, items);
@@ -906,7 +909,7 @@ export class WikiService {
     const safe = this.resolvePageRef(projectPath, ref);
     if (!safe) return null;
     try {
-      return readFileSync(safe, "utf-8");
+      return projectWikiRead(projectPath, relative(projectPath, safe).replace(/\\/g, "/"), readFileSync(safe, "utf-8"));
     } catch {
       return null;
     }
@@ -944,7 +947,7 @@ export class WikiService {
       const ref = refs[i];
       try {
         const content = readFileSync(safePaths[i], "utf-8");
-        items.push({ ref, content });
+        items.push({ ref, content: projectWikiRead(projectPath, relative(projectPath, safePaths[i]).replace(/\\/g, "/"), content) });
       } catch {
         items.push({ ref, not_found: true });
       }
@@ -1145,7 +1148,7 @@ export class WikiService {
     const safe = resolve(base, normalized);
     const dirWithSep = base.endsWith("/") ? base : base + "/";
     if (safe !== base && !safe.startsWith(dirWithSep)) return null;
-    return safe;
+    return resolveWikiContentPath(resolve(sourcesDir, "../.."), `raw/sources/${normalized}`, true);
   }
 
   /**
@@ -1162,15 +1165,11 @@ export class WikiService {
     const cleanRef = ref.replace(/^wiki\//, "");
     if (cleanRef.includes("..")) return null;
 
-    // resolve 成绝对路径，避免 projectPath 是相对路径时比较失败。
-    const wikiDir = resolve(projectPath, "wiki");
-    const wikiDirSep = wikiDir.endsWith("/") ? wikiDir : wikiDir + "/";
-
     // 先按原样尝试，再尝试补 .md 扩展。
     const candidates = cleanRef.endsWith(".md") ? [cleanRef] : [cleanRef + ".md", cleanRef];
     for (const c of candidates) {
-      const safe = resolve(wikiDir, c);
-      if (safe !== wikiDir && !safe.startsWith(wikiDirSep)) continue;
+      const safe = resolveWikiContentPath(projectPath, `wiki/${c}`, !!opts.allowMissing);
+      if (!safe) continue;
       if (opts.allowMissing) {
         // write 路径补 .md：允许任何其中一个
         return c.endsWith(".md") ? safe : null;
@@ -1179,8 +1178,8 @@ export class WikiService {
     }
     if (opts.allowMissing) {
       // 没匹配 .md 候选时，强制补 .md
-      const safe = resolve(wikiDir, cleanRef.endsWith(".md") ? cleanRef : cleanRef + ".md");
-      if (safe === wikiDir || !safe.startsWith(wikiDirSep)) return null;
+      const safe = resolveWikiContentPath(projectPath, `wiki/${cleanRef.endsWith(".md") ? cleanRef : cleanRef + ".md"}`, true);
+      if (!safe) return null;
       return safe;
     }
     return null;
@@ -1209,7 +1208,8 @@ export class WikiService {
       const full = join(dir, entry);
       let st;
       try {
-        st = statSync(full);
+        st = lstatSync(full);
+        if (st.isSymbolicLink()) continue;
       } catch {
         continue;
       }

@@ -24,12 +24,14 @@ export class PersonaTrigger {
   private interval: number;
   private logger: TriggerLogger | undefined;
   private storage: StorageAdapter | undefined;
+  private profileStorage: StorageAdapter | undefined;
 
-  constructor(opts: { dataDir: string; interval: number; logger?: TriggerLogger; storage?: StorageAdapter }) {
+  constructor(opts: { dataDir: string; interval: number; logger?: TriggerLogger; storage?: StorageAdapter; profileStorage?: StorageAdapter }) {
     this.dataDir = opts.dataDir;
     this.interval = opts.interval;
     this.logger = opts.logger;
     this.storage = opts.storage;
+    this.profileStorage = opts.profileStorage ?? opts.storage;
   }
 
   async shouldGenerate(): Promise<TriggerResult> {
@@ -97,8 +99,8 @@ export class PersonaTrigger {
 
   private async hasSceneFiles(): Promise<boolean> {
     try {
-      if (this.storage) {
-        const files = await this.storage.readdirNames(StoragePaths.sceneBlocksDir, ".md");
+      if (this.profileStorage) {
+        const files = await this.profileStorage.readdirNames(StoragePaths.sceneBlocksDir, ".md");
         return files.length > 0;
       }
       const fs = await import("node:fs/promises");
@@ -119,8 +121,8 @@ export class PersonaTrigger {
   private async hasPersonaBody(): Promise<boolean> {
     try {
       let raw: string | null;
-      if (this.storage) {
-        raw = await this.storage.readFile(StoragePaths.persona);
+      if (this.profileStorage) {
+        raw = await this.profileStorage.readFile(StoragePaths.persona);
       } else {
         const fs = await import("node:fs/promises");
         const path = await import("node:path");

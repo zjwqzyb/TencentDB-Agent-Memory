@@ -5,11 +5,13 @@ import type { TdaiMemoryConfig } from "../../tdai/types.js";
 import { getTdaiIdentity } from "../../tdai/identity.js";
 import type { CoreSkillConfig } from "../../types.js";
 import { getMetadataClient } from "../../meta/client.js";
-import { resolveFixedAssetCtxs, type FixedAssetCtx } from "./tdai-fixed-asset.js";
+import { resolveInjectionAssetCtxs, type FixedAssetCtx } from "./tdai-fixed-asset.js";
+import { HISTORY_BOUNDARY, historyJson } from "../history.js";
+import type { TdaiL3InjectionRead } from "../../tdai/types.js";
 
 /**
- * L2/L3 注入（按 openclaw / hermes 官方做法重构）：
- *   - L3 (persona) → 注入完整内容（稳定且通常较短，作为长期画像）
+ * L2/L3 历史证据注入：
+ *   - L3 (persona) → 每轮读取，仅注入 Core 允许的当前正文
  *   - L2 (scenarios) → **只注入 Scene Navigation 索引（路径列表 + summary）**，
  *     不预读全文。LLM 需要细节时主动调 `tdai_read_scene` 工具按 path 拉取。
  *   - 同时附 memory-tools-guide 文案，告诉 LLM 怎么用工具 + 调用上限。
@@ -20,7 +22,7 @@ import { resolveFixedAssetCtxs, type FixedAssetCtx } from "./tdai-fixed-asset.js
  *
  * 跨 agent："自有 + 借入"按 agent 分段；每段下面 L3 + Scene 索引并列。
  *
- * 控制面不可达时降级：仅注入当前 agent 的 L3 + Scene 索引。
+ * 每轮重新验证绑定/ACL，读取服务端注入裁决；失败不回退旧快照或自有正文。
  */
 export class TdaiProfileMemoryInjector implements InjectionHook {
   id = "tdai-profile-memory-injector";
@@ -28,8 +30,8 @@ export class TdaiProfileMemoryInjector implements InjectionHook {
   anchor: AnchorTarget = { slot: "memory", relation: "inside_append" };
   priority: HookPriority = HOOK_PRIORITY.MEMORY + 10;
   description = "Inject TDAI L3 (persona) + L2 scene index (path-only, agent reads via tool)";
-  /** L2/L3 profile snapshot is injected once after session registration, like skill listing. */
-  cacheStrategy: CacheStrategy = "session_init";
+  /** Policy, content and visibility must take effect on the next request, including old sessions. */
+  cacheStrategy: CacheStrategy = "none";
 
   /**
    * @param baseConfig  starter TdaiClient config; per-request `serviceId` will
@@ -49,9 +51,9 @@ export class TdaiProfileMemoryInjector implements InjectionHook {
     return this.renderBlocksForContext(ctx);
   }
 
-  async prewarm(input: PrewarmInput): Promise<ContextBlock[]> {
-    if (input.assetCapabilities?.chat_memory === false) return [];
-    return this.renderBlocksForContext(createPrewarmAgentContext(input));
+  async prewarm(_input: PrewarmInput): Promise<ContextBlock[]> {
+    // Never create a session snapshot of revocable historical memory.
+    return [];
   }
 
   private async renderBlocksForContext(ctx: AgentContext): Promise<ContextBlock[]> {
@@ -59,70 +61,52 @@ export class TdaiProfileMemoryInjector implements InjectionHook {
     if (!identity) return [];
 
     const session = (ctx.metadata.custom as any)?.session as { user_key?: string; space_id?: string } | undefined;
-    const userKey = session?.user_key;
+    // Use the current authenticated request, never a persisted session credential.
+    const userKey = identity.userKey;
     // spaceId 来自 session 注册时保存的 URL path 中的 `/proxy/<spaceId>/...`；
     // 用作内核的 `x-tdai-service-id` 头做租户路由。空字符串会被内核拒绝（invalid_user_key）
     // —— caller 已在 session-init 阶段做 bypass 处理。
-    const spaceId = session?.space_id ?? "";
+    const spaceId = ctx.metadata.spaceId || session?.space_id || "";
     const mc = this.coreSkillCfg && userKey
       ? getMetadataClient(this.coreSkillCfg, spaceId, userKey)
       : null;
-    const ctxs = await resolveFixedAssetCtxs(ctx, identity, mc);
-
     // Build a per-request TdaiClient with the correct tenant. Falls back to
     // baseConfig.serviceId (config value) when spaceId is empty.
     const client = new TdaiClient({
       ...this.baseConfig,
       serviceId: spaceId || this.baseConfig.serviceId,
     });
+    const ctxs = await resolveInjectionAssetCtxs({ ...identity, userKey }, mc, client);
 
     // 对每个 agent 独立拉 L3 + L2 索引（不读 L2 全文）
-    const groups = await Promise.all(ctxs.map((c) => loadAgentProfile(client, c)));
+    const groups = await Promise.all(ctxs.map((c) => loadAgentProfile(client, c, userKey!)));
 
     // 全部为空 → 仍注入 tools-guide（LLM 可主动 search L1 / 读 L2）
-    const hasAnything = groups.some((g) => g.l3 || g.l2Entries.length > 0);
+    const hasAnything = groups.length > 0;
     if (!hasAnything) {
       return [{
         type: "text",
-        content: MEMORY_TOOLS_GUIDE,
+        content: `${HISTORY_BOUNDARY}\n${MEMORY_TOOLS_GUIDE}`,
         metadata: { source: this.id, agentCount: 0, l3Count: 0, l2Count: 0, mode: "tools-only" },
       }];
     }
 
-    const lines: string[] = [
-      "<tdai_profile_memory>",
-      "以下是 TDAI 为当前 agent 维护的长期工作记忆（自有 + 借入分段；L2 仅给索引，按需用工具读全文）：",
-    ];
-
-    let l2TotalCount = 0;
-    let l3Count = 0;
-    for (const g of groups) {
-      if (!g.l3 && g.l2Entries.length === 0) continue;
-      const tag = g.ctx.isSelf ? "self" : "imported_from";
-      lines.push(
-        `<agent name=${JSON.stringify(g.ctx.agentName)} role=${JSON.stringify(tag)} agent_id=${JSON.stringify(g.ctx.agentId)}>`,
-      );
-      if (g.l3?.content) {
-        l3Count++;
-        lines.push("<l3_core_memory>", truncate(g.l3.content, 6000), "</l3_core_memory>");
-      }
-      if (g.l2Entries.length > 0) {
-        lines.push("<l2_scene_index>");
-        for (const e of g.l2Entries) {
-          l2TotalCount++;
-          // 索引行：路径 + summary（如果有）；正文用 tool 拉
-          if (e.summary) {
-            lines.push(`- \`${e.path}\` — ${truncate(e.summary, 200)}`);
-          } else {
-            lines.push(`- \`${e.path}\``);
-          }
-        }
-        lines.push("</l2_scene_index>");
-      }
-      lines.push("</agent>");
-    }
-
-    lines.push("</tdai_profile_memory>");
+    const lines: string[] = ["<tdai_profile_memory>", HISTORY_BOUNDARY,
+      "核验方式：L0 用 tdai_conversation_search，L1 用 tdai_memory_search；L2 按 path 用 tdai_read_scene 只读核查。缺失的来源或时间表示未知，不能自行补造。",
+      "<historical_memory_json>",
+      historyJson(groups.map((g) => ({
+        source: "TDAI", source_team_id: g.ctx.teamId, source_agent_id: g.ctx.agentId,
+        source_agent_name: g.ctx.agentName, relation: g.ctx.isSelf ? "self" : "imported_from",
+        l3: { layer: "L3", generated: true, source_refs: [],
+          content: g.l3.content ? truncate(g.l3.content, 6000) : null,
+          updated_at: g.l3.updatedAt ?? null, injection: g.l3.injection },
+        l2_scene_index: g.l2Entries.map((e) => ({ layer: "L2", generated: true,
+          path: e.path, summary: e.summary ? truncate(e.summary, 200) : null,
+          updated_at: e.updatedAt ?? null })),
+      }))),
+      "</historical_memory_json>", "</tdai_profile_memory>"];
+    const l2TotalCount = groups.reduce((n, g) => n + g.l2Entries.length, 0);
+    const l3Count = groups.filter((g) => g.l3.content).length;
     // 紧跟一段 memory-tools-guide，告诉 LLM 三个工具的用法 + 调用上限
     lines.push("");
     lines.push(MEMORY_TOOLS_GUIDE);
@@ -143,24 +127,7 @@ export class TdaiProfileMemoryInjector implements InjectionHook {
   }
 }
 
-function createPrewarmAgentContext(input: PrewarmInput): AgentContext {
-  return {
-    messages: [],
-    tools: [],
-    requestParams: {},
-    metadata: {
-      protocol: "anthropic",
-      traceId: `prewarm:${input.keyId}`,
-      keyId: input.keyId,
-      modelId: "prewarm",
-      stream: false,
-      agentSource: "session-init",
-      custom: { session: input.sessionInfo },
-    },
-  };
-}
-
-/** 记忆使用指南：L0/L1 按需用工具检索（不再自动召回），L3 直注、L2 索引直注。 */
+/** Static, trusted guide. L3 is conditional; manual L0/L1/L2 reads remain available. */
 export const MEMORY_TOOLS_GUIDE = `<memory-tools-guide>
 ## ⚠️ 重要：这不是文档，这是你的可用能力
 
@@ -173,7 +140,7 @@ export const MEMORY_TOOLS_GUIDE = `<memory-tools-guide>
 
 ## 记忆使用规则（遇到以下场景必须先查再答）
 
-L3（persona 长期画像）与 L2 场景索引已直接注入 system。L0/L1 需要用工具主动检索。
+L3 仅在服务端明确允许当前正文时提供，L2 仅给历史场景索引。允许注入不代表已经事实核验或政策发布。L0/L1 需要用工具主动检索。
 已注入的 L2 内容与当前任务相关但信息不足时，按场景索引中的 path 用 \`tdai_read_scene\` 读取对应正文；内容已足够时无需再读。
 
 ### 必须先查记忆再回答的场景（命中任一条即触发工具调用）
@@ -201,7 +168,7 @@ curl -sfk -X POST <bridge>/atomic/search \\
 
 - 不依赖历史信息或过往经验、仅凭当前输入即可完成的请求；不能仅凭任务类型判断是否需要检索
 - 当前会话上下文（同轮消息）里已能回答
-- 已经在 \`<l3_core_memory>\` 段落里直接看到答案
+- 已注入的历史资料能回答且已核对来源、时间和适用范围
 
 ### ⚠️ 调用约束
 
@@ -212,21 +179,21 @@ curl -sfk -X POST <bridge>/atomic/search \\
 
 interface AgentProfileBundle {
   ctx: FixedAssetCtx;
-  l3: { content: string } | null;
+  l3: TdaiL3InjectionRead;
   /** L2 索引：仅 path + 可选 summary，**不**读全文。 */
-  l2Entries: Array<{ path: string; summary?: string }>;
+  l2Entries: Array<{ path: string; summary?: string; updatedAt?: string }>;
 }
 
-async function loadAgentProfile(client: TdaiClient, c: FixedAssetCtx): Promise<AgentProfileBundle> {
+async function loadAgentProfile(client: TdaiClient, c: FixedAssetCtx, callerUserKey: string): Promise<AgentProfileBundle> {
   const tdaiCtx = { teamId: c.teamId, userId: c.userId, agentId: c.agentId, agentName: c.agentName };
-  const [l3, l2Entries] = await Promise.all([client.readL3ForCtx(tdaiCtx), client.listL2ForCtx(tdaiCtx)]);
+  const [l3, l2Entries] = await Promise.all([client.readL3ForInjection(tdaiCtx, callerUserKey), client.listL2ForCtx(tdaiCtx)]);
   // L3(persona) 可能在尾部内嵌一份「Scene Navigation」场景索引（plugin 侧 read 会带导航段）。
   // 我们已经单独注入 <l2_scene_index>，必须剥掉 persona 尾部这份，避免 L2 索引重复注入。
-  const l3Stripped = l3 ? stripSceneNavigation(l3.content) : "";
+  const l3Stripped = l3.injection.allowed === true && l3.content ? stripSceneNavigation(l3.content) : "";
   return {
     ctx: c,
-    l3: l3Stripped.trim() ? { content: l3Stripped } : null,
-    l2Entries: (l2Entries ?? []).map((e) => ({ path: e.path, summary: e.summary })),
+    l3: { ...l3, content: l3Stripped.trim() ? l3Stripped : null },
+    l2Entries: (l2Entries ?? []).map((e) => ({ path: e.path, summary: e.summary, updatedAt: e.updatedAt })),
   };
 }
 

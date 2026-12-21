@@ -20,6 +20,8 @@ import { IngestProgressStore } from './state/ingest-progress-store.js';
 import { createPanelApiCallTelemetry, type PanelApiCallTelemetry } from './infra/api-call-telemetry.js';
 import { PanelAuthService } from './auth/service.js';
 import { PanelUserIdResolver } from './infra/user-id-resolver.js';
+import { PanelTeambitionService } from './teambition/service.js';
+import type { CreateUserTbQueryService } from './teambition/contracts.js';
 
 export interface PanelDeps {
   config: PanelConfig;
@@ -44,9 +46,15 @@ export interface PanelDeps {
   auth: PanelAuthService;
   /** user_key → user_id 缓存解析器（telemetry 埋点用；auth/verify 后台刷新）。 */
   userIdResolver: PanelUserIdResolver;
+  /** 每用户 Teambition OAuth 与只读查询。未配置时所有业务入口关闭。 */
+  teambition?: PanelTeambitionService;
 }
 
-export function buildPanelDeps(config: PanelConfig): PanelDeps {
+export interface PanelBuildOptions {
+  teambitionQueryFactory?: CreateUserTbQueryService;
+}
+
+export function buildPanelDeps(config: PanelConfig, options?: PanelBuildOptions): PanelDeps {
   const logger = new ConsoleLogger({
     level: config.log.level,
     format: config.log.format,
@@ -87,6 +95,14 @@ export function buildPanelDeps(config: PanelConfig): PanelDeps {
   );
   const userIdResolver = new PanelUserIdResolver(metaKernel, logger);
   const auth = new PanelAuthService({ config: config.auth, instances: instanceRegistry, metaKernel, logger });
+  const teambition = new PanelTeambitionService({
+    config: config.teambition,
+    instanceRegistry,
+    metaKernel,
+    logger,
+    queryFactory: options?.teambitionQueryFactory,
+    attachmentRoot: config.taskAttachmentDir,
+  });
   return {
     config,
     logger,
@@ -102,6 +118,7 @@ export function buildPanelDeps(config: PanelConfig): PanelDeps {
     apiCallTelemetry,
     auth,
     userIdResolver,
+    teambition,
   };
 }
 

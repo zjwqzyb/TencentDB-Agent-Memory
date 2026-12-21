@@ -2,6 +2,8 @@
 
 [简体中文](./README_CN.md) · English
 
+See [historical injection boundary and support matrix](docs/injection-boundary.md). Unknown or unavailable L3 policy suppresses automatic injection; original review remains available.
+
 This directory is the **OpenClaw client adapter** for Memory Gateway **`/v3/*`**. It does not run extraction, indexing, scene generation, or persona generation. It connects to an already-running Memory Gateway and uses the npm TypeScript SDK to capture conversations, recall memories, and expose memory tools to the Agent.
 
 | Item | Value |

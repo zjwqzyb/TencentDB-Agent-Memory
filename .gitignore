@@ -70,6 +70,10 @@ deploy/global-images/.memory-core-config/
 
 # Eval scripts output
 scripts/eval-report.json
+outputs/memhub-quality/
+agents/tools/quality/profiles.local.json
+agents/tools/quality/suites/baseline-v1/suite.json
+agents/tools/quality/suites/baseline-v1/manifest.json
 
 # OS files
 .DS_Store

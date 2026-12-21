@@ -10,7 +10,6 @@
  * - Extraction is NOT triggered here. The pipeline manager decides when.
  */
 
-import crypto from "node:crypto";
 import type { MemoryTdaiConfig } from "../../config.js";
 import { CheckpointManager } from "../../utils/checkpoint.js";
 import type { MemoryPipelineManager } from "../../utils/pipeline-manager.js";
@@ -21,6 +20,7 @@ import type { EmbeddingService } from "../store/embedding.js";
 import type { StorageAdapter } from "../storage/adapter.js";
 
 import type { Logger } from "../types.js";
+import { contentHash } from "../provenance/contract.js";
 
 const TAG = "[memory-tdai] [capture]";
 
@@ -35,18 +35,14 @@ export interface AutoCaptureResult {
   filteredMessages: ConversationMessage[];
 }
 
-/**
- * Generate a unique L0 record ID for vector indexing.
- * Includes an index to distinguish multiple messages within the same round.
- */
-function generateL0RecordId(sessionKey: string, index: number): string {
-  return `l0_${sessionKey}_${Date.now()}_${index}_${crypto.randomBytes(3).toString("hex")}`;
-}
-
 export async function performAutoCapture(params: {
   messages: unknown[];
   sessionKey: string;
   sessionId?: string;
+  teamId?: string;
+  userId?: string;
+  agentId?: string;
+  taskId?: string;
   cfg: MemoryTdaiConfig;
   pluginDataDir: string;
   logger?: Logger;
@@ -87,13 +83,18 @@ export async function performAutoCapture(params: {
   storage?: StorageAdapter;
 }): Promise<AutoCaptureResult> {
   const {
-    messages, sessionKey, sessionId, cfg, pluginDataDir, logger, scheduler,
+    messages, sessionKey, sessionId, teamId, userId, agentId, taskId, cfg, pluginDataDir, logger, scheduler,
     originalUserText, originalUserMessageCount, pluginStartTimestamp,
     vectorStore, embeddingService, bgTaskRegistry, storage,
   } = params;
   const tCaptureStart = performance.now();
 
   const checkpoint = new CheckpointManager(pluginDataDir, logger, storage);
+  // Host session keys need only be unique within their tenant. Keep legacy
+  // unscoped cursors compatible, but never reuse one across explicit scopes.
+  const captureKey = [teamId, userId, agentId, taskId].some(Boolean)
+    ? `capture:${contentHash(JSON.stringify([teamId ?? null, userId ?? null, agentId ?? null, taskId ?? null, sessionId ?? null, sessionKey]))}`
+    : sessionKey;
 
   // ============================
   // Step 1 + 2: L0 recording + checkpoint update (ATOMIC)
@@ -106,7 +107,7 @@ export async function performAutoCapture(params: {
   let filteredMessages: ConversationMessage[] = [];
   try {
     await checkpoint.captureAtomically(
-      sessionKey,
+      captureKey,
       pluginStartTimestamp,
       async (afterTimestamp) => {
         logger?.debug?.(`${TAG} L0 capture cursor (per-session, atomic): afterTimestamp=${afterTimestamp} session=${sessionKey}`);
@@ -122,6 +123,8 @@ export async function performAutoCapture(params: {
         filteredMessages = await recordConversation({
           sessionKey,
           sessionId,
+          teamId, userId, agentId, taskId,
+          assignInternalIds: true,
           rawMessages: messages,
           baseDir: pluginDataDir,
           logger,
@@ -182,13 +185,14 @@ export async function performAutoCapture(params: {
       const msg = filteredMessages[i];
       try {
         const l0Record: L0Record = {
-          id: generateL0RecordId(sessionKey, i),
+          id: msg.id,
           sessionKey,
           sessionId: sessionId || DEFAULT_ISOLATION_ID,
           role: msg.role,
           messageText: msg.content,
-          recordedAt: now,
-          timestamp: msg.timestamp,
+          teamId: msg.teamId, userId: msg.userId, agentId: msg.agentId, taskId: msg.taskId,
+          recordedAt: msg.recorded_at ?? now,
+          timestamp: msg.event_time ? Date.parse(msg.event_time) : 0,
         };
 
         let embedding: Float32Array | undefined;

@@ -43,6 +43,7 @@ import type { MetaEnvelope } from "../../kernel/envelope.js";
 import { MAX_IMPORTED_AGENTS } from "../../domain/chat-memory-governance.js";
 import { newExternalAssetId } from "../../domain/asset-id.js";
 import { fetchAllMetaListItems } from "./knowledge/common.js";
+import { PanelTeambitionError } from "../../teambition/contracts.js";
 
 /**
  * 归一化详情页时间筛选器传来的 time_start / time_end。
@@ -539,6 +540,22 @@ export function registerChatMemoryRoutes(api: Hono, deps: PanelDeps): void {
     if (agent.owner_user_id !== meUserId)
       return respondControlError(c, 403, "NOT_YOUR_AGENT");
 
+    if (body?.task_id !== undefined && typeof body.task_id !== "string") {
+      return respondControlError(c, 400, "INVALID_TASK_ID");
+    }
+    const taskId = typeof body?.task_id === "string" ? body.task_id.trim() : "";
+    if (taskId) {
+      const auth = await authorizeMemoryTask(deps, ctx, {
+        teamId,
+        agentId,
+        taskId,
+      });
+      if (!auth.ok) {
+        if ("envelope" in auth) return respondEnvelope(c, auth.envelope);
+        return respondControlError(c, auth.status, auth.code);
+      }
+    }
+
     // session_id 兜底：调用方可传，或生成一个 imported-{ts}
     const sessionId =
       typeof body?.session_id === "string" && body.session_id.trim()
@@ -556,6 +573,7 @@ export function registerChatMemoryRoutes(api: Hono, deps: PanelDeps): void {
         user_id: agent.owner_user_id,
         agent_id: agentId,
         session_id: sessionId,
+        ...(taskId ? { task_id: taskId } : {}),
         messages,
       },
       cred,
@@ -1066,6 +1084,10 @@ export function registerChatMemoryRoutes(api: Hono, deps: PanelDeps): void {
       return respondControlError(c, 400, "INVALID_LAYER");
     const layer = layerRaw as "L0" | "L1" | "L2" | "L3";
 
+    if (body?.purpose !== undefined && body.purpose !== "injection" && body.purpose !== "review") {
+      return respondControlError(c, 400, "INVALID_PURPOSE");
+    }
+
     // 反解 team_id / agent_id
     const parsed = parseChatMemoryAssetId(blockId);
     if (!parsed) {
@@ -1117,6 +1139,22 @@ export function registerChatMemoryRoutes(api: Hono, deps: PanelDeps): void {
     // （借入场景）。用 asset.owner_user_id 作为数据面 user_id。
     const ownerUserId = asset.owner_user_id;
 
+    if (body?.task_id !== undefined && typeof body.task_id !== "string") {
+      return respondControlError(c, 400, "INVALID_TASK_ID");
+    }
+    const taskId = typeof body?.task_id === "string" ? body.task_id.trim() : "";
+    if (taskId) {
+      const auth = await authorizeMemoryTask(deps, ctx, {
+        teamId: parsed.teamId,
+        agentId: parsed.agentId,
+        taskId,
+      });
+      if (!auth.ok) {
+        if ("envelope" in auth) return respondEnvelope(c, auth.envelope);
+        return respondControlError(c, auth.status, auth.code);
+      }
+    }
+
     const cred = toKernelCredentials(ctx, { timeoutMs: 15_000 });
 
     // v3 严格 isolation：session_id 必填。管理面聚合场景传 'default'
@@ -1125,6 +1163,7 @@ export function registerChatMemoryRoutes(api: Hono, deps: PanelDeps): void {
       agent_id: parsed.agentId,
       user_id: ownerUserId,
       session_id: "default",
+      ...(taskId && (layer === "L0" || layer === "L1") ? { task_id: taskId } : {}),
     };
 
     try {
@@ -1187,6 +1226,7 @@ export function registerChatMemoryRoutes(api: Hono, deps: PanelDeps): void {
                   : JSON.stringify(m.content ?? ""),
               tags: m.role ? [String(m.role)] : [],
               refs: [],
+              task_id: typeof m.task_id === "string" ? m.task_id : undefined,
               // L0 时间来源（v3 内核实际返回）：
               //   - timestamp（ISO 字符串）—— 内核 conversation/query 的标准字段
               //   - recorded_at_ms / timestamp 数值 ms —— 部分老数据/内部字段
@@ -1232,6 +1272,7 @@ export function registerChatMemoryRoutes(api: Hono, deps: PanelDeps): void {
               body: r.content ?? "",
               tags: r.tags ?? [],
               refs: [],
+              task_id: typeof r.task_id === "string" ? r.task_id : undefined,
               // L1 时间来源（v3 内核实际返回）：
               //   - created_at（ISO 字符串）—— 内核 atomic/query 的标准字段
               //   - created_time_ms（数值 ms） / timestamp_str —— 老数据兼容
@@ -1342,19 +1383,23 @@ export function registerChatMemoryRoutes(api: Hono, deps: PanelDeps): void {
         content?: string;
         version?: string;
         updated_at?: string;
-      }>("/v3/core/read", idFields, cred);
+        injection?: Record<string, unknown>;
+      }>("/v3/core/read", { ...idFields, purpose: body?.purpose ?? "review" }, cred);
       if (env.code !== 0) return respondEnvelope(c, env);
       const data =
         (env.data as {
           content?: string;
           version?: string;
           updated_at?: string;
+          injection?: Record<string, unknown>;
         } | null) ?? {};
-      const content = stripL3SceneTail(data.content ?? "");
+      const content = body?.purpose === "injection" && data.injection?.allowed !== true
+        ? "" : stripL3SceneTail(data.content ?? "");
       return respondEnvelope(
         c,
         okEnvelope(c, {
           layer,
+          injection: data.injection ?? { state: "unavailable", allowed: false, revision: 0, content_sha256: null, reason: "Injection review state unavailable" },
           items: content
             ? [
                 {
@@ -1727,11 +1772,28 @@ export function registerChatMemoryRoutes(api: Hono, deps: PanelDeps): void {
     );
     if (!canRead) return respondControlError(c, 403, "ASSET_NOT_ACCESSIBLE");
 
+    if (body?.task_id !== undefined && typeof body.task_id !== "string") {
+      return respondControlError(c, 400, "INVALID_TASK_ID");
+    }
+    const taskId = typeof body?.task_id === "string" ? body.task_id.trim() : "";
+    if (taskId) {
+      const auth = await authorizeMemoryTask(deps, ctx, {
+        teamId: parsed.teamId,
+        agentId: parsed.agentId,
+        taskId,
+      });
+      if (!auth.ok) {
+        if ("envelope" in auth) return respondEnvelope(c, auth.envelope);
+        return respondControlError(c, auth.status, auth.code);
+      }
+    }
+
     const idFields = {
       team_id: parsed.teamId,
       agent_id: parsed.agentId,
       user_id: asset.owner_user_id,
       session_id: "default",
+      ...(taskId ? { task_id: taskId } : {}),
     };
     const cred = toKernelCredentials(ctx, { timeoutMs: 30_000 });
     try {
@@ -1758,6 +1820,7 @@ export function registerChatMemoryRoutes(api: Hono, deps: PanelDeps): void {
           tags: typeof m.role === "string" ? [m.role] : [],
           refs: [] as string[],
           score: typeof m.score === "number" ? m.score : undefined,
+          task_id: typeof m.task_id === "string" ? m.task_id : undefined,
           created_at:
             (typeof m.timestamp === "string" && m.timestamp) ||
             msToIso(m.recorded_at) ||
@@ -1789,6 +1852,7 @@ export function registerChatMemoryRoutes(api: Hono, deps: PanelDeps): void {
         tags: Array.isArray(r.tags) ? (r.tags as string[]) : [],
         refs: [] as string[],
         score: typeof r.score === "number" ? r.score : undefined,
+        task_id: typeof r.task_id === "string" ? r.task_id : undefined,
         created_at:
           (typeof r.created_at === "string" && r.created_at) ||
           msToIso(r.created_time_ms) ||
@@ -2016,6 +2080,77 @@ async function isTeamMember(
   } catch {
     return false;
   }
+}
+
+type MemoryTaskAuthorization =
+  | { ok: true }
+  | { ok: false; status: number; code: string }
+  | { ok: false; envelope: MetaEnvelope };
+
+/**
+ * Authorize an optional task_id used to scope chat memory reads/writes.
+ *
+ * Teambition tasks live in the Panel binding store instead of Core issue
+ * metadata. The local trace endpoint re-checks team membership, Agent ownership
+ * and the user+Agent link, and keeps working when the integration is disabled.
+ * Local tasks must belong to the same team and be linked to the block's Agent,
+ * matching the MCP session binding rules.
+ */
+async function authorizeMemoryTask(
+  deps: PanelDeps,
+  ctx: MetaCallContext,
+  input: { teamId: string; agentId: string; taskId: string },
+): Promise<MemoryTaskAuthorization> {
+  const taskId = input.taskId.trim();
+  if (!taskId || taskId.length > 200 || /\s/.test(taskId)) {
+    return { ok: false, status: 400, code: "INVALID_TASK_ID" };
+  }
+  if (taskId.startsWith("task-tb-")) {
+    if (!deps.teambition) {
+      return { ok: false, status: 404, code: "TB_BINDING_NOT_FOUND" };
+    }
+    try {
+      await deps.teambition.collaboration.trace(
+        {
+          instanceId: ctx.instanceId,
+          userKey: ctx.userKey ?? "",
+          teamId: input.teamId,
+        },
+        { agentId: input.agentId, taskId },
+      );
+      return { ok: true };
+    } catch (error) {
+      if (error instanceof PanelTeambitionError) {
+        return { ok: false, status: error.status, code: error.code };
+      }
+      throw error;
+    }
+  }
+  const taskEnv = await deps.metaKernel.invoke("issue/get", { task_id: taskId }, ctx);
+  if (taskEnv.code !== 0) {
+    return taskEnv.code === 404
+      ? { ok: false, status: 404, code: "TASK_NOT_FOUND" }
+      : { ok: false, envelope: taskEnv };
+  }
+  const task = taskEnv.data as { task_id?: string; team_id?: string } | null;
+  if (!task || task.task_id !== taskId || task.team_id !== input.teamId) {
+    return { ok: false, status: 404, code: "TASK_NOT_FOUND" };
+  }
+  let links: Array<{ agent_id?: string }>;
+  try {
+    links = await fetchAllMetaListItems(
+      deps,
+      ctx,
+      "task-agent/list",
+      { task_id: taskId },
+    );
+  } catch {
+    return { ok: false, status: 403, code: "TASK_NOT_LINKED_TO_AGENT" };
+  }
+  if (!links.some((item) => item.agent_id === input.agentId)) {
+    return { ok: false, status: 403, code: "TASK_NOT_LINKED_TO_AGENT" };
+  }
+  return { ok: true };
 }
 
 /**

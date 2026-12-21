@@ -884,7 +884,7 @@ paths:
       tags: ["Meta · Prototype"]
       operationId: meta_prototype_project_create
       summary: prototype/project/create
-      description: "Create a stable prototype asset in a team."
+      description: "传入 team_id、name 和可选 visibility，创建稳定资产 ID 的项目。"
       security: []
       parameters:
         - $ref: '#/components/parameters/TdaiServiceId'
@@ -914,7 +914,7 @@ paths:
       tags: ["Meta · Prototype"]
       operationId: meta_prototype_project_list
       summary: prototype/project/list
-      description: "List prototype assets visible to the caller."
+      description: "传入 team_id，返回当前有效团队成员可读的原型资产 items。"
       security: []
       parameters:
         - $ref: '#/components/parameters/TdaiServiceId'
@@ -944,7 +944,7 @@ paths:
       tags: ["Meta · Prototype"]
       operationId: meta_prototype_project_get
       summary: prototype/project/get
-      description: "Get the caller access state for a prototype project."
+      description: "传入 team_id 和 asset_id，返回 asset、当前 user_id 及 can_write。"
       security: []
       parameters:
         - $ref: '#/components/parameters/TdaiServiceId'
@@ -974,7 +974,7 @@ paths:
       tags: ["Meta · Prototype"]
       operationId: meta_prototype_page_list
       summary: prototype/page/list
-      description: "List saved prototype pages for a project."
+      description: "列出项目已保存的配置单元、当前版本、视图、作者与保存时间。"
       security: []
       parameters:
         - $ref: '#/components/parameters/TdaiServiceId'
@@ -1004,7 +1004,7 @@ paths:
       tags: ["Meta · Prototype"]
       operationId: meta_prototype_page_history
       summary: prototype/page/history
-      description: "List immutable version history for one prototype page."
+      description: "传入项目范围与 page_key，按版本倒序返回历史，包含前驱和恢复来源。"
       security: []
       parameters:
         - $ref: '#/components/parameters/TdaiServiceId'
@@ -1034,7 +1034,7 @@ paths:
       tags: ["Meta · Prototype"]
       operationId: meta_prototype_page_get
       summary: prototype/page/get
-      description: "Read the current page or an exact saved version."
+      description: "读取当前或指定 version 的完整页面快照；缺失的指定版本返回 404。Agent 须传入精确版本。"
       security: []
       parameters:
         - $ref: '#/components/parameters/TdaiServiceId'
@@ -1064,7 +1064,7 @@ paths:
       tags: ["Meta · Prototype"]
       operationId: meta_prototype_page_save
       summary: prototype/page/save
-      description: "Atomically save one or more prototype pages."
+      description: "传入项目范围、request_id 和 pages。每项含 page_key、base_version 和 snapshot。整批原子保存，首次基线为 null，返回 versions 与 commit_id。"
       security: []
       parameters:
         - $ref: '#/components/parameters/TdaiServiceId'
@@ -1094,7 +1094,7 @@ paths:
       tags: ["Meta · Prototype"]
       operationId: meta_prototype_page_restore
       summary: prototype/page/restore
-      description: "Restore an exact historical version as a new version."
+      description: "传入项目范围、page_key、request_id、当前 base_version 与 restore_version，将来源内容写为新的历史版本。"
       security: []
       parameters:
         - $ref: '#/components/parameters/TdaiServiceId'
@@ -1124,7 +1124,7 @@ paths:
       tags: ["Meta · Prototype"]
       operationId: meta_prototype_contract_get
       summary: prototype/contract/get
-      description: "Read an exact component contract version."
+      description: "传入项目范围、component_type 和 contract_version，读取精确版本的 definition。"
       security: []
       parameters:
         - $ref: '#/components/parameters/TdaiServiceId'
@@ -1154,7 +1154,7 @@ paths:
       tags: ["Meta · Prototype"]
       operationId: meta_prototype_contract_publish
       summary: prototype/contract/publish
-      description: "Publish an immutable component contract."
+      description: "在指定项目内按 component_type 和 contract_version 发布不可变 definition。相同内容可重试。"
       security: []
       parameters:
         - $ref: '#/components/parameters/TdaiServiceId'
@@ -1844,6 +1844,126 @@ paths:
       tags: ["Meta · Asset"]
       operationId: meta_asset_touch-usage
       summary: asset/touch-usage
+      description: "透明代理至内核；字段见 08-metadata-v3-api-reference.md。须 Header 双凭证。"
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/TdaiServiceId'
+        - $ref: '#/components/parameters/TdaiUserKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '200':
+          description: 内核风格信封（业务成败优先看 body.code）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiResponse'
+        '400':
+          $ref: "#/components/responses/ControlBadRequest"
+        '502':
+          $ref: "#/components/responses/KernelUnavailable"
+        '504':
+          $ref: "#/components/responses/KernelTimeout"
+  /api/v1/meta/memory-publication/get:
+    post:
+      tags: [Meta]
+      operationId: meta_memory-publication_get
+      summary: memory-publication/get
+      description: "透明代理至内核；字段见 08-metadata-v3-api-reference.md。须 Header 双凭证。"
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/TdaiServiceId'
+        - $ref: '#/components/parameters/TdaiUserKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '200':
+          description: 内核风格信封（业务成败优先看 body.code）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiResponse'
+        '400':
+          $ref: "#/components/responses/ControlBadRequest"
+        '502':
+          $ref: "#/components/responses/KernelUnavailable"
+        '504':
+          $ref: "#/components/responses/KernelTimeout"
+  /api/v1/meta/memory-publication/update:
+    post:
+      tags: [Meta]
+      operationId: meta_memory-publication_update
+      summary: memory-publication/update
+      description: "透明代理至内核；字段见 08-metadata-v3-api-reference.md。须 Header 双凭证。"
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/TdaiServiceId'
+        - $ref: '#/components/parameters/TdaiUserKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '200':
+          description: 内核风格信封（业务成败优先看 body.code）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiResponse'
+        '400':
+          $ref: "#/components/responses/ControlBadRequest"
+        '502':
+          $ref: "#/components/responses/KernelUnavailable"
+        '504':
+          $ref: "#/components/responses/KernelTimeout"
+  /api/v1/meta/memory-injection/get:
+    post:
+      tags: [Meta]
+      operationId: meta_memory-injection_get
+      summary: memory-injection/get
+      description: "透明代理至内核；字段见 08-metadata-v3-api-reference.md。须 Header 双凭证。"
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/TdaiServiceId'
+        - $ref: '#/components/parameters/TdaiUserKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '200':
+          description: 内核风格信封（业务成败优先看 body.code）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiResponse'
+        '400':
+          $ref: "#/components/responses/ControlBadRequest"
+        '502':
+          $ref: "#/components/responses/KernelUnavailable"
+        '504':
+          $ref: "#/components/responses/KernelTimeout"
+  /api/v1/meta/memory-injection/update:
+    post:
+      tags: [Meta]
+      operationId: meta_memory-injection_update
+      summary: memory-injection/update
       description: "透明代理至内核；字段见 08-metadata-v3-api-reference.md。须 Header 双凭证。"
       security: []
       parameters:

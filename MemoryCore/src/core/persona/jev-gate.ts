@@ -118,6 +118,7 @@ export async function evaluateL3JevGate(opts: {
   logger: Logger;
   instanceId?: string;
   storage?: StorageAdapter;
+  profileStorage?: StorageAdapter;
   checkpointLock?: CheckpointLockOptions;
   triggerReason: string;
   context?: L3JevExecutionContext;
@@ -150,8 +151,8 @@ export async function evaluateL3JevGate(opts: {
   let loaded: Awaited<ReturnType<typeof loadChangedScenes>>;
   try {
     cp = await checkpoint.read();
-    personaRaw = await readOptionalPersona(opts.dataDir, opts.storage);
-    loaded = await loadChangedScenes(opts.dataDir, opts.storage, cp.last_persona_time);
+    personaRaw = await readOptionalPersona(opts.dataDir, opts.profileStorage ?? opts.storage);
+    loaded = await loadChangedScenes(opts.dataDir, opts.profileStorage ?? opts.storage, cp.last_persona_time);
   } catch (error) {
     const reason = "input_read_failed";
     emitDecision(opts, correlation, {

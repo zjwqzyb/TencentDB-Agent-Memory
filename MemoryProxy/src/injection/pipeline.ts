@@ -25,6 +25,7 @@ import {
 import type { HookCacheRepo } from "../db/hookCacheRepo.js";
 import type { InjectionObserver, HookResult } from "./observer.js";
 import { NoopInjectionObserver } from "./observer.js";
+import { stripHistoricalTextParts } from "./history.js";
 
 /** Optional pipeline behaviors (agent detection, etc.). */
 export interface InjectionPipelineOptions {
@@ -97,6 +98,15 @@ export class InjectionPipeline {
 
       // 2. Parse → AgentContext
       const ctx: AgentContext = adapter.parse(body, metadata);
+      // History is revocable even when an old client sends the prior prompt back.
+      // Only scrub our own system-prompt envelopes, never user/tool source material.
+      for (const message of ctx.messages) {
+        // OpenAI adapters preserve runtime developer roles even though MessageRole is narrower.
+        if (!["system", "developer"].includes(message.role)) continue;
+        const textBlocks = message.blocks.filter((block) => block.type === "text");
+        const cleaned = stripHistoricalTextParts(textBlocks.map((block) => block.content));
+        textBlocks.forEach((block, index) => { block.content = cleaned[index]; });
+      }
 
       // 2.5 Detect the agent profile.
       //     Priority: ① agentProfiles lookup by metadata.agentSource (URL path prefix),

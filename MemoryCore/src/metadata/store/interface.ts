@@ -169,6 +169,8 @@ export interface IMetadataStore {
   createAsset(input: CreateAssetInput): MaybePromise<AssetEntity>;
   getAssetById(assetId: string): MaybePromise<AssetEntity | null>;
   updateAsset(assetId: string, patch: Partial<AssetEntity>): MaybePromise<AssetEntity | null>;
+  /** Atomic metadata-only update. Concurrent content/visibility/governance edits reject the stale write. */
+  compareAndSwapAssetMetadata(expected: Pick<AssetEntity, "asset_id" | "metadata_json" | "updated_at" | "status" | "visibility">, metadata: string, patch?: Partial<AssetEntity>): MaybePromise<AssetEntity | null>;
   deleteAssets(assetIds: string[]): MaybePromise<BatchDeleteResult>;
   listAssetsByTeam(teamId: string, pagination?: PaginationParams | null, filter?: AssetFilter): MaybePromise<ListPage<AssetEntity>>;
   touchAssetUsage(assetId: string): MaybePromise<void>;

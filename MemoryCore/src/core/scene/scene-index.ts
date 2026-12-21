@@ -3,6 +3,8 @@
  */
 
 import { parseSceneBlock } from "./scene-format.js";
+import { safeSceneFilename } from "./generation-workspace.js";
+import { readProfileDocument } from "./profile-document-io.js";
 import type { StorageAdapter } from "../storage/adapter.js";
 import { StoragePaths } from "../storage/types.js";
 
@@ -61,7 +63,7 @@ async function fsReaddir(absDir: string, suffix: string): Promise<string[]> {
 export async function readSceneIndex(dataDir: string, storage?: StorageAdapter): Promise<SceneIndexEntry[]> {
   // P2-D2: rowfs 模式索引实时派生自 L2 行，不读 sidecar 文件。
   const derivable = asSceneIndexDerivable(storage);
-  if (derivable) return derivable.deriveSceneIndex();
+  if (derivable) return (await derivable.deriveSceneIndex()).filter((entry) => safeSceneFilename(entry.filename));
   try {
     let raw: string | null;
     if (storage) {
@@ -80,7 +82,7 @@ export async function readSceneIndex(dataDir: string, storage?: StorageAdapter):
       if (!item || typeof item !== "object") continue;
 
       const filename = typeof item.filename === "string" ? item.filename : "";
-      if (!filename) continue;
+      if (!safeSceneFilename(filename)) continue;
 
       entries.push({
         filename,
@@ -131,13 +133,8 @@ export async function syncSceneIndex(dataDir: string, storage?: StorageAdapter):
   const entries: SceneIndexEntry[] = [];
   for (const file of files) {
     try {
-      let raw: string | null;
-      if (storage) {
-        raw = await storage.readFile(`${StoragePaths.sceneBlocksDir}${file}`);
-      } else {
-        const path = await import("node:path");
-        raw = await fsReadFile(path.default.join(dataDir, "scene_blocks", file));
-      }
+      if (!safeSceneFilename(file)) continue;
+      const raw = await readProfileDocument(dataDir, storage, `${StoragePaths.sceneBlocksDir}${file}`);
       if (!raw) continue;
       const block = parseSceneBlock(raw, file);
       entries.push({

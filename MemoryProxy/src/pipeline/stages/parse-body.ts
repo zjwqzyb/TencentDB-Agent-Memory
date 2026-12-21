@@ -12,6 +12,7 @@
  */
 
 import type { Context } from "hono";
+import { stripHistoricalRequest } from "../../injection/history.js";
 
 export type ParseBodyOk = { ok: true; body: Record<string, unknown> };
 export type ParseBodyErr = { ok: false; reason: "invalid_json" };
@@ -32,7 +33,9 @@ export async function stageParseBody(c: Context): Promise<ParseBodyResult> {
     await dumpInbound(c, body).catch(() => { /* dump 失败不阻塞请求 */ });
   }
 
-  return { ok: true, body };
+  // All protocols, including Responses synthetic injection and bypass/fork turns,
+  // must drop replayed history before adding the current request's allowed data.
+  return { ok: true, body: stripHistoricalRequest(body) };
 }
 
 async function dumpInbound(c: Context, body: Record<string, unknown>): Promise<void> {

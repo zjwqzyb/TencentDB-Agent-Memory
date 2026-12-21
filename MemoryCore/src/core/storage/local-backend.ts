@@ -5,9 +5,9 @@
  * Maps object keys to local file paths under a configurable root directory.
  */
 
-import { readFile, writeFile, mkdir, readdir, unlink, stat, rm, appendFile } from "node:fs/promises";
-import { existsSync } from "node:fs";
-import { join, dirname, sep, resolve } from "node:path";
+import { mkdir, readdir, unlink, rm, lstat, realpath, open } from "node:fs/promises";
+import { existsSync, constants } from "node:fs";
+import { join, dirname, sep, resolve, relative } from "node:path";
 import type {
   IStorageBackend,
   StorageObject,
@@ -88,19 +88,54 @@ export class LocalStorageBackend implements IStorageBackend {
     return absResolved;
   }
 
+  /** Reject links in every key component, including Scoped/Composite prefixes. */
+  private async protectedPath(key: string, createParents = false): Promise<string> {
+    const candidate = this.resolvePath(key);
+    const lexicalRoot = resolve(this.rootDir);
+    if (createParents) await mkdir(lexicalRoot, { recursive: true });
+    let root: string;
+    try { root = await realpath(lexicalRoot); } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return candidate;
+      throw error;
+    }
+    const parts = relative(lexicalRoot, candidate).split(sep).filter(Boolean);
+    let current = root;
+    for (const part of parts) {
+      current = join(current, part);
+      try {
+        if ((await lstat(current)).isSymbolicLink()) throw new Error("STORAGE_SYMLINK_NOT_ALLOWED");
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        break;
+      }
+    }
+    const file = join(root, ...parts);
+    if (createParents) {
+      await mkdir(dirname(file), { recursive: true });
+      if (await realpath(dirname(file)) !== dirname(file)) throw new Error("STORAGE_SYMLINK_NOT_ALLOWED");
+    }
+    return file;
+  }
+
+  private async writeProtected(file: string, content: string | Buffer, append = false): Promise<void> {
+    const handle = await open(file, constants.O_WRONLY | constants.O_CREAT | constants.O_NOFOLLOW
+      | (append ? constants.O_APPEND : constants.O_TRUNC), 0o600);
+    try { await handle.writeFile(content); } finally { await handle.close(); }
+  }
+
   async putObject(key: string, content: string | Buffer, opts?: PutObjectOptions): Promise<void> {
-    const filePath = this.resolvePath(key);
-    await mkdir(dirname(filePath), { recursive: true });
+    const filePath = await this.protectedPath(key, true);
+    const hasMeta = opts?.contentType || (opts?.metadata && Object.keys(opts.metadata).length > 0);
+    const metaPath = hasMeta ? await this.protectedPath(key + ".meta.json", true) : undefined;
 
     const buf = typeof content === "string" ? Buffer.from(content, "utf-8") : content;
-    await writeFile(filePath, buf);
+    await this.writeProtected(filePath, buf);
 
     // Store metadata as a sidecar .meta.json file if metadata is provided
-    if (opts?.contentType || (opts?.metadata && Object.keys(opts.metadata).length > 0)) {
-      const metaPath = filePath + ".meta.json";
-      await writeFile(metaPath, JSON.stringify({
-        contentType: opts.contentType,
-        metadata: opts.metadata,
+    if (metaPath) {
+      await this.writeProtected(metaPath, JSON.stringify({
+        contentType: opts?.contentType,
+        metadata: opts?.metadata,
       }));
     }
 
@@ -113,30 +148,29 @@ export class LocalStorageBackend implements IStorageBackend {
    * so concurrent appendObject calls to the same key do not race.
    */
   async appendObject(key: string, content: string | Buffer): Promise<void> {
-    const filePath = this.resolvePath(key);
-    await mkdir(dirname(filePath), { recursive: true });
+    const filePath = await this.protectedPath(key, true);
 
     const buf = typeof content === "string" ? Buffer.from(content, "utf-8") : content;
     // fs.appendFile uses O_APPEND which provides POSIX atomic-append guarantees
     // for writes up to PIPE_BUF (4096 bytes on Linux). Larger writes may be
     // interleaved but never overwritten — each chunk lands at the end.
-    await appendFile(filePath, buf);
+    await this.writeProtected(filePath, buf, true);
 
     this.logger?.debug?.(`${TAG} appendObject: ${key} (+${buf.length} bytes)`);
   }
 
   async getObject(key: string): Promise<StorageObject | null> {
-    const filePath = this.resolvePath(key);
+    const filePath = await this.protectedPath(key);
 
     if (!existsSync(filePath)) {
       return null;
     }
 
     try {
-      const [content, stats] = await Promise.all([
-        readFile(filePath),
-        stat(filePath),
-      ]);
+      const handle = await open(filePath, constants.O_RDONLY | constants.O_NOFOLLOW);
+      let content: Buffer;
+      let stats: Awaited<ReturnType<typeof handle.stat>>;
+      try { content = await handle.readFile(); stats = await handle.stat(); } finally { await handle.close(); }
 
       // Try to read sidecar metadata
       let contentType: string | undefined;
@@ -144,7 +178,10 @@ export class LocalStorageBackend implements IStorageBackend {
       const metaPath = filePath + ".meta.json";
       if (existsSync(metaPath)) {
         try {
-          const metaRaw = await readFile(metaPath, "utf-8");
+          await this.protectedPath(key + ".meta.json");
+          const metaHandle = await open(metaPath, constants.O_RDONLY | constants.O_NOFOLLOW);
+          let metaRaw: string;
+          try { metaRaw = await metaHandle.readFile("utf8"); } finally { await metaHandle.close(); }
           const meta = JSON.parse(metaRaw);
           contentType = meta.contentType;
           metadata = meta.metadata;
@@ -170,7 +207,7 @@ export class LocalStorageBackend implements IStorageBackend {
   }
 
   async exists(key: string): Promise<boolean> {
-    const filePath = this.resolvePath(key);
+    const filePath = await this.protectedPath(key);
     return existsSync(filePath);
   }
 
@@ -189,7 +226,7 @@ export class LocalStorageBackend implements IStorageBackend {
     const lastSlash = prefix.lastIndexOf("/");
     const dirKey = lastSlash >= 0 ? prefix.slice(0, lastSlash + 1) : "";
     const namePrefix = lastSlash >= 0 ? prefix.slice(lastSlash + 1) : prefix;
-    const dirPath = this.resolveDir(dirKey);
+    const dirPath = dirKey ? await this.protectedPath(dirKey) : resolve(this.rootDir);
 
     if (!existsSync(dirPath)) {
       return { entries: [], total: 0 };
@@ -206,7 +243,7 @@ export class LocalStorageBackend implements IStorageBackend {
   }
 
   async deleteObject(key: string): Promise<void> {
-    const filePath = this.resolvePath(key);
+    const filePath = await this.protectedPath(key);
 
     try {
       await unlink(filePath);
@@ -225,7 +262,7 @@ export class LocalStorageBackend implements IStorageBackend {
   }
 
   async deleteByPrefix(prefix: string): Promise<number> {
-    const dirPath = this.resolvePath(prefix);
+    const dirPath = await this.protectedPath(prefix);
 
     if (!existsSync(dirPath)) {
       return 0;
@@ -244,11 +281,6 @@ export class LocalStorageBackend implements IStorageBackend {
   }
 
   // ── Private helpers ──────────────────────────────────────
-
-  /** Resolve the directory part of a key prefix; "" means the backend root. */
-  private resolveDir(dirKey: string): string {
-    return dirKey ? this.resolvePath(dirKey) : resolve(this.rootDir);
-  }
 
   /**
    * Non-recursive listing (D9.2-2): direct children whose name starts with
@@ -273,7 +305,8 @@ export class LocalStorageBackend implements IStorageBackend {
       if (!item.startsWith(namePrefix)) continue;
 
       try {
-        const stats = await stat(join(dirPath, item));
+        const stats = await lstat(join(dirPath, item));
+        if (stats.isSymbolicLink()) continue;
         entries.push(stats.isDirectory()
           ? { key: `${dirKey}${item}/`, size: 0, lastModified: stats.mtime, isDirectory: true }
           : { key: `${dirKey}${item}`, size: stats.size, lastModified: stats.mtime, isDirectory: false });
@@ -311,7 +344,8 @@ export class LocalStorageBackend implements IStorageBackend {
       const itemKey = `${dirKey}${item}`;
 
       try {
-        const stats = await stat(fullPath);
+        const stats = await lstat(fullPath);
+        if (stats.isSymbolicLink()) continue;
 
         if (stats.isDirectory()) {
           const subKey = `${itemKey}/`;

@@ -1,3 +1,4 @@
+import { encodeMemoryMetadata } from "../../provenance/contract.js";
 /**
  * Domain ↔ MongoDB document mappers for the phase-1 memory backend.
  *
@@ -146,7 +147,7 @@ export function l1RecordToDoc(record: MemoryRecord): L1Doc {
     created_time: record.createdAt,
     updated_time: record.updatedAt,
     updated_time_ms: isoToEpochMs(record.updatedAt),
-    metadata_json: JSON.stringify(record.metadata ?? {}),
+    metadata_json: JSON.stringify(encodeMemoryMetadata(record.metadata, record.source_message_ids)),
   };
 }
 

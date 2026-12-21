@@ -20,6 +20,7 @@
  * `scene_blocks/` split that survived for months in the COS path.
  */
 
+import { createPublicationRepository, type PublicationSnapshot } from "../profile/publication.js";
 import { createHash } from "node:crypto";
 
 import {
@@ -142,12 +143,31 @@ export class ProfileRowStorageBackend implements IStorageBackend {
    * readSceneIndex/syncSceneIndex 通过结构化探测发现本方法。
    */
   async deriveSceneIndex(): Promise<SceneIndexEntry[]> {
-    return deriveSceneIndexFromProfiles(this.store, this.isolation);
+    const snapshot = await this.publication();
+    return snapshot ? snapshot.index : deriveSceneIndexFromProfiles(this.store, this.isolation);
   }
 
   // ── Reads ────────────────────────────────────────────────
 
+  private async publication(): Promise<PublicationSnapshot | undefined> {
+    if (!this.store.readProfilePublication || !this.store.compareAndSwapProfilePublication) return undefined;
+    return createPublicationRepository({ dataDir: "", store: this.store, isolation: this.isolation }).readSnapshot();
+  }
+
   async getObject(key: string): Promise<StorageObject | null> {
+    if (!classifyPath(key)) return null;
+    const snapshot = await this.publication();
+    if (snapshot) {
+      const document = snapshot.documents[key];
+      if (!document) return null;
+      let content = document.content;
+      if (key === "persona.md" && this.navigation) {
+        const nav = renderSceneNavigation(snapshot.index, { pathFor: e => `scene_blocks/${e.filename}`,
+          readTool: this.navigation.readTool, footer: storageNavFooter(this.navigation.readTool) });
+        content = stripSceneNavigation(content) + (nav ? `\n\n${nav}` : "");
+      }
+      return { key, content: Buffer.from(content), contentType: "text/markdown", size: Buffer.byteLength(content), lastModified: new Date(0) };
+    }
     const row = await this.rowFor(key);
     if (!row) return null;
 
@@ -183,7 +203,7 @@ export class ProfileRowStorageBackend implements IStorageBackend {
   }
 
   async exists(key: string): Promise<boolean> {
-    return (await this.rowFor(key)) !== null;
+    return (await this.getObject(key)) !== null;
   }
 
   async listObjects(prefix: string, opts?: ListObjectsOptions): Promise<ListResult> {
@@ -222,6 +242,7 @@ export class ProfileRowStorageBackend implements IStorageBackend {
   // ── Writes ───────────────────────────────────────────────
 
   async putObject(key: string, content: string | Buffer, _opts?: PutObjectOptions): Promise<void> {
+    if (await this.publication()) throw new Error("PROFILE_PUBLICATION_VERSION_REQUIRED");
     const path = this.requirePath(key, "putObject");
     const raw = typeof content === "string" ? content : content.toString("utf-8");
     // Navigation is derived on read, so persisting it would let a
@@ -266,6 +287,7 @@ export class ProfileRowStorageBackend implements IStorageBackend {
   }
 
   async deleteObject(key: string): Promise<void> {
+    if (await this.publication()) throw new Error("PROFILE_PUBLICATION_VERSION_REQUIRED");
     const path = classifyPath(key);
     if (!path) return; // idempotent: nothing outside the key space can exist
     await this.store.deleteProfiles([buildProfileStableId(this.scope, path.type, path.filename)]);
@@ -273,6 +295,7 @@ export class ProfileRowStorageBackend implements IStorageBackend {
   }
 
   async deleteByPrefix(prefix: string): Promise<number> {
+    if (await this.publication()) throw new Error("PROFILE_PUBLICATION_VERSION_REQUIRED");
     const matches = await this.keysForPrefix(prefix);
     if (matches.length === 0) return 0;
     await this.store.deleteProfiles(matches.map(({ row }) => row.id));
@@ -325,6 +348,14 @@ export class ProfileRowStorageBackend implements IStorageBackend {
    * where the layout allows it (D9.2-1: a string prefix, not a directory).
    */
   private async keysForPrefix(prefix: string): Promise<{ key: string; row: ProfileRecord }[]> {
+    const snapshot = await this.publication();
+    if (snapshot) return Object.entries(snapshot.documents).filter(([key]) => key.startsWith(prefix)).map(([key, document]) => {
+      const coordinates = classifyPath(key)!;
+      return { key, row: { id: buildProfileStableId(this.scope, coordinates.type, coordinates.filename),
+        ...coordinates, content: document.content, contentMd5: createHash("md5").update(document.content).digest("hex"),
+        teamId: this.isolation?.teamId, agentId: this.isolation?.agentId, userId: this.isolation?.userId,
+        version: 1, createdAtMs: 0, updatedAtMs: 0 } };
+    });
     const dir = StoragePaths.sceneBlocksDir;
     const rows: ProfileRecord[] = [];
 

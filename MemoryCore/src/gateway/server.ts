@@ -14,6 +14,8 @@
  * Designed to run as a managed sidecar alongside Hermes.
  */
 
+import { createPublicationRepository } from "../core/profile/publication.js";
+import { publicationStorageView } from "../core/profile/publication-view.js";
 import http from "node:http";
 import { join } from "node:path";
 import { URL } from "node:url";
@@ -32,6 +34,7 @@ import { initDataDirectories } from "../utils/pipeline-factory.js";
 import { SessionFilter } from "../utils/session-filter.js";
 import { WorkerPermitPool } from "../services/worker-permit-pool.js";
 import { createExtractorAdapter, SkillExtractor as SkillExtractorClass } from "../core/skill/skill-extractor.js";
+import { SkillCandidateStore } from "../core/skill/skill-candidate-store.js";
 import { SkillCoreError } from "../core/skill/skill-core.js";
 import type { SkillCore as SkillCoreType } from "../core/skill/skill-core.js";
 import type {
@@ -121,7 +124,8 @@ import { resolveV3StrictIsolation } from "../utils/env-config.js";
 import { initServerOpikTracer } from "../offload_server/opik-tracer.js";
 import { classifyError } from "./error-handler.js";
 import { LocalStorageBackend } from "../core/storage/local-backend.js";
-import { StorageAdapter } from "../core/storage/adapter.js";
+import { StorageAdapter, scopeProfileStorageView } from "../core/storage/adapter.js";
+import { buildProfileIsolationScope } from "../core/profile/profile-scope.js";
 import { ProfileRowStorageBackend } from "../core/storage/profile-row-backend.js";
 import { CompositeStorageBackend } from "../core/storage/composite-backend.js";
 import { MongoFSBackend } from "../core/storage/mongo-fs-backend.js";
@@ -357,6 +361,8 @@ export class TdaiGateway {
   private analyticsChInitPromise: Promise<void> | null = null;
   private memorySystemUserConfig: MemorySystemUserConfig | undefined;
   private readonly metadataServiceByInstance = new Map<string, MetadataService>();
+  /** Candidate drafts survive extractor recreation within one service instance. */
+  private readonly skillCandidateStoreByInstance = new Map<string, SkillCandidateStore>();
 
   // ── Skill conversation-add (§21): per-instance handler cache ──
   //
@@ -1011,6 +1017,23 @@ export class TdaiGateway {
         const handledV3 = await handleV3MetaRoute(req, res, pathname, method, parseJsonBody, sendJson, {
           getMetadataService: (instanceId) => this.ensureMetadataService(instanceId),
           logger: this.logger,
+          resolvePublication: async (instanceId, teamId, agentId) => {
+            const { store } = await this.resolveMemoryContentTargets(instanceId);
+            return createPublicationRepository({ dataDir: "", store, isolation: { teamId, agentId } });
+          },
+          readL3Content: async (instanceId, teamId, agentId) => {
+            const base = this.config.deployMode === "service"
+              ? await this.resolveStorageForInstance(instanceId) : this.core.getStorage();
+            if (!base) throw new Error("Profile storage unavailable");
+            const scope = buildProfileIsolationScope({ teamId, agentId });
+            const scoped = scopeProfileStorageView(base, `profiles/${encodeURIComponent(scope)}/`, { teamId, agentId });
+            const { store } = await this.resolveMemoryContentTargets(instanceId);
+            if (store.readProfilePublication && store.compareAndSwapProfilePublication) {
+              const snapshot = await createPublicationRepository({ dataDir: "", store, isolation: { teamId, agentId } }).readSnapshot();
+              if (snapshot) return publicationStorageView(scoped, snapshot, { teamId, agentId }).readFile("persona.md");
+            }
+            return scoped.readFile("persona.md");
+          },
           // v2 InstanceUpstream:supported-agents(§6.A)接口 + groups/create 时 agents 枚举校验 + Panel B1 seed 数据源。
           getSupportedAgents: () => this.config.upstream.supportedAgents,
         });
@@ -2250,8 +2273,13 @@ export class TdaiGateway {
       throw new SkillCoreError("LLM_UNAVAILABLE", "no LLM runner available for skill extraction");
     }
     const cfg = this.core.getResolvedSkillConfig();
+    const candidateStore = this.skillCandidateStoreByInstance.get(instanceId) ?? new SkillCandidateStore({
+      storage_path: join(this.config.data.baseDir, "skill-candidates", `${encodeURIComponent(instanceId)}.json`),
+    });
+    this.skillCandidateStoreByInstance.set(instanceId, candidateStore);
     return new SkillExtractorClass({
       core: skillCore,
+      candidateStore,
       runner: llmRunner,
       systemPrompt: SKILL_REVIEW_PROMPT,
       // 冷启动/批量导入 (asset-import) 会传 strict_mode:true,经 SkillTaskEntry.mode

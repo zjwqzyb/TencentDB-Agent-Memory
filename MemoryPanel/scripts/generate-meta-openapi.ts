@@ -30,16 +30,16 @@ const ACTION_TAG: Record<string, string> = {
 const AUTH_VERIFY = 'auth/verify';
 
 const PROTOTYPE_DESCRIPTIONS: Record<string, string> = {
-  'prototype/project/list': 'List prototype assets visible to the caller.',
-  'prototype/project/create': 'Create a stable prototype asset in a team.',
-  'prototype/project/get': 'Get the caller access state for a prototype project.',
-  'prototype/page/list': 'List saved prototype pages for a project.',
-  'prototype/page/history': 'List immutable version history for one prototype page.',
-  'prototype/page/get': 'Read the current page or an exact saved version.',
-  'prototype/page/save': 'Atomically save one or more prototype pages.',
-  'prototype/page/restore': 'Restore an exact historical version as a new version.',
-  'prototype/contract/publish': 'Publish an immutable component contract.',
-  'prototype/contract/get': 'Read an exact component contract version.',
+  'prototype/project/list': '传入 team_id，返回当前有效团队成员可读的原型资产 items。',
+  'prototype/project/create': '传入 team_id、name 和可选 visibility，创建稳定资产 ID 的项目。',
+  'prototype/project/get': '传入 team_id 和 asset_id，返回 asset、当前 user_id 及 can_write。',
+  'prototype/page/list': '列出项目已保存的配置单元、当前版本、视图、作者与保存时间。',
+  'prototype/page/history': '传入项目范围与 page_key，按版本倒序返回历史，包含前驱和恢复来源。',
+  'prototype/page/get': '读取当前或指定 version 的完整页面快照；缺失的指定版本返回 404。Agent 须传入精确版本。',
+  'prototype/page/save': '传入项目范围、request_id 和 pages。每项含 page_key、base_version 和 snapshot。整批原子保存，首次基线为 null，返回 versions 与 commit_id。',
+  'prototype/page/restore': '传入项目范围、page_key、request_id、当前 base_version 与 restore_version，将来源内容写为新的历史版本。',
+  'prototype/contract/publish': '在指定项目内按 component_type 和 contract_version 发布不可变 definition。相同内容可重试。',
+  'prototype/contract/get': '传入项目范围、component_type 和 contract_version，读取精确版本的 definition。',
 };
 
 function tagFor(action: string): string {

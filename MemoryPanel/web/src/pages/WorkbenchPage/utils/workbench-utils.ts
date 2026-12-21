@@ -3,8 +3,13 @@
  * 从 TaskWorkbench.tsx 拆出。
  */
 import { useTranslation } from 'react-i18next';
+import type { TeambitionStatus } from '../components/teambition-connection-api';
 
 export type WorkbenchTab = 'board' | 'logs';
+
+export function shouldShowNativeTaskWorkbench(status: TeambitionStatus | null): boolean {
+  return status !== null && !status.default_project_id?.trim();
+}
 
 export function errMsg(e: unknown): string {
   return e instanceof Error ? e.message : String(e);

@@ -20,6 +20,16 @@ export type {
   ExtractMessage,
 } from "./types.js";
 
+export {
+  SkillCandidateStore,
+  publishSkillCandidate,
+  publishSkillCandidateToCore,
+  type SkillCandidate,
+  type SkillCandidateInput,
+  type SkillCandidateStatus,
+  type SkillCandidateAction,
+} from "./skill-candidate-store.js";
+
 // 配置解析
 export type {
   SkillConfigInput,

@@ -220,6 +220,7 @@ class MemoryTencentdbSdkClient:
         team_id: str = "default",
         agent_id: str = "default",
         user_id: str = "default",
+        purpose: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Read L3 persona / user core (v3 /core/read)."""
         body: Dict[str, Any] = {
@@ -227,6 +228,10 @@ class MemoryTencentdbSdkClient:
             "agent_id": agent_id,
             "user_id": user_id,
         }
+        if purpose is not None:
+            if purpose not in ("review", "injection"):
+                raise ValueError("Invalid core read purpose")
+            body["purpose"] = purpose
         return self._post("/v3/core/read", body)
 
     # ── v1 legacy (kept for backward compat; deprecated) ─────────────────────

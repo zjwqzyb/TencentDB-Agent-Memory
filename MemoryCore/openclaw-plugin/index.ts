@@ -16,6 +16,7 @@ import { performCapture } from "./src/hooks/capture.js";
 import { handleMemorySearch } from "./src/tools/memory-search.js";
 import { handleConversationSearch } from "./src/tools/conversation-search.js";
 import { handleReadCos } from "./src/tools/read-cos.js";
+import { createCoreInjectionReader } from "./src/core-injection-reader.js";
 
 const TAG = "[memory-client]";
 
@@ -74,6 +75,9 @@ export default function register(api: any) {
     agentId,
     userId,
     rejectUnauthorized,
+  });
+  const readL3Injection = createCoreInjectionReader({
+    endpoint: serverUrl, apiKey, serviceId: instanceId, teamId, agentId, userId, rejectUnauthorized,
   });
 
   // COS STS 旁路；无独立配置块。
@@ -200,7 +204,7 @@ export default function register(api: any) {
         maxResults: recallMaxResults,
         includePersona,
         includeSceneNav,
-      }, api.logger);
+      }, api.logger, readL3Injection);
 
       // OpenClaw consumes the *return value* of before_prompt_build,
       // not mutations on the event object. Map our RecallResult to the

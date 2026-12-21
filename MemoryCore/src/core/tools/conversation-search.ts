@@ -20,9 +20,12 @@ import type { Logger } from "../types.js";
 // ============================
 
 export interface ConversationSearchResultItem {
+  event_time?: string | null;
   id: string;
   session_key: string;
   session_id: string;
+  team_id?: string;
+  task_id?: string;
   user_id: string;
   agent_id: string;
   /** Role of the message sender: "user" or "assistant" */
@@ -155,12 +158,15 @@ export async function executeConversationSearch(params: {
       id: r.record_id,
       session_key: r.session_key,
       session_id: r.session_id,
+      team_id: r.team_id,
+      task_id: r.task_id,
       user_id: r.user_id,
       agent_id: r.agent_id,
       role: r.role,
       content: r.message_text,
       score: r.score,
       recorded_at: r.recorded_at,
+      event_time: r.timestamp > 0 ? new Date(r.timestamp).toISOString() : null,
     }));
 
     // Apply session filter
@@ -194,10 +200,16 @@ export async function executeConversationSearch(params: {
         return ftsResults.map((r) => ({
           id: r.record_id,
           session_key: r.session_key,
+          session_id: r.session_id,
+          team_id: r.team_id,
+          task_id: r.task_id,
+          user_id: r.user_id,
+          agent_id: r.agent_id,
           role: r.role,
           content: r.message_text,
           score: r.score,
           recorded_at: r.recorded_at,
+          event_time: r.timestamp > 0 ? new Date(r.timestamp).toISOString() : null,
         }));
       } catch (err) {
         logger?.warn?.(
@@ -224,12 +236,15 @@ export async function executeConversationSearch(params: {
           id: r.record_id,
           session_key: r.session_key,
           session_id: r.session_id,
+          team_id: r.team_id,
+          task_id: r.task_id,
           user_id: r.user_id,
           agent_id: r.agent_id,
           role: r.role,
           content: r.message_text,
           score: r.score,
           recorded_at: r.recorded_at,
+          event_time: r.timestamp > 0 ? new Date(r.timestamp).toISOString() : null,
         }));
       } catch (err) {
         logger?.warn?.(

@@ -1,10 +1,11 @@
-import type { Hono } from 'hono';
+import type { Context, Hono } from 'hono';
 import type { MetaAction } from '../../../api/meta-actions.js';
 import {
   ALLOWED_PANEL_ACTIONS,
   isNotInScopeAction,
 } from '../../../api/meta-actions.js';
 import type { PanelDeps } from '../../../panel-deps.js';
+import { isTeambitionTaskId } from '../../../teambition/binding-store.js';
 import { validatePanelMetaHeaders } from '../../middleware/validate-panel-headers.js';
 import { respondControlError, respondEnvelope } from '../../envelope.js';
 import type { MetaCallContext } from '../../../kernel/types.js';
@@ -46,6 +47,79 @@ function readAction(path: string): string {
   const idx = path.indexOf(marker);
   if (idx < 0) return '';
   return path.slice(idx + marker.length);
+}
+
+// ── Teambition 团队的原生任务写入守卫 ──
+
+/**
+ * A team with a default Teambition project keeps its tasks in Teambition.
+ * Old clients that still post native issue/task writes for such a team get an
+ * explicit rejection instead of a silent second copy in Memhub. Reads, Agent
+ * and task associations, participation logs and session defaults are not guarded.
+ */
+const TEAMBITION_GUARDED_WRITE_ACTIONS = new Set([
+  'issue/create',
+  'issue/update',
+  'issue/comment',
+  'task/create',
+  'task/update',
+  'task/delete',
+  'task/archive',
+]);
+
+const TEAMBITION_NATIVE_WRITE_REJECTED =
+  'TB_NATIVE_WRITE_REJECTED: this team manages its tasks in Teambition; use the Teambition task commands instead of native issue/task writes';
+const TEAMBITION_TEAM_UNVERIFIED =
+  'TB_TEAM_UNVERIFIED: the team owning this task could not be read; nothing was written';
+
+async function guardTeambitionTeamWrite(
+  c: Context,
+  action: string,
+  body: Record<string, unknown>,
+  ctx: MetaCallContext,
+  deps: PanelDeps,
+): Promise<Response | null> {
+  // Instances without any integrated team keep the plain pass-through: no extra kernel read.
+  if (!TEAMBITION_GUARDED_WRITE_ACTIONS.has(action) || !deps.teambition?.hasIntegratedTeams()) {
+    return null;
+  }
+  const teambition = deps.teambition;
+  const rejected = (): Response => {
+    deps.logger.warn('native task write rejected for a Teambition team', {
+      action,
+      instanceId: ctx.instanceId,
+    });
+    return respondControlError(c, 409, TEAMBITION_NATIVE_WRITE_REJECTED);
+  };
+  const taskId = typeof body.task_id === 'string' ? body.task_id : '';
+  const parentId = typeof body.parent_id === 'string' ? body.parent_id : '';
+  if (isTeambitionTaskId(taskId) || isTeambitionTaskId(parentId)) {
+    // A task-tb- identity is a Teambition task by construction and has no native row.
+    return rejected();
+  }
+  if (action === 'issue/create' || action === 'task/create') {
+    // Nothing exists yet, so the only possible team is the one the create names.
+    const teamId = typeof body.team_id === 'string' ? body.team_id : '';
+    return teamId && teambition.isIntegratedTeam(teamId) ? rejected() : null;
+  }
+  if (!taskId) return null;
+  // Every other write targets an existing task. Its real team comes from a
+  // read under the caller's own permission; the request's team_id is never
+  // consulted because a client can put any value there.
+  const envelope = await deps.metaKernel.invoke('task/get', { task_id: taskId }, ctx);
+  if (envelope.code !== 0) return respondEnvelope(c, envelope);
+  const task = envelope.data && typeof envelope.data === 'object'
+    ? (envelope.data as { team_id?: unknown })
+    : null;
+  if (!task || typeof task.team_id !== 'string' || !task.team_id) {
+    // code=0 without a usable task is not a success for the write that was asked for.
+    deps.logger.warn('native task write rejected: owning team missing from task/get', {
+      action,
+      instanceId: ctx.instanceId,
+    });
+    return respondControlError(c, 409, TEAMBITION_TEAM_UNVERIFIED);
+  }
+  return teambition.isIntegratedTeam(task.team_id) ? rejected() : null;
 }
 
 // ── 创建时重复名称检查 ──
@@ -183,6 +257,9 @@ export function registerMetaProxyRoutes(api: Hono, deps: PanelDeps): void {
       userKey: panelMeta.userKey,
       reqId: c.get('reqId'),
     };
+
+    const guarded = await guardTeambitionTeamWrite(c, action, body, ctx, deps);
+    if (guarded) return guarded;
 
     // create 类 action：先查重
     const duplicateMsg = await checkDuplicate(action, body, ctx, deps);

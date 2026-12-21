@@ -31,6 +31,14 @@ import { TeamHeaderCard } from '@/components/team/TeamHeaderCard';
 import { invalidateBackendCache } from '@/stores/backend';
 import type { AgentOption } from '../utils/workbench-utils';
 import '../styles/issue-workbench.css';
+import { TaskAttachments } from './TaskAttachments';
+import {
+  TaskDescriptionEditor,
+  TaskDescriptionBody,
+  withoutPendingImages,
+  resolveTaskImages,
+  type PendingImage,
+} from './TaskDescription';
 import TaskImportDialog from './TaskImportDialog';
 import { taskSourceApi, type TaskSourceProvider } from '@/lib/api/taskSource';
 
@@ -81,9 +89,11 @@ const markdown = (body: string) => (
 export default function IssueWorkbench({
   teamId,
   agents,
+  readOnly = false,
 }: {
   teamId: string;
   agents: AgentOption[];
+  readOnly?: boolean;
 }) {
   const { words: w, stageLabel, triageLabel, kindLabel } = useWords();
   const { activeTeam } = useTeams();
@@ -101,6 +111,11 @@ export default function IssueWorkbench({
   const [providers, setProviders] = useState<TaskSourceProvider[]>([]);
   const [importProvider, setImportProvider] = useState('');
   useEffect(() => {
+    if (readOnly) {
+      setProviders([]);
+      setImportProvider('');
+      return;
+    }
     let alive = true;
     taskSourceApi
       .providers(teamId)
@@ -111,7 +126,7 @@ export default function IssueWorkbench({
     return () => {
       alive = false;
     };
-  }, [teamId]);
+  }, [readOnly, teamId]);
   useEffect(() => {
     const timer = window.setTimeout(() => {
       setFilters((f) => ({ ...f, query }));
@@ -157,43 +172,51 @@ export default function IssueWorkbench({
         <header className="issue-header">
           <div>
             <h2>
-              {w('任务', 'Tasks')} <span className="issue-count">{total}</span>
+              {readOnly ? w('原生历史任务', 'Native historical tasks') : w('任务', 'Tasks')}{' '}
+              <span className="issue-count">{total}</span>
             </h2>
             <p>
-              {w(
-                '从需求到验收，跟踪 AI 的每一步交付。',
-                'Track AI delivery from specification to verification.',
-              )}
+              {readOnly
+                ? w(
+                    '仅供查看，不能创建或修改任务。',
+                    'Read only. Tasks cannot be created or changed.',
+                  )
+                : w(
+                    '从需求到验收，跟踪 AI 的每一步交付。',
+                    'Track AI delivery from specification to verification.',
+                  )}
             </p>
           </div>
-          <div className="issue-actions">
-            {providers.length > 0 && (
-              <label>
-                {w('导入任务', 'Import tasks')}
-                <select
-                  aria-label={w('选择导入来源', 'Choose import source')}
-                  value=""
-                  onChange={(e) => setImportProvider(e.target.value)}
-                >
-                  <option value="">{w('选择来源', 'Choose source')}</option>
-                  {providers.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.id}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            )}
-            <Button
-              type="primary"
-              onClick={() => {
-                setParentId(null);
-                setCreating(true);
-              }}
-            >
-              <Plus size={16} /> {w('新建任务', 'New task')}
-            </Button>
-          </div>
+          {!readOnly && (
+            <div className="issue-actions">
+              {providers.length > 0 && (
+                <label>
+                  {w('导入任务', 'Import tasks')}
+                  <select
+                    aria-label={w('选择导入来源', 'Choose import source')}
+                    value=""
+                    onChange={(e) => setImportProvider(e.target.value)}
+                  >
+                    <option value="">{w('选择来源', 'Choose source')}</option>
+                    {providers.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.id}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+              <Button
+                type="primary"
+                onClick={() => {
+                  setParentId(null);
+                  setCreating(true);
+                }}
+              >
+                <Plus size={16} /> {w('新建任务', 'New task')}
+              </Button>
+            </div>
+          )}
         </header>
         <div className="issue-filters">
           <label className="issue-search">
@@ -265,10 +288,12 @@ export default function IssueWorkbench({
             </p>
           ) : !error && items.length === 0 ? (
             <p className="issue-empty">
-              {w(
-                '没有符合条件的任务。可以调整筛选或创建新任务。',
-                'No matching tasks. Adjust filters or create a task.',
-              )}
+              {readOnly
+                ? w('没有符合条件的原生历史任务。', 'No matching native historical tasks.')
+                : w(
+                    '没有符合条件的任务。可以调整筛选或创建新任务。',
+                    'No matching tasks. Adjust filters or create a task.',
+                  )}
             </p>
           ) : (
             !error &&
@@ -344,7 +369,7 @@ export default function IssueWorkbench({
           </Button>
         </footer>
       </section>
-      {importProvider && (
+      {!readOnly && importProvider && (
         <TaskImportDialog
           teamId={teamId}
           providers={providers}
@@ -367,6 +392,7 @@ export default function IssueWorkbench({
             id={selectedId}
             teamId={teamId}
             agents={agents}
+            readOnly={readOnly}
             onChange={changed}
             onSelect={setSelectedId}
             onCreateChild={() => {
@@ -378,13 +404,13 @@ export default function IssueWorkbench({
       </Drawer>
       <Drawer
         style={{ maxWidth: '100vw' }}
-        visible={creating}
+        visible={!readOnly && creating}
         title={w('新建任务', 'New task')}
         size="l"
         onClose={() => setCreating(false)}
         destroyOnClose
       >
-        {creating && (
+        {!readOnly && creating && (
           <IssueCreate
             teamId={teamId}
             parentId={parentId}
@@ -412,6 +438,8 @@ function IssueCreate({
   const { words: w } = useWords();
   const [title, setTitle] = useState(''),
     [description, setDescription] = useState('');
+  const pendingImages = useRef<PendingImage[]>([]);
+  const createdIssue = useRef<Issue | null>(null);
   const [kind, setKind] = useState<IssueFields['kind']>('enhancement');
   const [acceptance, setAcceptance] = useState('');
   const [busy, setBusy] = useState(false),
@@ -421,20 +449,46 @@ function IssueCreate({
       className="issue-form"
       onSubmit={async (e) => {
         e.preventDefault();
+        if (busy) return;
         setBusy(true);
         setError('');
         try {
-          onCreated(
-            await issuesApi.create(teamId, title, description, {
+          const acceptanceItems = acceptance
+            .split('\n')
+            .map((t) => t.trim())
+            .filter(Boolean)
+            .map((text) => ({ text, done: false }));
+          const initial = withoutPendingImages(description, pendingImages.current);
+          const hasImages = initial !== description;
+          const resuming = Boolean(createdIssue.current);
+          if (!createdIssue.current) {
+            createdIssue.current = await issuesApi.create(teamId, title, initial, {
               kind,
               parent_id: parentId,
-              acceptance: acceptance
-                .split('\n')
-                .map((t) => t.trim())
-                .filter(Boolean)
-                .map((text) => ({ text, done: false })),
-            }),
-          );
+              acceptance: acceptanceItems,
+            });
+          }
+          const created = createdIssue.current;
+          if (hasImages && pendingImages.current.length) {
+            const resolved = await resolveTaskImages(
+              created.task_id,
+              description,
+              pendingImages.current,
+            );
+            createdIssue.current = await issuesApi.update(created, {
+              title,
+              description: resolved,
+              issue: { kind, acceptance: acceptanceItems },
+            });
+          } else if (resuming) {
+            createdIssue.current = await issuesApi.update(created, {
+              title,
+              description: initial,
+              issue: { kind, acceptance: acceptanceItems },
+            });
+          }
+          pendingImages.current = [];
+          onCreated(createdIssue.current);
         } catch (e) {
           setError(errorText(e));
         } finally {
@@ -465,25 +519,29 @@ function IssueCreate({
             <option value="spec">{w('需求 / Spec', 'Specification')}</option>
           </select>
         </label>
-        <label>
-          {w('描述（Markdown）', 'Description (Markdown)')}
-          <textarea
-            rows={9}
-            value={description}
-            onChange={(e) => setDescription(e.target.value)}
-            placeholder={w(
-              '描述目标、范围和预期行为',
-              'Describe the goal, scope and expected behavior',
-            )}
-          />
-        </label>
+        <TaskDescriptionEditor
+          value={description}
+          onChange={setDescription}
+          pending={pendingImages}
+          rows={9}
+          placeholder={w(
+            '描述目标、范围和预期行为',
+            'Describe the goal, scope and expected behavior',
+          )}
+          disabled={busy}
+        />
         <label>
           {w('验收条件（每行一项）', 'Acceptance criteria (one per line)')}
           <textarea rows={4} value={acceptance} onChange={(e) => setAcceptance(e.target.value)} />
         </label>
         {error && (
           <p role="alert" className="issue-error">
-            {error}
+            {error}{' '}
+            {createdIssue.current && (
+              <Button onClick={() => onCreated(createdIssue.current!)}>
+                {w('打开已创建的任务', 'Open created task')}
+              </Button>
+            )}
           </p>
         )}
         <button type="submit" className="issue-primary" disabled={busy || !title.trim()}>
@@ -498,6 +556,7 @@ function IssueDetail({
   id,
   teamId,
   agents,
+  readOnly = false,
   onChange,
   onSelect,
   onCreateChild,
@@ -505,6 +564,7 @@ function IssueDetail({
   id: string;
   teamId: string;
   agents: AgentOption[];
+  readOnly?: boolean;
   onChange: () => void;
   onSelect: (id: string) => void;
   onCreateChild: () => void;
@@ -524,6 +584,7 @@ function IssueDetail({
   const [reload, setReload] = useState(0);
   const [participation, setParticipation] = useState<ParticipationLogEntity[]>([]);
   const resolveUserName = useDisplayNameResolver();
+  const pendingImages = useRef<PendingImage[]>([]);
   const errorRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (error) {
@@ -560,6 +621,7 @@ function IssueDetail({
     };
   }, [id, teamId, reload]);
   async function mutate(fn: () => Promise<Issue>) {
+    if (readOnly) return false;
     setBusy(true);
     setError('');
     try {
@@ -586,7 +648,7 @@ function IssueDetail({
     <div role="alert" tabIndex={-1} ref={errorRef} className="issue-error">
       {error}{' '}
       <Button onClick={() => setReload((n) => n + 1)}>
-        {w('重新加载（放弃草稿）', 'Reload (discard draft)')}
+        {readOnly ? w('重新加载', 'Reload') : w('重新加载（放弃草稿）', 'Reload (discard draft)')}
       </Button>
     </div>
   );
@@ -612,37 +674,46 @@ function IssueDetail({
           </span>
         </div>
       </div>
-      <div className="issue-actions">
-        <Button
-          disabled={busy}
-          onClick={() => {
-            setDraft(task.issue);
-            setTitle(task.title);
-            setDescription(task.description ?? '');
-            setLabelText(task.issue.labels.join(', '));
-            setEditing(!editing);
-          }}
-        >
-          {editing ? w('取消编辑', 'Cancel editing') : w('编辑任务', 'Edit task')}
-        </Button>
-        <Button disabled={busy} onClick={onCreateChild}>
-          {w('创建子任务', 'Create subtask')}
-        </Button>
-      </div>
+      {!readOnly && (
+        <div className="issue-actions">
+          <Button
+            disabled={busy}
+            onClick={() => {
+              setDraft(task.issue);
+              setTitle(task.title);
+              setDescription(task.description ?? '');
+              setLabelText(task.issue.labels.join(', '));
+              pendingImages.current = [];
+              setEditing(!editing);
+            }}
+          >
+            {editing ? w('取消编辑', 'Cancel editing') : w('编辑任务', 'Edit task')}
+          </Button>
+          <Button disabled={busy} onClick={onCreateChild}>
+            {w('创建子任务', 'Create subtask')}
+          </Button>
+        </div>
+      )}
       <div
         className={
           editing ? 'issue-detail-content issue-detail-content--editing' : 'issue-detail-content'
         }
       >
-        {editing ? (
+        {editing && !readOnly ? (
           <form
             className="issue-form"
             onSubmit={(e) => {
               e.preventDefault();
-              void mutate(() =>
-                issuesApi.update(task, {
-                  title,
+              if (busy) return;
+              void mutate(async () => {
+                const resolvedDescription = await resolveTaskImages(
+                  task.task_id,
                   description,
+                  pendingImages.current,
+                );
+                return issuesApi.update(task, {
+                  title,
+                  description: resolvedDescription,
                   issue: {
                     ...draft,
                     labels: labelText
@@ -650,8 +721,10 @@ function IssueDetail({
                       .map((s) => s.trim())
                       .filter(Boolean),
                   },
-                }),
-              );
+                });
+              }).then((ok) => {
+                if (ok) pendingImages.current = [];
+              });
             }}
           >
             <fieldset disabled={busy}>
@@ -664,14 +737,13 @@ function IssueDetail({
                   onChange={(e) => setTitle(e.target.value)}
                 />
               </label>
-              <label>
-                {w('描述（Markdown）', 'Description (Markdown)')}
-                <textarea
-                  rows={8}
-                  value={description}
-                  onChange={(e) => setDescription(e.target.value)}
-                />
-              </label>
+              <TaskDescriptionEditor
+                value={description}
+                onChange={setDescription}
+                pending={pendingImages}
+                rows={8}
+                disabled={busy}
+              />
               <div className="issue-field-grid">
                 <label>
                   {w('类型', 'Type')}
@@ -849,9 +921,13 @@ function IssueDetail({
                   {w('任务描述', 'Description')}
                 </h3>
                 <div className="issue-markdown">
-                  {markdown(task.description || w('暂无描述', 'No description'))}
+                  <TaskDescriptionBody
+                    taskId={task.task_id}
+                    body={task.description || w('暂无描述', 'No description')}
+                  />
                 </div>
               </section>
+              <TaskAttachments key={task.task_id} taskId={task.task_id} readOnly={readOnly} />
               {task.issue.blocked_by.length > 0 && (
                 <section className="issue-section">
                   <h3>
@@ -1019,10 +1095,12 @@ function IssueDetail({
           </h3>
           {task.issue.comments.length === 0 && (
             <p>
-              {w(
-                '暂无活动。可以记录进展、阻塞原因或交接信息。',
-                'No activity yet. Record progress, blockers or handoff notes.',
-              )}
+              {readOnly
+                ? w('暂无活动。', 'No activity yet.')
+                : w(
+                    '暂无活动。可以记录进展、阻塞原因或交接信息。',
+                    'No activity yet. Record progress, blockers or handoff notes.',
+                  )}
             </p>
           )}
           {task.issue.comments.map((c) => (
@@ -1034,30 +1112,32 @@ function IssueDetail({
               <div className="issue-markdown">{markdown(c.body)}</div>
             </article>
           ))}
-          <form
-            className="issue-form issue-comment-form"
-            onSubmit={async (e) => {
-              e.preventDefault();
-              if (await mutate(() => issuesApi.comment(task, comment))) setComment('');
-            }}
-          >
-            <label>
-              {w('发表评论（Markdown）', 'Add comment (Markdown)')}
-              <textarea
-                rows={4}
-                value={comment}
-                disabled={busy || editing}
-                onChange={(e) => setComment(e.target.value)}
-              />
-            </label>
-            <button
-              className="issue-primary"
-              type="submit"
-              disabled={busy || editing || !comment.trim()}
+          {!readOnly && (
+            <form
+              className="issue-form issue-comment-form"
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (await mutate(() => issuesApi.comment(task, comment))) setComment('');
+              }}
             >
-              {w('发表评论', 'Comment')}
-            </button>
-          </form>
+              <label>
+                {w('发表评论（Markdown）', 'Add comment (Markdown)')}
+                <textarea
+                  rows={4}
+                  value={comment}
+                  disabled={busy || editing}
+                  onChange={(e) => setComment(e.target.value)}
+                />
+              </label>
+              <button
+                className="issue-primary"
+                type="submit"
+                disabled={busy || editing || !comment.trim()}
+              >
+                {w('发表评论', 'Comment')}
+              </button>
+            </form>
+          )}
         </section>
       </div>
     </div>

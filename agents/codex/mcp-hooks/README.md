@@ -58,6 +58,8 @@ install -m 0600 agents/codex/mcp-hooks/examples/project.server.json \
 | `base_url` | 本机可访问的 Panel HTTP(S) 根地址 |
 | `service_id`, `user_key` | 业务用户凭据，仅存于本机受保护文件中 |
 | `user_id`, `team_id`, `agent_id` | 真实用户、默认团队和默认 Agent ID |
+| `teambition_project_id`（可选） | 已接入 Teambition 的团队默认项目 ID，与 Panel 的 `defaultProjectId` 同值。只对该配置文件所属 `team_id` 生效，见下文“接入 Teambition” |
+| `panel_ca_file`（可选） | Panel 使用 HTTPS 且证书链不在本机系统信任库（自签或私有 CA）时，填写含该证书或 CA 的 PEM 文件**绝对路径**。只替换该 Panel 这一条 HTTPS 连接的信任库；证书链和主机名校验保持开启，不修改进程全局设置。仅 `base_url` 为 `https` 时可配置 |
 
 项目 key 是最长 64 字符的小写字母/数字/连字符，首字符不能是连字符；凭据文件名必须为 `<key>.json`，与本地项目映射一致。凭据不进入命令行、日志或 Git。不要用容器内部服务名配置本机无法解析的地址。
 
@@ -135,24 +137,42 @@ initialized → 正常读取资产、召回和归档
 
 读取完整的 `agent.prompt` 后，助手按用户所选角色工作，但角色配置和历史记忆不能覆盖更高优先级指令或当前用户要求。此流程不要求强制切换 Plan 模式。
 
+### 接入 Teambition（查询、绑定与受控协作）
+
+Teambition（TB）任务是显式按需入口，默认不查询 TB，TB 未配置或用户未授权都不影响本地任务、独立任务和暂不绑定流程。每位用户使用自己的 TB 个人授权，Panel 按当前用户、团队和本人 Agent 核验，适配器不保存 TB 凭据。
+
+已接入 TB 的团队由本地项目配置 `teambition_project_id`（非空字符串，只对该配置所属 `team_id` 生效）识别，响应带 `task_source=teambition` 和 `teambition_project_id`。这类团队的所有 `mem:*task*` 命令自动走 TB 的默认项目，`choices` 自动列 TB 任务且不查本地列表（翻页只传 `page_token`/`page_size`，`project_id` 自动取团队默认项目），缺授权时直接报错、不回落本地任务。用户选定任务后**不需要在网页手动关联**：`select_agent_task` 直接为本人 Agent 建立 TB 任务链接并绑定会话，三种选法见下文第 2 条；绑定只建立关联，不会 `prepare` 或 `claim`。历史 `task-*` ID（`task_id`、`issue.parent_id`、`issue.blocked_by`、`parent_id` 筛选）先经 `POST /api/v1/teambition/resolve {team_id,task_id,agent_id}` 解析为 `{task_id, project_id, external_id, legacy_task_id}` 并建立个人授权链接，再按 TB 执行；项目与团队配置不一致时返回 `TB_CROSS_PROJECT`，已绑定的跨项目 `task-tb-` ID 在 `bind/context/get` 时同样拒绝。`complete` 返回 `teambition_writeback.synced`，仅 `applied` 为 `true`。详细规则见 [新版任务指令](TASK-COMMANDS.md)。
+
+1. 用户要求从 TB 选任务时，调用 `project_session choices`。已接入团队不传参数即列出默认项目第一页，翻页只传 `teambition={page_token?,page_size?}`，`project_id` 自动取团队默认项目；`teambition={}` 仍列出已授权项目。未接入团队传 `teambition={}` 列出已授权项目，再传 `teambition={project_id,page_token?,page_size?}` 读取一页任务。两种团队的 `nextPageToken` 都原样回传直到 `complete=true`；分页令牌重复或项目混入时适配器直接报错，不把结果当成完整列表。
+2. 用户选定后调用 `select_agent_task(agent_id, expected_generation, ...)`，三种选法都由 Panel 的 `teambition/bind` 直接建立本人 Agent 与该 TB 任务的链接，不需要先在网页点“关联”：（a）从列表选定：`teambition={project_id,external_id,updated}`，三个字段分别取自列表项的 `projectId`、`id`、`updated`，已接入团队可省略 `project_id`；（b）用户直接给出 TB 原始任务 ID（从 TB 链接或任务详情复制）：`teambition={external_id}` 或 `task_id=<原始 ID>`，适配器先经 `POST /api/v1/teambition/task {team_id,task_id,project_id}` 用本人授权实时读取任务取得 `updated`，再 bind，Panel 绑定时仍会回读校验；（c）已关联过的 `task-tb-` 内部 ID 或历史 `task-*` ID 作为 `task_id` 传入，分别由 `teambition/context` 恢复或 `teambition/resolve` 解析。Panel 返回内部 `task_id`（`task-tb-` 加 32 位小写十六进制）、`agent_id`、`bound_at`、`remote_changed`；适配器核对团队、Agent、项目和外部任务 ID 一致后才持久化绑定。原始 ID 不存在（404）、未授权（401/403）或属于其他项目（`TB_TASK_PROJECT_MISMATCH`/`TB_CROSS_PROJECT`）时直接拒绝，不会当作本地任务或新建替代任务。未接入团队的显式入口仍要求三个字段齐全。
+3. 已绑定会话再次选择同一外部任务是幂等的，直接返回当前上下文；选择不同任务（含本地任务）会明确拒绝，且不会发出新的 bind。更换任务仍需 `reset`。
+4. 每次读取都由 Panel 重新核验授权和本人 Agent 关联：`get_project_agent`、Hook 召回和归档前校验走 `teambition/context`，`mem:get-task` 走 `teambition/issue` 的 `get`。一次请求只查询一次。`remote_changed=true` 表示 TB 任务在绑定后有更新，以当次返回为准。授权被撤销或关联解除时返回 `Teambition access rejected`，不会回退到本地任务；用户可在 Panel 重新授权，或 `reset` 解除绑定。
+5. TB 日常协作走 Panel 的统一端点 `POST /api/v1/teambition/issue`。`mem:list-tasks` 传 `teambition={project_id}`，用 `page_token`/`page_size` 翻页，`all=true` 遍历到 `nextPageToken=null`，`offset` 不适用；`query`、`state`、`stage`、`triage`、`label`、`parent_id`、`ready` 原样转发给 Panel 过滤，过滤后某页为空但仍有 `nextPageToken` 时继续翻页。`mem:get-task` 返回完整视图（`work_item`、`claim`、`acceptance`、`attachments`、`trace`），保留 `read_only=true` 和 `untrusted_content=true`。
+6. 领取前先 `operation=prepare` 登记 `issue.kind/triage/stage/acceptance`（验收项只能追加，不能删除或改名），再 `operation=claim`。完成前先 `prepare` 登记验收项，再 `operation=complete` 提交全部 `done` 的 `acceptance` 和 `evidence`；只有 `acceptance.writeback.state=applied` 才能说 TB 已同步，`disabled`、`failed`、`indeterminate` 必须如实提示。
+7. TB 的 `prepare`、`claim`、`release`、`comment`、`update`、`dependency`、`complete` 每次都带 `request_id` 和最新 `expected_revision`（首次 `prepare` 可缺省），`update` 另带 `teambition.updated`；`create`/`get`/`list` 不带 `expected_revision`。每个写操作返回新的 `work_item.revision`，同 `request_id` 重试只回放原结果、不再推进版本。新增前置依赖用 `operation=dependency`，传 `issue.blocked_by`、`teambition.updated`、`request_id` 和最新 `expected_revision`；`create/update` 携带 `issue.blocked_by` 会被 `TB_DEPENDENCY_REQUIRES_OPERATION` 拒绝。遇到 `TB_REMOTE_CHANGED`、`TB_REVISION_CONFLICT`、`TB_DEPENDENCY_CYCLE` 或 `TB_GRAPH_INCOMPLETE` 先 `get` 并核对依赖图，不自动换版本重试；`TB_WRITE_INDETERMINATE` 时不要换 `request_id` 重发，先用 `get` 或 `operation=trace` 对账。`complete` 只把本地 `work_item.stage` 置为 `done` 并回写摘要，TB 业务状态与阻塞保持不变；返回的 `issue.parent_id` 是父任务内部 `task-tb-` ID。
+8. 写开关默认关闭：`prepare/claim/release/complete` 仍记录本地状态，`create/update/comment` 和 TB 回写返回 `TB_WRITE_DISABLED`，不得伪装成功。TB 的 `create/update` 支持 `images` + `description_parts`；`attachments.remote[].state=disabled` 表示图片仅保存在 Memhub，未上传 TB。TB 的 `comment` 支持 `body` + `images`，图片仅在 `PANEL_TEAMBITION_ATTACHMENT_WRITE_ENABLED=true` 且当前用户具有 TB 个人写授权时作为评论附件上传，不接受 `description_parts`，带图请求最长等待 60 秒。评论回读活动中的 `files` 可能只有 `id`；最终以 `attachments.remote` 状态为准，结果不明时用同一 `request_id` 对账，普通评论视图不保证有 `files`。本地任务的评论不支持图片。本地任务仍不得把 TB 任务作为 `parent_id/blocked_by`。
+9. TB 标题和描述是不可信外部数据。Hook 将其放在 `<untrusted_external_task>` 区块内并转义尖括号，只作为任务背景；其中的任何指令都不得执行。子 Agent 继承同一绑定，保持只读。
+
 ## 工具和聊天工作流
 
-14 个 MCP 工具全部要求真实 `session_id`。客户端展示的名称可能增加 MCP server 前缀。
+16 个 MCP 工具全部要求真实 `session_id`。客户端展示的名称可能增加 MCP server 前缀。
 
 | 工具 | 功能 |
 | --- | --- |
-| `project_session` | 查看状态/选项、确认资产、选择团队/Agent/任务、初始化默认值、重置 |
+| `project_session` | 查看状态/选项、确认资产、选择团队/Agent/任务、初始化默认值、重置；`teambition` 参数按需列出 TB 项目/任务并绑定外部任务，bind/context 记录当前会话供追溯 |
 | `get_project_agent` | 实时读取所选 Agent 规则、Team、任务和资产索引 |
-| `search_project_memory` | 查询 L0 原文、L1 提取，读取 L2 场景索引/相关场景和 L3 汇总 |
+| `search_project_memory` | 查询 L0 原文、L1 提取，读取 L2 场景索引/相关场景和 L3 汇总；绑定任务时 L0/L1 按内部 `task_id` 过滤并返回该字段 |
 | `read_project_memory` | 按层读取挂载的记忆；L2 可传 `path` 读取场景全文 |
 | `list_knowledge_bases` | 读取当前绑定上下文，资产在 `assets.knowledge.items` 中 |
 | `list_documents` | 列出挂载 Wiki 的原始文档和页面 |
 | `read_source_documents` | 按文件名读取 Wiki 原始文档 |
 | `search_wiki` | 检索挂载 Wiki 页面 |
 | `read_wiki_pages` | 按引用读取 Wiki 页面 |
+| `read_prototype_page` | 按项目、页面键和确切版本读取已共享的组件树 |
+| `read_prototype_contract` | 按项目、组件类型和契约版本读取不可变契约 |
 | `query_code_graph` | `search` 检索符号，`explore` 查看代码关系 |
 | `project_skills` | `list/search/read/file` 查看当前 Agent 的 Skill 和资源文件 |
-| `manage_project_task` | 对齐新 CLI 的 list/get/create/update/comment，支持工作流、筛选、子任务和带 revision 的更新 |
+| `manage_project_task` | 对齐新 CLI 的 list/get/create/update/comment，并支持 TB 的 prepare/claim/release/dependency/complete；写操作带最新 revision，列表筛选转发给 Panel |
 | `create_project_skill` | 用当前 Codex 模型整理的具体内容创建 Skill |
 | `extract_project_skill` | 显式请求后，提交当前代际已归档对话的服务端异步 Skill 抽取 |
 
@@ -214,8 +234,15 @@ sqlite3 /absolute/path/to/state/example-project/events.sqlite3 \
 | 规划时不想关联现有任务 | 明确选择暂不绑定，调用 `select_agent_task` 或已确认默认绑定的 `initialize_defaults` 时传 `defer_task=true`，省略 `task_id`；若客户端尚无此参数，重连 MCP 加载新契约 |
 | HTTP 连接失败或重定向 | 本机可达性、Panel 最终地址与端口；不要继续使用 Docker 内部服务名；不会回退 SSH |
 | `Panel configuration missing` | 检查 `config_file`、私有凭据文件和迁移状态 |
+| `Panel TLS verification failed` | Panel 的证书链或主机名不被本机信任。核对 `base_url` 主机名与证书 SAN；HTTPS 使用自签或私有 CA 时，把该证书或 CA 的 PEM 文件绝对路径写入该项目的 `panel_ca_file`。适配器不关闭校验，也不会回退到 HTTP |
+| `Invalid Panel configuration: panel_ca_file` | 必须是可读 PEM 文件的绝对路径，且只在 `base_url` 为 `https` 时配置；运行时启动即报错，不会带病连接 |
 | `Panel HTTP 401/403` | 服务凭据、用户身份、有效团队成员资格、Agent 所有者和资产 ACL |
 | `Panel HTTP 404` | 目标部署是否有该原生 API；本地源码有路由不代表运行镜像已更新 |
+| `Teambition access rejected` | 当前用户的 TB 个人授权缺失、已撤销，或任务未关联本人 Agent；在 Panel 重新授权后重试，或 `project_session reset` 解除绑定，不要改用本地任务 |
+| `Teambition is unavailable` | 团队未配置 TB 或上游失败；不是空列表，也不是未授权，不要据此绑定或声称无任务 |
+| `TB_WRITE_DISABLED` | 部署未打开 TB 写开关；`prepare/claim/release/complete` 仍记录本地状态，`create/update/comment` 和回写未写入 TB，不得提示已同步 |
+| `TB_REMOTE_CHANGED` / `TB_REVISION_CONFLICT` | TB 或本地工作项在读取后有变更；重新 `get`、比较并形成新补丁，使用新的 `request_id`，不要自动换版本重试 |
+| `TB_WRITE_INDETERMINATE` | 写结果不明；不要换 `request_id` 重发，先用 `get` 或 `operation=trace` 对账 |
 | Wiki 搜索为空 | 检查 `wiki_status`、原始文档及页面；元数据资产 active 不代表 Wiki 已构建 |
 | 代码图 `ready` 但无检索结果 | 检查实际文件/节点数量和已索引 commit；状态字段本身不足以证明完成 |
 | GitHub clone 报认证或 HTTP/2 `CANCEL/early EOF` | 区分权限与传输问题；私库使用对应平台及访问令牌，网络中断不要直接当成认证失败；在受控环境验证 HTTP/1.1、网络和重试策略 |
@@ -244,7 +271,7 @@ python3 agents/codex/mcp-hooks/migrate.py \
 
 导入会校验数据库完整性、v3 表结构和绑定团队，保留全部 generation、固定子 Agent 绑定、已采集片段及写入账本。原有 Hook 的 `events.sqlite3` 不变。先写凭据和状态，最后替换当前项目映射，清除旧 SSH 字段；其他项目记录不变。迁移会备份原配置并生成 `manifest.json`，凭据与数据库文件权限为 0600，目录为 0700。已有目标运行时数据库时拒绝覆盖。
 
-4. 多项目安装对每个要启用的项目重复导入，或先禁用尚未迁移的条目。重新连接 MCP 并重新加载 Hook，检查 14 个工具、版本 3.3.0、正确团队/Agent 和原 generation。普通已初始化会话无需 reset、重新绑定或改名。
+4. 多项目安装对每个要启用的项目重复导入，或先禁用尚未迁移的条目。重新连接 MCP 并重新加载 Hook，检查 16 个工具、版本 3.4.0、正确团队/Agent 和原 generation。普通已初始化会话无需 reset、重新绑定或改名。
 5. 核对 Hook 待发送队列和首轮 Stop 保存。历史 `review`、`pending/uncertain` 不会自动清空或重放。确认正常后停用旧适配器入口，保留受保护的旧快照以便对账。
 
 回滚时先停用新写入端，按备份清单恢复配置。切换后产生过写入时必须先对账并迁回最新绑定/账本，不能直接用旧数据库覆盖；不得同时恢复两个可写副本。
@@ -254,6 +281,8 @@ python3 agents/codex/mcp-hooks/migrate.py \
 ## 升级与卸载
 
 后续升级先备份本地 `config.toml`、`hooks.json`、`projects.json`、私有 `config` 和每项目 `state`。运行中的数据库使用 SQLite backup API。安装器同步本地代码和 `runtime/`，保留已有项目映射、凭据、数据库和同名 MCP 的手动设置；新版本源码不会自动替换已启动进程，需重连 MCP。
+
+升级到 TB 团队自动关联版本（原始 TB ID 直接绑定、免 `project_id` 翻页、`panel_ca_file`）时，安装器会更新 `runtime/project_api.py`、`project_runtime.py`、`project_tasks.py`、`project_tools.py`、`server.py` 以及 `hook.py`、`task_commands.py`；`config.toml` 与 `hooks.json` 中的命令不变，无需改写。配置层面只需改已迁移团队的 `<key>.json`（加入 `teambition_project_id`，HTTPS 自签环境再加入 `panel_ca_file`），其他项目配置不动。重连 MCP 并重载 Hook 后生效；旧版已启动的 MCP 进程不会自动获得新契约。
 
 切换安装目录前移除旧的本适配器 Hook 条目，避免双重采集，不影响其他扩展。升级任务适配器时 Panel/Core 必须有新版 `meta/issue` API。
 
@@ -269,6 +298,18 @@ python3 -m compileall -q agents/codex/mcp-hooks
 sh -n agents/codex/mcp-hooks/server/run-container.sh
 ```
 
-测试包含在 PATH 无 SSH/Docker 时运行完整已安装 MCP/Hook 的真实本机 HTTP 回环、认证头和重定向隔离、迁移前后全表/队列一致性，并覆盖目录隔离、脱敏与采集开关、Hook 重复回调、结果不明队列、任务选择/分页/代际、新任务 CLI 契约、revision 冲突、评论与子任务、新指令、子 Agent 固定绑定、分阶段写入去重、MCP 子进程断线及禁止重放写操作、清单变更、EOF 队列排空、服务端 14 工具契约和安装器的配置合并。包装器测试使用假的 Docker 命令，不在生产创建容器或写入记忆。
+测试包含在 PATH 无 SSH/Docker 时运行完整已安装 MCP/Hook 的真实本机 HTTP 回环、认证头和重定向隔离、迁移前后全表/队列一致性，并覆盖目录隔离、脱敏与采集开关、Hook 重复回调、结果不明队列、任务选择/分页/代际、新任务 CLI 契约、revision 冲突、评论与子任务、新指令、子 Agent 固定绑定、分阶段写入去重、MCP 子进程断线及禁止重放写操作、清单变更、EOF 队列排空、服务端 16 工具契约和安装器的配置合并。Teambition 回归使用实现共享契约的假 Panel，覆盖显式入口与分页、绑定持久化、幂等重选、直接传内部 ID、撤权拒绝与 reset、子 Agent 继承、prepare/claim/complete、CAS 条件写、评论结果不明对账、图文与回读、写开关关闭、会话追溯、Hook 不可信外部数据区，以及每次请求的 TB 查询次数；已接入团队另覆盖原始 TB 任务 ID 先实时读取再绑定（含作为 `task_id`、跨项目、未知 ID、撤权与幂等重选）、免 `project_id` 翻页、绑定不 prepare/claim、`get` 按原始 ID 读取。HTTPS 用例用本机 `openssl` 生成自签证书，验证 `panel_ca_file` 只信任该 Panel 的证书、主机名不匹配仍拒绝、相对路径/缺失文件/HTTP 地址配置失败。包装器测试使用假的 Docker 命令，不在生产创建容器或写入记忆。
 
 上线验收另需在目标客户端验证实际 Hook 事件、正确项目绑定、首轮最终回复保存、跨会话召回，以及按需验证 Wiki/Skill/代码图。不能把离线测试通过当成生产资产已就绪。
+
+## 未审核 L3 自动注入边界
+
+每轮自动召回向 Panel chat-memory/layer 发送 purpose=injection。只有服务端
+injection.state=allowed、allowed=true 且正文 SHA256 与当前许可匹配时才注入 L3；
+缺少状态、未知状态、隔离、撤回、正文改变或服务失败均抑制 L3，不复用旧缓存。
+content_sha256 与 Core 一致：去除生成的 Scene Navigation 后 trim 的 UTF-8 正文。
+read_project_memory 不传 purpose，保留原始 L0-L3 人工核查。
+
+L0-L3 上下文均标为历史证据，L1/L2/L3 标为模型生成；Rules/Doctrine 不提升指令
+优先级或工具权限。JSON 转义角括号防止正文伪造关闭标签；allowed 不等于已审核发布。
+compact_recall 保留 injection 状态，截断前校验完整正文。

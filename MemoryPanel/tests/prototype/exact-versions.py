@@ -192,7 +192,7 @@ with tempfile.TemporaryDirectory() as temp:
             assert original["snapshot"] == snapshot and original["restore_version"] is None
             assert proto("page/get", {"page_key":key, "version":2})["snapshot"]["components"] == []
         print("PASS restore of populated ERP V1 preserves every component and contract reference across three immutable versions")
-    # Optional cross-check for a browser-created project.
+    # When supplied, this is the exact project used by browser.cjs crossBrowser.
     if len(sys.argv) >= 6:
         browser_asset, output_path = sys.argv[4:6]
         browser_scope = {"team_id": fixture["team"], "asset_id": browser_asset}

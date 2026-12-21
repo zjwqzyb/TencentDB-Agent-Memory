@@ -177,6 +177,8 @@ export function buildTraceParams(traceName: string, ctx?: TraceContext): {
  * - `StandaloneLLMRunner`: direct OpenAI-compatible HTTP calls (Gateway / Hermes host)
  */
 export interface LLMRunner {
+  /** True only when run() exposes exactly params.tools and no ambient tools. */
+  readonly supportsToolOverrides?: boolean;
   /**
    * Execute a prompt and return the LLM's text output.
    *
@@ -255,6 +257,10 @@ export interface HostAdapter {
 
 /** A completed conversation turn, ready for capture/storage. */
 export interface CompletedTurn {
+  teamId?: string;
+  userId?: string;
+  agentId?: string;
+  taskId?: string;
   /** The user's original message text. */
   userText: string;
   /** The assistant's response text. */

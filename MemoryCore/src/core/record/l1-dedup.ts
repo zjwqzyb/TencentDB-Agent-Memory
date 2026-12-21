@@ -15,16 +15,20 @@
  */
 
 import type { MemoryPromptMode } from "../../config.js";
-import type { ExtractedMemory, MemoryRecord, DedupDecision, MemoryType } from "./l1-writer.js";
+import type { ExtractedMemory, MemoryRecord, DedupDecision } from "./l1-writer.js";
 import { formatBatchConflictPrompt, getConflictDetectionSystemPrompt } from "../prompts/l1-dedup.js";
 import type { CandidateMatch } from "../prompts/l1-dedup.js";
 import { CleanContextRunner } from "../../utils/clean-context-runner.js";
 import { sanitizeJsonForParse } from "../../utils/sanitize.js";
-import type { IMemoryStore, IsolationFilter, L1SearchResult } from "../store/types.js";
+import { rowMatchesIsolation, type IMemoryStore, type IsolationFilter } from "../store/types.js";
 import { hasClientEmbedding, type EmbeddingService } from "../store/embedding.js";
 import type { LLMRunner, Logger, TraceContext } from "../types.js";
 import { buildTraceParams } from "../types.js";
 import { recallL1Candidates } from "../tools/l1-candidate-recall.js";
+import { queryMemoryRecords } from "./l1-reader.js";
+import { readProvenance } from "../provenance/contract.js";
+import { assessL1Merge } from "./l1-merge-policy.js";
+import { l1RevisionToken, L1CommitError } from "./l1-commit.js";
 
 const TAG = "[memory-tdai][l1-dedup]";
 
@@ -90,7 +94,7 @@ export async function batchDedup(params: {
     }));
 
   // Determine what recall capabilities are available
-  const hasVectorData = vectorStore && (await vectorStore.countL1()) > 0;
+  const hasVectorData = !!vectorStore && (await vectorStore.countL1()) > 0;
   const hasFts = vectorStore?.isFtsAvailable() ?? false;
   const nativeHybrid = !!(
     vectorStore &&
@@ -127,7 +131,8 @@ export async function batchDedup(params: {
 
   if (!hasAnyCandidates) {
     logger?.debug?.(`${TAG} No similar records found for any memory, all will be stored`);
-    return storeAll();
+    return matches.map((match) => ({ record_id: match.newMemory.record_id, action: "store" as const, target_ids: [],
+      ...(match.safetyIssue ? { safety_reason: match.safetyIssue, conflict: true } : {}) }));
   }
 
   // Phase 2: Batch LLM judgment
@@ -185,7 +190,7 @@ async function runLlmJudgment(
       });
     }
 
-    const decisions = parseBatchResult(result, memories, logger);
+    const decisions = parseBatchResult(result, matches, logger);
     return decisions;
   } catch (err) {
     logger?.warn?.(
@@ -195,6 +200,8 @@ async function runLlmJudgment(
       record_id: m.record_id,
       action: "store" as const,
       target_ids: [],
+      safety_reason: "judgment_failed_keep_separate",
+      conflict: true,
     }));
   }
 }
@@ -203,23 +210,24 @@ async function runLlmJudgment(
 // Candidate recall
 // ============================
 
-function hitToMemoryRecord(r: L1SearchResult): MemoryRecord {
-  return {
-    id: r.record_id,
-    content: r.content,
-    type: r.type as MemoryRecord["type"],
-    priority: r.priority,
-    scene_name: r.scene_name,
-    source_message_ids: [],
-    metadata: r.metadata_json
-      ? (() => { try { return JSON.parse(r.metadata_json); } catch { return {}; } })()
-      : {},
-    timestamps: [r.timestamp_str].filter(Boolean),
-    createdAt: "",
-    updatedAt: "",
-    sessionKey: r.session_key,
-    sessionId: r.session_id,
-  };
+/** Restore a complete snapshot for CAS; search hits lack created/updated timestamps. */
+function matchesFilter(record: MemoryRecord, filter: IsolationFilter): boolean {
+  return rowMatchesIsolation({ team_id: record.teamId, user_id: record.userId, agent_id: record.agentId,
+    session_id: record.sessionId, task_id: record.taskId, session_key: record.sessionKey }, filter);
+}
+
+function recallFilter(memory: ExtractedMemory, filter: IsolationFilter | undefined): IsolationFilter | null {
+  const scope = readProvenance(memory.metadata, memory.content).scope;
+  if (!scope.team_id || !scope.user_id || !scope.agent_id || !scope.session_id) return null;
+  // Dedup always narrows to the input session/task, even when writer sharing is authorized.
+  // A caller that deliberately recalled an external session must still supply explicit candidates
+  // to the writer and its whitelist; there is no automatic team-wide conflict scan.
+  const result: IsolationFilter = { ...filter, teamId: scope.team_id, userId: scope.user_id,
+    agentId: scope.agent_id, sessionId: scope.session_id, taskId: scope.task_id ?? "" };
+  for (const field of ["teamId", "userId", "agentId", "sessionId", "taskId"] as const) {
+    if (filter?.[field] !== undefined && filter[field] !== result[field]) return null;
+  }
+  return result;
 }
 
 /**
@@ -269,24 +277,51 @@ async function findCandidates(
 
   for (let i = 0; i < memories.length; i++) {
     const mem = memories[i];
+    const effectiveFilter = recallFilter(mem, filter);
+    if (!effectiveFilter) { matches.push({ newMemory: mem, candidates: [], safetyIssue: "unknown_or_conflicting_recall_scope" }); continue; }
     const recalled = await recallL1Candidates({
       query: mem.content,
       topK: recallTopK,
       vectorStore,
       embeddingService: vectorSvc,
       logger,
-      filter,
+      filter: effectiveFilter,
       queryEmbedding: queryEmbeddings?.[i],
       embeddingTimeoutMs,
       logTag: TAG,
     });
 
-    const candidates: MemoryRecord[] = recalled.hits
-      .filter((r) => !newRecordIds.has(r.record_id))
-      .slice(0, topK)
-      .map(hitToMemoryRecord);
+    const ids = [...new Set(recalled.hits.filter((r) => !newRecordIds.has(r.record_id)
+      && rowMatchesIsolation(r, effectiveFilter)).map((r) => r.record_id))].slice(0, topK);
+    const hydrated: MemoryRecord[] = [];
+    try {
+      for (let offset = 0; offset < ids.length; offset += 20) {
+        hydrated.push(...await queryMemoryRecords(vectorStore, { ...effectiveFilter, strict: true, recordIds: ids.slice(offset, offset + 20) }, logger));
+      }
+    } catch (err) {
+      logger?.warn?.(`${TAG} Candidate snapshot read failed; retaining all facts: ${err instanceof Error ? err.message : String(err)}`);
+      throw new L1CommitError("candidate_snapshot_read_failed");
+    }
+    const candidates = ids.flatMap((id) => {
+      const found = hydrated.filter((record) => record.id === id);
+      return found.length === 1 && matchesFilter(found[0], effectiveFilter) ? found : [];
+    });
 
     matches.push({ newMemory: mem, candidates });
+  }
+
+  // Separate recalls may observe different revisions of the same ID. Never render
+  // one snapshot in the unified pool and authorize another under the same ID.
+  const snapshots = new Map<string, string>();
+  const ambiguous = new Set<string>();
+  for (const match of matches) for (const candidate of match.candidates) {
+    const token = l1RevisionToken(candidate);
+    if (snapshots.has(candidate.id) && snapshots.get(candidate.id) !== token) ambiguous.add(candidate.id);
+    snapshots.set(candidate.id, token);
+  }
+  for (const match of matches) {
+    if (match.candidates.some((candidate) => ambiguous.has(candidate.id))) match.safetyIssue = "candidate_snapshot_changed";
+    match.candidates = match.candidates.filter((candidate) => !ambiguous.has(candidate.id));
   }
 
   logger?.debug?.(
@@ -300,124 +335,91 @@ async function findCandidates(
 // Result parsing
 // ============================
 
-const VALID_TYPES: MemoryType[] = ["persona", "episodic", "instruction", "work_fact", "work_task", "work_method", "work_artifact"];
-
-/**
- * Parse the LLM's batch conflict detection JSON response.
- *
- * Expected format: [{record_id, action, target_ids, merged_content, merged_type, merged_priority, merged_timestamps}]
- */
-function parseBatchResult(
+/** Validate a model proposal against each new memory's actual, authorized snapshot. */
+export function parseBatchResult(
   raw: string,
-  memories: Array<ExtractedMemory & { record_id: string }>,
+  matches: CandidateMatch[],
   logger?: Logger,
 ): DedupDecision[] {
+  const memories = matches.map((match) => match.newMemory);
+  const fallback = (memory: typeof memories[number], reason: string): DedupDecision => ({
+    record_id: memory.record_id, action: "store", target_ids: [], safety_reason: reason, conflict: true,
+  });
   try {
-    // ── Strip inline reasoning wrappers (A₂-style thinking models) ───────
-    // Mirror of l1-extractor.ts@ccaa5dc3: A₂ models (minimax-m3 / GLM-4-
-    // thinking / qwq-32b / some vLLM DeepSeek-R1) inline reasoning as
-    // `<think>…</think>` inside `content`. Their think prose here frequently
-    // contains stray `[` (candidate id refs like `[rec_a1]`, JSON preview
-    // sketches, priority tags), which fatally derails the greedy
-    // `/\[[\s\S]*\]/` array-match below by anchoring it inside the think
-    // section. So we peel `<think>` blocks BEFORE the array-match fires.
-    //
-    // Same safeguards as l1-extractor:
-    //   • non-greedy `*?` + explicit `</think>` requirement — truncated
-    //     think tags (max_tokens cap) fall through as-is instead of eating
-    //     the rest of the response, and the fallbackStoreAll safety net in
-    //     the caller then quietly stores everything (dedup no-op).
-    //   • `g` flag — multi-segment thinking is fully stripped.
-    //   • Preserve untouched `raw` for the [l1-dedup-debug] log path so
-    //     ops can still see original wire content when they need to debug
-    //     a novel A₂ variant.
-    //
-    // A₁ models (minimax-m2.7 / deepseek-v4-pro / o1 / o3 / Claude thinking
-    // API) put reasoning in a separate reasoning_content field, so `content`
-    // never has <think> here — the replace is a no-op (backward-compatible,
-    // per [[default-no-config-backward-compat]]).
     const stripped = raw.replace(/<think>[\s\S]*?<\/think>\s*/g, "");
-
-    // Strip markdown code block wrappers
-    let cleaned = stripped.trim();
-    if (cleaned.startsWith("```")) {
-      cleaned = cleaned.replace(/^```(?:json)?\s*\n?/, "").replace(/\n?```\s*$/, "");
-    }
-
-    // Extract JSON array
+    const cleaned = stripped.trim().replace(/^```(?:json)?\s*\n?/, "").replace(/\n?```\s*$/, "");
     const arrayMatch = cleaned.match(/\[[\s\S]*\]/);
-    if (!arrayMatch) {
-      logger?.warn?.(`${TAG} No JSON array found in conflict detection response`);
-      return fallbackStoreAll(memories);
-    }
-
-    // Sanitize control characters inside JSON string literals that LLM may produce
-    const sanitized = sanitizeJsonForParse(arrayMatch[0]);
-    const parsed = JSON.parse(sanitized) as unknown[];
-
-    if (!Array.isArray(parsed)) {
-      logger?.warn?.(`${TAG} Conflict detection response is not an array`);
-      return fallbackStoreAll(memories);
-    }
-
-    // Build decisions from LLM output
-    const decisions: DedupDecision[] = [];
-    const validActions = ["store", "update", "merge", "skip"];
-
+    if (!arrayMatch) return memories.map((memory) => fallback(memory, "missing_decision_array"));
+    const parsed: unknown = JSON.parse(sanitizeJsonForParse(arrayMatch[0]));
+    if (!Array.isArray(parsed)) return memories.map((memory) => fallback(memory, "invalid_decision_array"));
+    const proposals = new Map<string, Array<Record<string, unknown>>>();
+    const legalIds = new Set(memories.map((memory) => memory.record_id));
+    const consumers = new Map<string, Set<string>>();
     for (const item of parsed) {
-      if (!item || typeof item !== "object") continue;
-      const d = item as Record<string, unknown>;
-
-      const recordId = String(d.record_id ?? "");
-      // Skip entries with empty/missing record_id — they are LLM hallucinations
-      if (!recordId) {
-        logger?.debug?.(`${TAG} Skipping decision with empty record_id`);
-        continue;
-      }
-      const action = String(d.action ?? "store");
-
-      if (!validActions.includes(action)) {
-        logger?.warn?.(`${TAG} Invalid action "${action}" for record ${recordId}, defaulting to store`);
-      }
-
-      decisions.push({
-        record_id: recordId,
-        action: validActions.includes(action) ? (action as DedupDecision["action"]) : "store",
-        target_ids: Array.isArray(d.target_ids) ? d.target_ids.map(String) : [],
-        merged_content: typeof d.merged_content === "string" ? d.merged_content : undefined,
-        merged_type: VALID_TYPES.includes(d.merged_type as MemoryType) ? (d.merged_type as MemoryType) : undefined,
-        merged_priority: typeof d.merged_priority === "number" ? d.merged_priority : undefined,
-        merged_timestamps: Array.isArray(d.merged_timestamps) ? d.merged_timestamps.map(String) : undefined,
-      });
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      const proposal = item as Record<string, unknown>;
+      if (typeof proposal.record_id !== "string" || !legalIds.has(proposal.record_id)) continue;
+      const list = proposals.get(proposal.record_id) ?? [];
+      list.push(proposal); proposals.set(proposal.record_id, list);
     }
-
-    // Ensure all memories have a decision (fill missing with "store")
-    const decidedIds = new Set(decisions.map((d) => d.record_id));
-    for (const mem of memories) {
-      if (!decidedIds.has(mem.record_id)) {
-        logger?.debug?.(`${TAG} No decision for record ${mem.record_id}, defaulting to store`);
-        decisions.push({
-          record_id: mem.record_id,
-          action: "store",
-          target_ids: [],
-        });
+    for (const [recordId, own] of proposals) {
+      const match = matches.find((match) => match.newMemory.record_id === recordId)!;
+      // Exact duplicate suppression does not depend on the model agreeing to dedup.
+      if (own.length === 1 && own[0].action === "store" && !match.safetyIssue) {
+        const exact = match.candidates.filter((target) => target.content === match.newMemory.content
+          && assessL1Merge(match.newMemory, [target], { record_id: recordId, action: "merge", target_ids: [target.id] }).action !== "store");
+        if (exact.length) own[0] = { record_id: recordId, action: "merge", target_ids: exact.map((target) => target.id),
+          merged_content: match.newMemory.content };
+      }
+      const legalTargets = new Set(match.candidates.map((target) => target.id));
+      for (const proposal of own) {
+        if (["merge", "update", "skip"].includes(String(proposal.action)) && Array.isArray(proposal.target_ids)) {
+          for (const id of proposal.target_ids) {
+            if (typeof id !== "string" || !legalTargets.has(id)) continue;
+            const owners = consumers.get(id) ?? new Set<string>();
+            owners.add(recordId); consumers.set(id, owners);
+          }
+        }
       }
     }
-
-    return decisions;
+    return matches.map(({ newMemory: memory, candidates, safetyIssue }) => {
+      if (safetyIssue) return fallback(memory, safetyIssue);
+      const own = proposals.get(memory.record_id) ?? [];
+      if (memories.filter((item) => item.record_id === memory.record_id).length !== 1) return fallback(memory, "duplicate_input_record_id");
+      if (own.length !== 1) return fallback(memory, own.length ? "duplicate_model_decision" : "missing_model_decision");
+      const proposal = own[0];
+      if (!["store", "update", "merge", "skip"].includes(String(proposal.action))) return fallback(memory, "invalid_model_action");
+      if (proposal.target_ids !== undefined && (!Array.isArray(proposal.target_ids)
+          || proposal.target_ids.some((id) => typeof id !== "string" || !id))) return fallback(memory, "malformed_target_ids");
+      const targetIds = (proposal.target_ids ?? []) as string[];
+      if (new Set(targetIds).size !== targetIds.length) return fallback(memory, "duplicate_target_ids");
+      if (proposal.action === "store") return { record_id: memory.record_id, action: "store", target_ids: [],
+        safety_reason: candidates.length ? "unresolved_candidate_conflict" : "new_information", conflict: candidates.length > 0 };
+      const targets = targetIds.flatMap((id) => candidates.filter((candidate) => candidate.id === id));
+      if (targets.length !== targetIds.length || targetIds.some((id) => candidates.filter((target) => target.id === id).length !== 1)) {
+        return fallback(memory, "target_outside_own_candidates");
+      }
+      if (targetIds.some((id) => (consumers.get(id)?.size ?? 0) > 1)) return fallback(memory, "target_consumed_multiple_times");
+      const decision: DedupDecision = {
+        record_id: memory.record_id, action: proposal.action as DedupDecision["action"], target_ids: targetIds,
+        merged_content: typeof proposal.merged_content === "string" ? proposal.merged_content : undefined,
+      };
+      const assessment = assessL1Merge(memory, targets, decision);
+      if (assessment.action === "store") return fallback(memory, assessment.reason);
+      // Runtime fields are derived from snapshots, never copied from model output.
+      const sameBody = targets.every((target) => target.content === memory.content);
+      return { ...decision, action: assessment.action, safety_reason: assessment.reason, conflict: assessment.conflict,
+        expected_targets: targets.map((target) => ({ id: target.id, token: l1RevisionToken(target) })),
+        merged_content: assessment.action === "skip" ? undefined : sameBody ? memory.content : decision.merged_content,
+        merged_type: memory.type,
+        // Preserve the incoming extraction's importance. Dedup cannot promote global authority (-1).
+        merged_priority: memory.priority,
+        merged_timestamps: [...new Set([memory, ...targets].flatMap((item) => readProvenance(item.metadata, item.content)
+          .source_refs.filter((ref) => ref.relation === "evidence").map((ref) => ref.event_time).filter((time): time is string => !!time)))].sort(),
+      };
+    });
   } catch (err) {
     logger?.warn?.(`${TAG} Failed to parse conflict detection result: ${err instanceof Error ? err.message : String(err)}`);
-    return fallbackStoreAll(memories);
+    return memories.map((memory) => fallback(memory, "invalid_model_json"));
   }
-}
-
-/**
- * Fallback: store all memories when parsing fails.
- */
-function fallbackStoreAll(memories: Array<ExtractedMemory & { record_id: string }>): DedupDecision[] {
-  return memories.map((m) => ({
-    record_id: m.record_id,
-    action: "store" as const,
-    target_ids: [],
-  }));
 }

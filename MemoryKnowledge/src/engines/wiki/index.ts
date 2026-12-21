@@ -21,3 +21,12 @@ export type {
   RelatedPage,
   ResultLink,
 } from "./types.js";
+
+export {
+  WikiCandidateStore,
+  publishWikiCandidate,
+  publishWikiCandidateToProject,
+  type WikiCandidate,
+  type WikiCandidateInput,
+  type WikiCandidateStatus,
+} from "./ingest-v2/candidate-publication.js";

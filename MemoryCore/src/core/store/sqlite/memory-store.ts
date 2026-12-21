@@ -1,3 +1,4 @@
+import { encodeMemoryMetadata } from "../../provenance/contract.js";
 /**
  * VectorStore: SQLite-based vector storage using sqlite-vec extension.
  *
@@ -20,6 +21,8 @@
  * - Thread-safe via WAL mode.
  */
 
+import { l1RecordFromRow, l1RevisionToken, sameL1CommitRecord, l1Scope } from "../../record/l1-commit.js";
+import { assertPublicationWrite } from "../../profile/publication-storage.js";
 import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import { mkdirSync, existsSync } from "node:fs";
@@ -29,6 +32,8 @@ import type { MemoryRecord } from "../../record/l1-writer.js";
 import type { EmbeddingProviderInfo } from "../embedding.js";
 import type {
   IMemoryStore,
+  L1CommitRequest,
+  L1CommitResult,
   StoreCapabilities,
   L0Record,
   L1SearchResult,
@@ -406,6 +411,9 @@ export class VectorStore implements IMemoryStore {
    * catch errors at the top level and degrade gracefully.
    */
   private initSchema(providerInfo?: EmbeddingProviderInfo): VectorStoreInitResult {
+    this.db.exec(`CREATE TABLE IF NOT EXISTS profile_publications (
+      scope TEXT PRIMARY KEY, revision INTEGER NOT NULL, state_json TEXT NOT NULL
+    )`);
     // Tracks which provider/model/dimensions were used to generate vectors.
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS embedding_meta (
@@ -1206,17 +1214,7 @@ export class VectorStore implements IMemoryStore {
       return false;
     }
     try {
-      const { id: recordId, timestamps } = record;
-      const tsStr = timestamps[0] ?? "";
-      const tsStart =
-        timestamps.length > 0
-          ? timestamps.reduce((a, b) => (a < b ? a : b))
-          : tsStr;
-      const tsEnd =
-        timestamps.length > 0
-          ? timestamps.reduce((a, b) => (a > b ? a : b))
-          : tsStr;
-
+      const recordId = record.id;
       const skipVec = !embedding || embedding.every(v => v === 0) || !this.vecTablesReady;
 
       this.logger?.debug?.(
@@ -1231,76 +1229,7 @@ export class VectorStore implements IMemoryStore {
 
       this.db.exec("BEGIN");
       try {
-        // Upsert metadata (INSERT OR UPDATE).
-        // user_id / agent_id appended at the end to match the prepared statement
-        // column order added by the isolation migration. We tolerate undefined
-        // for legacy callers (e.g. older tests or pre-isolation seed scripts):
-        // empty string preserves the historic "no-isolation" semantics until the
-        // migration backfills.
-        this.stmtUpsertMeta.run(
-          recordId,
-          record.content,
-          record.type,
-          record.priority,
-          record.scene_name,
-          record.sessionKey,
-          record.sessionId || DEFAULT_ISOLATION_ID,
-          (record as MemoryRecord & { teamId?: string }).teamId || DEFAULT_ISOLATION_ID,
-          record.taskId || "",
-          record.version ?? 0,
-          tsStr,
-          tsStart,
-          tsEnd,
-          record.createdAt,
-          record.updatedAt,
-          JSON.stringify(record.metadata),
-          (record as MemoryRecord & { userId?: string }).userId || DEFAULT_ISOLATION_ID,
-          (record as MemoryRecord & { agentId?: string }).agentId || DEFAULT_ISOLATION_ID,
-        );
-
-        if (!skipVec) {
-          // vec0 does not support ON CONFLICT → delete then insert
-          this.stmtDeleteVec!.run(recordId);
-          this.stmtInsertVec!.run(recordId, Buffer.from(embedding!.buffer), record.updatedAt);
-        } else {
-          this.logger?.debug?.(
-            `${TAG} [L1-upsert] Skipping vec write (${embedding ? "zero vector" : "no embedding"}) id=${recordId}`,
-          );
-        }
-
-        // Sync FTS5 (delete + re-insert to handle updates).
-        // user_id / agent_id mirrored into FTS so post-recall isolation
-        // filtering doesn't require a join.
-        if (this.ftsAvailable) {
-          try {
-            this.stmtL1FtsDelete.run(recordId);
-            this.stmtL1FtsInsert.run(
-              tokenizeForFts(record.content), // content — segmented for indexing
-              record.content,                 // content_original — raw for display
-              recordId,
-              record.type,
-              record.priority,
-              record.scene_name,
-              record.sessionKey,
-              record.sessionId || DEFAULT_ISOLATION_ID,
-              (record as MemoryRecord & { teamId?: string }).teamId || DEFAULT_ISOLATION_ID,
-              record.taskId || "",
-              (record as MemoryRecord & { userId?: string }).userId || DEFAULT_ISOLATION_ID,
-              (record as MemoryRecord & { agentId?: string }).agentId || DEFAULT_ISOLATION_ID,
-              record.version ?? 0,
-              tsStr,
-              tsStart,
-              tsEnd,
-              JSON.stringify(record.metadata),
-            );
-          } catch (ftsErr) {
-            // FTS write failure is non-fatal — log and continue
-            this.logger?.warn(
-              `${TAG} [L1-upsert] FTS write failed (non-fatal) id=${recordId}: ${ftsErr instanceof Error ? ftsErr.message : String(ftsErr)}`,
-            );
-          }
-        }
-
+        this.writeL1InTransaction(record, embedding, false);
         this.db.exec("COMMIT");
       } catch (err) {
         try {
@@ -1315,6 +1244,164 @@ export class VectorStore implements IMemoryStore {
         `${TAG} [L1-upsert] FAILED (non-fatal) id=${record.id}: ${err instanceof Error ? err.message : String(err)}`,
       );
       return false;
+    }
+  }
+
+  private writeL1InTransaction(record: MemoryRecord, embedding: Float32Array | undefined, strictFts: boolean): void {
+    const { id: recordId, timestamps } = record;
+    const tsStr = timestamps[0] ?? "";
+    const tsStart = timestamps.length ? timestamps.reduce((a, b) => a < b ? a : b) : tsStr;
+    const tsEnd = timestamps.length ? timestamps.reduce((a, b) => a > b ? a : b) : tsStr;
+    const skipVec = !embedding || embedding.every(v => v === 0) || !this.vecTablesReady;
+    // Called only inside a transaction owned by the caller.
+    // Upsert metadata (INSERT OR UPDATE).
+    // user_id / agent_id appended at the end to match the prepared statement
+    // column order added by the isolation migration. We tolerate undefined
+    // for legacy callers (e.g. older tests or pre-isolation seed scripts):
+    // empty string preserves the historic "no-isolation" semantics until the
+    // migration backfills.
+    this.stmtUpsertMeta.run(
+      recordId,
+      record.content,
+      record.type,
+      record.priority,
+      record.scene_name,
+      record.sessionKey,
+      record.sessionId || DEFAULT_ISOLATION_ID,
+      (record as MemoryRecord & { teamId?: string }).teamId || DEFAULT_ISOLATION_ID,
+      record.taskId || "",
+      record.version ?? 0,
+      tsStr,
+      tsStart,
+      tsEnd,
+      record.createdAt,
+      record.updatedAt,
+      JSON.stringify(encodeMemoryMetadata(record.metadata, record.source_message_ids)),
+      (record as MemoryRecord & { userId?: string }).userId || DEFAULT_ISOLATION_ID,
+      (record as MemoryRecord & { agentId?: string }).agentId || DEFAULT_ISOLATION_ID,
+    );
+
+    if (!skipVec) {
+      // vec0 does not support ON CONFLICT → delete then insert
+      this.stmtDeleteVec!.run(recordId);
+      this.stmtInsertVec!.run(recordId, Buffer.from(embedding!.buffer, embedding!.byteOffset, embedding!.byteLength), record.updatedAt);
+    } else {
+      this.logger?.debug?.(
+        `${TAG} [L1-upsert] Skipping vec write (${embedding ? "zero vector" : "no embedding"}) id=${recordId}`,
+      );
+    }
+
+    // Sync FTS5 (delete + re-insert to handle updates).
+    // user_id / agent_id mirrored into FTS so post-recall isolation
+    // filtering doesn't require a join.
+    if (this.ftsAvailable) {
+      try {
+        this.stmtL1FtsDelete.run(recordId);
+        this.stmtL1FtsInsert.run(
+          tokenizeForFts(record.content), // content — segmented for indexing
+          record.content,         // content_original — raw for display
+          recordId,
+          record.type,
+          record.priority,
+          record.scene_name,
+          record.sessionKey,
+          record.sessionId || DEFAULT_ISOLATION_ID,
+          (record as MemoryRecord & { teamId?: string }).teamId || DEFAULT_ISOLATION_ID,
+          record.taskId || "",
+          (record as MemoryRecord & { userId?: string }).userId || DEFAULT_ISOLATION_ID,
+          (record as MemoryRecord & { agentId?: string }).agentId || DEFAULT_ISOLATION_ID,
+          record.version ?? 0,
+          tsStr,
+          tsStart,
+          tsEnd,
+          JSON.stringify(encodeMemoryMetadata(record.metadata, record.source_message_ids)),
+        );
+      } catch (ftsErr) {
+        if (strictFts) throw ftsErr;
+        // Legacy upsert remains best-effort for compatibility.
+        this.logger?.warn(
+          `${TAG} [L1-upsert] FTS write failed (non-fatal) id=${recordId}: ${ftsErr instanceof Error ? ftsErr.message : String(ftsErr)}`,
+        );
+      }
+    }
+  }
+
+  async readProfilePublication(scope: string): Promise<string | null> {
+    if (this.degraded || this.closed) throw new Error("PROFILE_PUBLICATION_STORE_UNAVAILABLE");
+    const row = this.db.prepare("SELECT revision, state_json FROM profile_publications WHERE scope = ?").get(scope) as { revision: number; state_json: string } | undefined;
+    if (!row) return null;
+    if (typeof row.state_json !== "string") throw new Error("PROFILE_PUBLICATION_STATE_CORRUPT");
+    assertPublicationWrite(scope, row.revision - 1, row.state_json);
+    return row.state_json;
+  }
+
+  async listProfilePublicationScopes(): Promise<string[]> {
+    if (this.degraded || this.closed) throw new Error("PROFILE_PUBLICATION_STORE_UNAVAILABLE");
+    return (this.db.prepare("SELECT scope FROM profile_publications ORDER BY scope").all() as Array<{ scope: string }>).map(row => row.scope);
+  }
+
+  async compareAndSwapProfilePublication(scope: string, expectedRevision: number, json: string): Promise<boolean> {
+    if (this.degraded || this.closed) throw new Error("PROFILE_PUBLICATION_STORE_UNAVAILABLE");
+    assertPublicationWrite(scope, expectedRevision, json);
+    const result = expectedRevision === 0
+      ? this.db.prepare("INSERT INTO profile_publications (scope, revision, state_json) VALUES (?, 1, ?) ON CONFLICT(scope) DO NOTHING").run(scope, json)
+      : this.db.prepare("UPDATE profile_publications SET revision = ?, state_json = ? WHERE scope = ? AND revision = ?")
+        .run(expectedRevision + 1, json, scope, expectedRevision);
+    return Number(result.changes) === 1;
+  }
+
+  /** Strict multi-record CAS; unlike legacy writes, failures propagate. */
+  commitL1Replacement(input: L1CommitRequest): L1CommitResult {
+    if (this.degraded || this.closed) throw new Error("L1_COMMIT_STORE_UNAVAILABLE");
+    if (!this.ftsAvailable) throw new Error("L1_COMMIT_FTS_UNAVAILABLE");
+    const { record, filter, expectedTargets, embedding } = input;
+    const matches = (candidate: MemoryRecord): boolean => {
+      const scope = l1Scope(candidate);
+      return Object.entries(filter).every(([key, value]) => value === undefined || scope[key as keyof IsolationFilter] === value);
+    };
+    if (![filter.teamId, filter.userId, filter.agentId].every(v => typeof v === "string" && v.trim())) {
+      return { status: "conflict", reason: "scope_required" };
+    }
+    if (!matches(record)) return { status: "conflict", reason: "record_scope_mismatch" };
+    if (!record.id || expectedTargets.some(t => !t.id || !t.token || t.id === record.id)
+      || new Set(expectedTargets.map(t => t.id)).size !== expectedTargets.length) {
+      return { status: "conflict", reason: "invalid_targets" };
+    }
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const read = this.db.prepare("SELECT * FROM l1_records WHERE record_id = ?");
+      const rawNew = read.get(record.id) as unknown as L1RecordRow | undefined;
+      const current = rawNew && l1RecordFromRow(rawNew);
+      let result: L1CommitResult;
+      if (current && matches(current) && sameL1CommitRecord(current, record)) {
+        result = expectedTargets.some(t => t.id !== record.id && read.get(t.id))
+          ? { status: "conflict", reason: "committed_targets_present" }
+          : { status: "already_committed" };
+      } else {
+        const targets = expectedTargets.map(t => {
+          const row = read.get(t.id) as unknown as L1RecordRow | undefined;
+          return { expected: t, record: row && l1RecordFromRow(row) };
+        });
+        const invalid = targets.find(t => !t.record || !matches(t.record) || l1RevisionToken(t.record) !== t.expected.token);
+        if (invalid) result = { status: "conflict", reason: "target_changed_or_out_of_scope" };
+        else if (current) {
+          result = { status: "conflict", reason: "record_id_exists" };
+        } else {
+          this.writeL1InTransaction(record, embedding, true);
+          for (const target of expectedTargets) {
+            if (this.vecTablesReady) this.stmtDeleteVec!.run(target.id);
+            if (this.ftsAvailable) this.stmtL1FtsDelete.run(target.id);
+            const deleted = this.stmtDeleteMeta.run(target.id);
+            if (Number(deleted.changes) !== 1) throw new Error("L1_COMMIT_DELETE_CONFLICT");
+          }
+          result = { status: "committed" };
+        }
+      }
+      this.db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      try { this.db.exec("ROLLBACK"); } catch { /* preserve original storage error */ }
+      throw error;
     }
   }
 
@@ -1643,16 +1730,28 @@ export class VectorStore implements IMemoryStore {
    */
   queryL1Records(filter?: L1QueryFilter): L1RecordRow[] {
     if (this.degraded) {
+      if (filter?.strict) throw new Error("L1_QUERY_DEGRADED");
       this.logger?.warn(`${TAG} [L1-query] SKIPPED (degraded mode)`);
       return [];
     }
     try {
-      const { sessionKey, sessionId, taskId, updatedAfter } = filter ?? {};
+      const { recordIds, sessionKey, sessionId, taskId, updatedAfter } = filter ?? {};
 
       let raw: Record<string, unknown>[];
 
-      // Priority: sessionId > sessionKey (sessionId is more specific)
-      if (sessionId && updatedAfter) {
+      // Primary-key requests must never fall through to a session/full scan.
+      // Isolation and time predicates are intersected below, including both
+      // sessionId and sessionKey when the caller supplies both.
+      if (recordIds && recordIds.length > 0) {
+        const ids = [...new Set(recordIds)];
+        raw = this.db.prepare(`
+          SELECT record_id, content, type, priority, scene_name, session_key, session_id,
+            team_id, task_id, user_id, agent_id, version,
+            timestamp_str, timestamp_start, timestamp_end, created_time, updated_time, metadata_json
+          FROM l1_records WHERE record_id IN (${ids.map(() => "?").join(",")})
+          ORDER BY updated_time ASC
+        `).all(...ids) as Record<string, unknown>[];
+      } else if (sessionId && updatedAfter) {
         raw = this.stmtQueryBySessionIdSince.all(sessionId, updatedAfter) as Record<string, unknown>[];
       } else if (sessionId) {
         raw = this.stmtQueryBySessionId.all(sessionId) as Record<string, unknown>[];
@@ -1668,6 +1767,7 @@ export class VectorStore implements IMemoryStore {
 
       // Runtime sanity check: verify first row has expected columns (guards against schema drift)
       if (raw.length > 0 && !("record_id" in raw[0] && "content" in raw[0])) {
+        if (filter?.strict) throw new Error("L1_QUERY_SCHEMA_MISMATCH");
         this.logger?.warn(
           `${TAG} [L1-query] Schema mismatch: first row missing expected columns. ` +
           `Got keys: [${Object.keys(raw[0]).join(", ")}]`,
@@ -1681,10 +1781,8 @@ export class VectorStore implements IMemoryStore {
       // shape (notably L2 profile queries use teamId+agentId+updatedAfter
       // without sessionKey). Apply them in memory to keep the statement matrix
       // bounded and to match queryL1Paginated semantics.
-      if (filter?.teamId !== undefined) rows = rows.filter((r) => r.team_id === filter.teamId);
-      if (filter?.userId !== undefined) rows = rows.filter((r) => r.user_id === filter.userId);
-      if (filter?.agentId !== undefined) rows = rows.filter((r) => r.agent_id === filter.agentId);
-      if (taskId !== undefined) rows = rows.filter((r) => r.task_id === taskId);
+      rows = rows.filter((r) => rowMatchesIsolation(r, filter));
+      if (updatedAfter !== undefined) rows = rows.filter((r) => r.updated_time > updatedAfter);
 
       this.logger?.info(
         `${TAG} [L1-query] filter={sessionKey=${sessionKey ?? "(all)"}, sessionId=${sessionId ?? "(all)"}, teamId=${filter?.teamId ?? "(all)"}, userId=${filter?.userId ?? "(all)"}, agentId=${filter?.agentId ?? "(all)"}, taskId=${taskId ?? "(all)"}, updatedAfter=${updatedAfter ?? "(none)"}}, ` +
@@ -1695,6 +1793,7 @@ export class VectorStore implements IMemoryStore {
       this.logger?.warn(
         `${TAG} [L1-query] FAILED (non-fatal, returning empty): ${err instanceof Error ? err.message : String(err)}`
       );
+      if (filter?.strict) throw err;
       return [];
     }
   }

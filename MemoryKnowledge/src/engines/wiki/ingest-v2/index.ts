@@ -8,7 +8,8 @@
  * ingestSource() 保留为薄封装（= extract + commit 串行），现有单测/外部调用不变。 */
 
 import { readFileSync, readdirSync, statSync, existsSync, writeFileSync, mkdirSync } from "node:fs";
-import { join, dirname, basename } from "node:path";
+import { createHash } from "node:crypto";
+import { join, dirname, basename, relative } from "node:path";
 import type { LimitFunction } from "p-limit";
 import { createLlmClient, type LlmClient, type RawLlmConfig } from "./llm.js";
 import { loadTemplate } from "./template.js";
@@ -25,10 +26,15 @@ import { parseFrontmatter, buildPage } from "./frontmatter.js";
 import { mergePage, type MergeOptions } from "./merge.js";
 import { chunkText } from "./chunker.js";
 import { slugify, dirForType } from "./slug.js";
-import { isInsideRoot } from "./safe-path.js";
+import { isInsideRoot, resolveWikiContentPath } from "./safe-path.js";
 import { rebuildIndexFile } from "./index-builder.js";
 import { appendIngestLog, appendIngestLogBatch } from "./log-writer.js";
 import { createLogger } from "../../../logger.js";
+import { documentEvidence, readDocumentSnapshot, wikiGenerationRef, deriveWikiEvidence, readWikiEvidence, writeWikiEvidence, withWikiEvidence, sourcePromptHash, unknownWikiEvidence } from "./provenance.js";
+import type { WikiCandidateStore } from "./candidate-publication.js";
+
+// Runtime-only lineage. Never obtain generation evidence from model frontmatter.
+const extractedEvidence = new WeakMap<Map<string, string>, Map<string, Record<string, unknown>>>();
 
 const log = createLogger("wiki-ingest");
 
@@ -89,10 +95,14 @@ export interface IngestOptions {
    *   - "single-stage"：源全文直接产出 FILE 块（少一次 LLM 调用，省 token）。
    */
   mode?: "two-stage" | "single-stage";
+  /** Optional automatic-import sink. When set, extraction remains draft-only. */
+  candidateStore?: Pick<WikiCandidateStore, "stage">;
+  candidateContext?: { wiki_id: string; team_id: string; actor_id: string };
 }
 
 export interface CommitResult {
   written: string[];
+  candidate_ids?: string[];
   /** 合并阶段按页失败记录（不影响其他页） */
   mergeErrors: Array<{ relPath: string; source: string; error: string }>;
 }
@@ -102,6 +112,9 @@ export interface CommitOptions extends MergeOptions {
   globalLlmLimit?: LimitFunction;
   /** 跳过 batch log 写入（薄封装调用时由外层自行写单源日志） */
   skipLog?: boolean;
+  /** Stage candidates without touching wiki pages, evidence sidecars, or indexes. */
+  candidateStore?: Pick<WikiCandidateStore, "stage">;
+  candidateContext?: { wiki_id: string; team_id: string; actor_id: string };
 }
 
 /**
@@ -118,13 +131,14 @@ export async function extractSource(
   options: IngestOptions = {},
 ): Promise<Map<string, string>> {
   if (!existsSync(sourcePath)) throw new Error(`源文件不存在: ${sourcePath}`);
-  const sourceText = readFileSync(sourcePath, "utf-8");
-  const sourceName = basename(sourcePath);
+  const sourceName = relative(join(projectPath, "raw", "sources"), sourcePath).replace(/\\/g, "/");
+  const { sourceText, evidence: sourceEvidence } = readDocumentSnapshot(projectPath, sourceName);
   if (!sourceText.trim()) throw new Error(`源文件为空: ${sourceName}`);
 
   const llm = options.llm ?? createLlmClient(llmConfig);
   const template = loadTemplate(projectPath);
   const systemPrompt = buildSystemPrompt(template);
+  sourceEvidence.generation = wikiGenerationRef(llm, sourcePromptHash(systemPrompt));
   const mode = options.mode ?? "two-stage";
 
   const chunks =
@@ -142,6 +156,8 @@ export async function extractSource(
   });
 
   const candidates = new Map<string, string>();
+  const evidenceByPage = new Map<string, Record<string, unknown>>();
+  extractedEvidence.set(candidates, evidenceByPage);
   const warnings: string[] = [];
 
   for (let i = 0; i < chunks.length; i++) {
@@ -187,7 +203,10 @@ export async function extractSource(
         warnings.push(`跳过结构性文件: ${canonicalPath}`);
         continue;
       }
-      candidates.set(canonicalPath, ensureSources(f.content, sourceName));
+      const candidate = ensureSources(f.content, sourceName);
+      const evidence = deriveWikiEvidence(parseFrontmatter(candidate).body, [sourceEvidence], llm);
+      evidenceByPage.set(canonicalPath, evidence);
+      candidates.set(canonicalPath, withWikiEvidence(candidate, evidence));
     }
   }
 
@@ -216,24 +235,52 @@ export async function commitCandidates(
   llm: LlmClient | undefined,
   options?: CommitOptions,
 ): Promise<CommitResult> {
-  const { globalLlmLimit, skipLog, ...mergeOpts } = options ?? {};
+  const { globalLlmLimit, skipLog, candidateStore, candidateContext, ...mergeOpts } = options ?? {};
 
-  const byPage = new Map<string, Array<{ source: string; content: string }>>();
+  const byPage = new Map<string, Array<{ source: string; content: string; evidence?: Record<string, unknown> }>>();
   for (const { sourceFilename, candidates } of allCandidates) {
     for (const [relPath, content] of candidates) {
       if (!byPage.has(relPath)) byPage.set(relPath, []);
-      byPage.get(relPath)!.push({ source: sourceFilename, content });
+      byPage.get(relPath)!.push({ source: sourceFilename, content, evidence: extractedEvidence.get(candidates)?.get(relPath) });
     }
   }
 
   const written: string[] = [];
+  const candidate_ids: string[] = [];
   const mergeErrors: CommitResult["mergeErrors"] = [];
+
+  if (candidateStore) {
+    if (!candidateContext) throw new Error("WIKI_CANDIDATE_CONTEXT_REQUIRED");
+    for (const [relPath, entries] of byPage) {
+      for (const entry of entries) {
+        try {
+          const sourceEvidence = entry.evidence ?? unknownWikiEvidence("missing_extraction_lineage");
+          const sourceRefs = Array.isArray(sourceEvidence.source_refs) ? sourceEvidence.source_refs : [];
+          const sourceFingerprint = typeof (sourceRefs[0] as { content_sha256?: unknown } | undefined)?.content_sha256 === "string"
+            ? String((sourceRefs[0] as { content_sha256: string }).content_sha256)
+            : createHash("sha256").update(entry.content).digest("hex");
+          const staged = candidateStore.stage({
+            wiki_id: candidateContext.wiki_id, team_id: candidateContext.team_id,
+            source_filename: entry.source, page_path: relPath, source_fingerprint: sourceFingerprint,
+            content: entry.content, provenance: sourceEvidence,
+            version: typeof (sourceEvidence.scope as { version?: unknown } | undefined)?.version === "string"
+              ? String((sourceEvidence.scope as { version: string }).version) : null,
+            actor_id: candidateContext.actor_id,
+          });
+          if (!candidate_ids.includes(staged.candidate_id)) candidate_ids.push(staged.candidate_id);
+        } catch (err) {
+          mergeErrors.push({ relPath, source: entry.source, error: String(err) });
+        }
+      }
+    }
+    return { written, candidate_ids, mergeErrors };
+  }
 
   for (const [relPath, entries] of byPage) {
     const fullPath = join(projectPath, relPath);
     // 最后一道边界卡口：relPath 由 LLM 输出间接推导而来，必须确认它没逃出项目目录。
     // 必须早于下面的 readFileSync——否则越界文件内容会被读进 merge prompt 而外泄。
-    if (!isInsideRoot(projectPath, fullPath)) {
+    if (!isInsideRoot(projectPath, fullPath) || !resolveWikiContentPath(projectPath, relPath, true)) {
       for (const entry of entries) {
         mergeErrors.push({
           relPath,
@@ -263,9 +310,29 @@ export async function commitCandidates(
           log.debug("跳过页（locked）", { relPath, source: entry.source });
           continue;
         }
+        const body = parseFrontmatter(decision.content).body;
+        const currentSource = documentEvidence(projectPath, entry.source, llm);
+        const candidateEvidence = entry.evidence ?? deriveWikiEvidence(parseFrontmatter(entry.content).body,
+          [unknownWikiEvidence("missing_extraction_lineage"), currentSource], llm);
+        if (entry.evidence && JSON.stringify(entry.evidence.source_refs) !== JSON.stringify(currentSource.source_refs)) {
+          candidateEvidence.status = "unverified";
+          candidateEvidence.evidence_level = "unknown";
+          candidateEvidence.issues = ["source_changed_since_extraction"];
+        }
+        const inputs = [candidateEvidence];
+        if (existing !== null) inputs.unshift(readWikiEvidence(projectPath, relPath, parseFrontmatter(existing).body));
+        const provenance = deriveWikiEvidence(body, inputs, llm);
+        if (existing !== null) {
+          // mergePage may rewrite, append, or deduplicate. The final operation's
+          // prompt is not logged here; never label it with the extraction hash.
+          provenance.generation = wikiGenerationRef(llm);
+          provenance.issues = [...new Set([...(provenance.issues as string[]), "generation_prompt_unknown_after_merge"])];
+        }
+        const final = withWikiEvidence(decision.content, provenance);
         mkdirSync(dirname(fullPath), { recursive: true });
-        writeFileSync(fullPath, decision.content, "utf-8");
-        existing = decision.content;
+        writeFileSync(fullPath, final, "utf-8");
+        writeWikiEvidence(projectPath, relPath, provenance);
+        existing = final;
         if (!written.includes(relPath)) written.push(relPath);
         log.debug("写盘", { relPath, source: entry.source, bytes: decision.content.length });
       } catch (err) {
@@ -293,7 +360,7 @@ export async function commitCandidates(
     log.warn("log.md 写入失败（不影响主流程）", { error: String(err) });
   }
 
-  return { written, mergeErrors };
+  return { written, candidate_ids, mergeErrors };
 }
 
 /**
@@ -315,7 +382,7 @@ export async function ingestSource(
     projectPath,
     [{ sourceFilename: sourceName, candidates }],
     llm,
-    { fullRewriteMaxChars: options.mergeFullRewriteMaxChars, skipLog: true },
+    { fullRewriteMaxChars: options.mergeFullRewriteMaxChars, skipLog: true, candidateStore: options.candidateStore, candidateContext: options.candidateContext },
   );
   if (written.length === 0) {
     log.warn("无页写入（全部 locked 跳过）", { source: sourceName });
@@ -381,11 +448,9 @@ function walk(baseDir: string, dir: string, out: ExistingPageInfo[]): void {
  */
 export function ensureSources(content: string, sourceName: string): string {
   const parsed = parseFrontmatter(content);
-  const cur = Array.isArray(parsed.frontmatter.sources)
-    ? parsed.frontmatter.sources.filter((x): x is string => typeof x === "string")
-    : [];
-  if (cur.includes(sourceName)) return content;
-  return buildPage({ ...parsed.frontmatter, sources: [...cur, sourceName] }, parsed.body);
+  // The current raw document is the authorized generation input. Model-written
+  // filenames are not evidence that other inventory documents were consulted.
+  return buildPage({ ...parsed.frontmatter, sources: [sourceName] }, parsed.body);
 }
 
 /**

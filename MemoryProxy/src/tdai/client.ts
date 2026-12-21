@@ -5,6 +5,8 @@ import type {
   TdaiL2Entry,
   TdaiL2File,
   TdaiL3Core,
+  TdaiL3Injection,
+  TdaiL3InjectionRead,
   TdaiMemoryConfig,
   TdaiMessage,
 } from "./types.js";
@@ -311,13 +313,47 @@ export class TdaiClient {
     return { content, updatedAt: typeof data?.updated_at === "string" ? data.updated_at : undefined };
   }
 
+  /** Fresh, server-authorized injection read. Raw/manual reads above stay unchanged. */
+  async readL3ForInjection(ctx: TdaiAgentCtx, callerUserKey: string): Promise<TdaiL3InjectionRead> {
+    const denied = (reason: string): TdaiL3InjectionRead => ({
+      content: null,
+      injection: { state: "unavailable", allowed: false, revision: 0, content_sha256: null, reason },
+    });
+    if (!this.isEnabled() || !this.config.injectL2L3 || !callerUserKey) return denied("injection_unavailable");
+    try {
+      const data = await this.postForCtx<Record<string, unknown>>(
+        "/v3/core/read", ctx,
+        { team_id: ctx.teamId, agent_id: ctx.agentId, purpose: "injection" },
+        "", undefined,
+        { includeSession: false, includeTask: false, throwOnError: true, callerUserKey },
+      );
+      const policy = data.injection as Partial<TdaiL3Injection> | undefined;
+      const states = ["legacy_unknown", "unreviewed", "allowed", "quarantined", "withdrawn", "unavailable"];
+      if (!policy || !states.includes(policy.state ?? "") || typeof policy.allowed !== "boolean"
+        || !Number.isSafeInteger(policy.revision) || (policy.revision ?? -1) < 0
+        || !(policy.content_sha256 === null || (typeof policy.content_sha256 === "string" && /^[a-f0-9]{64}$/.test(policy.content_sha256)))
+        || typeof policy.reason !== "string") return denied("missing_or_invalid_injection_policy");
+      const injection = policy as TdaiL3Injection;
+      // The server, not the client, proves the allowed hash matches the current file.
+      const allowed = injection.allowed === true && injection.state === "allowed"
+        && injection.content_sha256 !== null && typeof data.content === "string";
+      return {
+        content: allowed ? data.content as string : null,
+        updatedAt: typeof data.updated_at === "string" ? data.updated_at : undefined,
+        injection: { ...injection, allowed },
+      };
+    } catch {
+      return denied("injection_read_failed");
+    }
+  }
+
   private async postForCtx<T>(
     path: string,
     ctx: TdaiAgentCtx,
     body: Record<string, unknown>,
     sessionId: string,
     taskId: string | undefined,
-    options: { includeSession: boolean; includeTask: boolean; throwOnError?: boolean } = { includeSession: true, includeTask: true },
+    options: { includeSession: boolean; includeTask: boolean; throwOnError?: boolean; callerUserKey?: string } = { includeSession: true, includeTask: true },
   ): Promise<T> {
     const base = this.config.endpoint.replace(/\/$/, "");
     const controller = new AbortController();
@@ -333,6 +369,7 @@ export class TdaiClient {
       };
       if (options.includeSession && sessionId) headers["x-tdai-session-id"] = sessionId;
       if (options.includeTask && taskId) headers["x-tdai-task-id"] = taskId;
+      if (options.callerUserKey) headers["x-tdai-user-key"] = options.callerUserKey;
 
       const res = await fetch(`${base}${path}`, {
         method: "POST",

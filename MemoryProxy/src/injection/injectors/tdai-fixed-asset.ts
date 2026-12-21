@@ -10,6 +10,7 @@
 import type { AgentContext } from "../types.js";
 import type { TdaiIdentity } from "../../tdai/types.js";
 import type { MetadataClient } from "../../meta/client.js";
+import type { TdaiClient } from "../../tdai/client.js";
 
 // ── Types ──────────────────────────────────────────────────────────────────────
 
@@ -22,6 +23,62 @@ export interface FixedAssetCtx {
 }
 
 const CACHE_KEY = "__tdaiFixedAssetCtxs";
+
+/**
+ * Automatic injection requires a fresh binding AND ACL decision each request.
+ * Kept separate from the manual-read resolver below: errors never imply self access.
+ */
+export async function resolveInjectionAssetCtxs(
+  identity: TdaiIdentity,
+  metadataClient: MetadataClient | null,
+  dataClient: TdaiClient,
+): Promise<FixedAssetCtx[]> {
+  if (!metadataClient || !identity.userKey) return [];
+  try {
+    const detail = await metadataClient.getAgentFixedAssets(identity.agentId, {
+      applyVisibilityFilter: true, assetTypes: ["chat_memory"],
+    });
+    const self = detail.agent;
+    if (self.agent_id !== identity.agentId || self.team_id !== identity.teamId
+      || typeof self.owner_user_id !== "string" || !self.owner_user_id
+      || (self.status !== undefined && self.status !== "active")) return [];
+    const candidates: FixedAssetCtx[] = [{
+      teamId: identity.teamId, userId: self.owner_user_id,
+      agentId: identity.agentId, agentName: String(self.name || identity.agentId), isSelf: true,
+    }];
+    const seen = new Set([identity.agentId]);
+    for (const item of detail.items) {
+      if (item.asset_type !== "chat_memory") continue;
+      const parsed = parseChatMemoryAssetId(item.asset_id);
+      if (!parsed || seen.has(parsed.agentId)) continue;
+      seen.add(parsed.agentId);
+      try {
+        const source = await metadataClient.getAgent(parsed.agentId);
+        if (source.agent_id !== parsed.agentId || source.team_id !== parsed.teamId
+          || !source.owner_user_id || (source.status !== undefined && source.status !== "active")) continue;
+        // Do not impose a destination-team whitelist: cross-team visibility is a server ACL decision.
+        candidates.push({ teamId: source.team_id, userId: source.owner_user_id,
+          agentId: source.agent_id, agentName: source.name || source.agent_id, isSelf: false });
+      } catch { /* An unavailable/deleted/invisible source is not injectable. */ }
+    }
+    const authorized: FixedAssetCtx[] = [];
+    for (const candidate of candidates) {
+      try {
+        const acl = await dataClient.checkAcl({
+          user_key: identity.userKey,
+          asset_id: `chat_memory-${candidate.teamId}-${candidate.agentId}`,
+          action: "read", agent_id: identity.agentId,
+        });
+        if (acl.allowed === true && (candidate.isSelf || authorized.filter((c) => !c.isSelf).length < 2)) {
+          authorized.push(candidate);
+        }
+      } catch { /* Fail closed; never reuse a prior request's ACL decision. */ }
+    }
+    return authorized;
+  } catch {
+    return [];
+  }
+}
 
 function parseChatMemoryAssetId(assetId: string): { teamId: string; agentId: string } | null {
   if (!assetId.startsWith("chat_memory-")) return null;

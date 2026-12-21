@@ -1,0 +1,7 @@
+{
+  "profiles": {
+    "deepseek": {"provider":"deepseek","base_url_env":"MEMHUB_EVAL_DEEPSEEK_URL","model_env":"MEMHUB_EVAL_DEEPSEEK_MODEL","api_key_env":"MEMHUB_EVAL_DEEPSEEK_KEY","version":"eval-v1"},
+    "glm": {"provider":"glm","base_url_env":"MEMHUB_EVAL_GLM_URL","model_env":"MEMHUB_EVAL_GLM_MODEL","api_key_env":"MEMHUB_EVAL_GLM_KEY","version":"eval-v1"},
+    "custom": {"provider":"custom","base_url_env":"MEMHUB_EVAL_CUSTOM_URL","model_env":"MEMHUB_EVAL_CUSTOM_MODEL","api_key_env":"MEMHUB_EVAL_CUSTOM_KEY","version":"eval-v1"}
+  }
+}

@@ -26,6 +26,7 @@ WORKSPACE_ROOT="$(dirname "$REPO_ROOT")"               # 上一级（默认 CTX_
 
 TMC_DIR="${TMC_DIR:-$REPO_ROOT/MemoryPanel}"
 KNOWLEDGE_DIR="${KNOWLEDGE_DIR:-$REPO_ROOT/MemoryKnowledge}"
+CORE_TASK_SOURCE_DIR="${CORE_TASK_SOURCE_DIR:-$REPO_ROOT/MemoryCore/src/task-source}"
 IMAGE_NAME="${IMAGE_NAME:-team-memory-panel-knowledge}"
 IMAGE_TAG="${IMAGE_TAG:-amd64}"
 CTX_DIR="${CTX_DIR:-$WORKSPACE_ROOT/panel-knowledge-builder}"
@@ -39,11 +40,14 @@ err() { echo "[build-combined] error: $*" >&2; exit 1; }
   || err "MemoryPanel 不在 ${TMC_DIR}（设 TMC_DIR=<path> 指定）"
 [[ -f "$KNOWLEDGE_DIR/package.json" ]] \
   || err "MemoryKnowledge 不在 ${KNOWLEDGE_DIR}（设 KNOWLEDGE_DIR=<path> 指定）"
+[[ -f "$CORE_TASK_SOURCE_DIR/teambition/index.ts" ]] \
+  || err "MemoryCore task-source 不在 ${CORE_TASK_SOURCE_DIR}（设 CORE_TASK_SOURCE_DIR=<path> 指定）"
 [[ -f "$SCRIPT_DIR/Dockerfile" ]] || err "Dockerfile 不在 $SCRIPT_DIR"
 [[ -f "$SCRIPT_DIR/start-combined.sh" ]] || err "start-combined.sh 不在 $SCRIPT_DIR"
 
 echo "[build-combined] panel  (MemoryPanel): $TMC_DIR"
 echo "[build-combined] knowledge:            $KNOWLEDGE_DIR"
+echo "[build-combined] core task-source:     $CORE_TASK_SOURCE_DIR"
 echo "[build-combined] context dir:                 $CTX_DIR"
 echo "[build-combined] image:                       $IMAGE_NAME:$IMAGE_TAG"
 echo ""
@@ -58,6 +62,10 @@ mkdir -p "$CTX_DIR"
 
 # rsync panel（builder stage 编译需要 src/ + web/ + package*.json + tsconfig.json，
 # 排除敏感真值 config/*.json、文档、测试、.claude、docker 配置等非必要文件）
+# scripts/ 整体排除（e2e、mock 等本地脚本），只保留 panel 构建需要的
+# build-core-teambition-query.mjs；注意必须排除 /scripts/* 而不是 /scripts/，
+# 否则 rsync 不会进入该目录，include 规则永远不生效。web/scripts 是 UI prebuild
+# 的依赖（prepare-task-office.mjs），用锚定规则避免被一起排掉。
 echo "[build-combined] rsync panel → $CTX_DIR/panel/"
 rsync -a --delete \
   --exclude .git \
@@ -75,7 +83,8 @@ rsync -a --delete \
   --exclude config/*.yml \
   --exclude docs/ \
   --exclude tests/ \
-  --exclude scripts/ \
+  --include /scripts/build-core-teambition-query.mjs \
+  --exclude /scripts/* \
   --exclude docker/ \
   --exclude e2e-*.sh \
   --exclude *.md \
@@ -83,6 +92,19 @@ rsync -a --delete \
   --exclude pnpm-workspace.yaml \
   --exclude vitest.config.ts \
   "$TMC_DIR"/ "$CTX_DIR/panel"/
+
+# 组合镜像的 context 只有 panel/ 与 knowledge/，而 Panel 的 npm run build 会把
+# MemoryCore 的 Teambition 查询服务打包成 dist/panel/teambition/core-query/index.js。
+# 这里只带这一小份源码（查询服务 + 它依赖的 task-source/types.ts），构建脚本按
+# <panel>/core-teambition-query 找到它；其余 MemoryCore 源码不进 context。
+echo "[build-combined] copy core teambition query → $CTX_DIR/panel/core-teambition-query/"
+mkdir -p "$CTX_DIR/panel/core-teambition-query/teambition"
+cp "$CORE_TASK_SOURCE_DIR/types.ts" "$CTX_DIR/panel/core-teambition-query/types.ts"
+cp "$CORE_TASK_SOURCE_DIR/teambition/index.ts" \
+   "$CORE_TASK_SOURCE_DIR/teambition/types.ts" \
+   "$CORE_TASK_SOURCE_DIR/teambition/mcp.ts" \
+   "$CORE_TASK_SOURCE_DIR/teambition/query-service.ts" \
+   "$CTX_DIR/panel/core-teambition-query/teambition/"
 
 # rsync knowledge（builder stage 编译需要 src/ + package*.json + tsconfig.json + tsdown.config.ts，
 # runtime 需要包根的 openapi.yaml（Swagger UI）。排除文档、测试、.claude、docker 配置等）

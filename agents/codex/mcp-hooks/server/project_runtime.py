@@ -8,12 +8,482 @@ DB = str(
     / "runtime.sqlite3"
 )
 DEFAULT = {"team_id": C["team_id"], "agent_id": C["agent_id"], "task_id": None}
+TEAMBITION_PROVIDER = "teambition"
+TEAMBITION_PREFIX = "task-tb-"
+TEAMBITION_TASK_ID = re.compile(r"task-tb-[0-9a-f]{32}")
+TEAMBITION_SELECT_FIELDS = {"project_id", "external_id", "updated"}
+TEAMBITION_LIST_FIELDS = {"project_id", "page_token", "page_size"}
 
 
 def ident(v):
     if not isinstance(v, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,200}", v):
         raise ValueError("Invalid identifier")
     return v
+
+
+def is_teambition_task(task_id):
+    return isinstance(task_id, str) and TEAMBITION_TASK_ID.fullmatch(task_id) is not None
+
+
+def team_teambition_project(team_id):
+    """The configured default project belongs to the configured team only."""
+    if team_id != C["team_id"]:
+        return None
+    return C.get("teambition_project_id")
+
+
+def teambition_team(binding):
+    """True for a team whose project configuration routes every task command to Teambition."""
+    return isinstance(binding, dict) and team_teambition_project(binding.get("team_id")) is not None
+
+
+class TeambitionRejected(ValueError):
+    """A definite Panel rejection; the same request_id must not be replayed."""
+
+    definite_rejection = True
+
+
+class TeambitionIndeterminate(RuntimeError):
+    """An unknown write outcome; reconcile before any retry."""
+
+    definite_rejection = False
+
+
+def require_team_project(team_id, project_id, subject="task"):
+    """A Teambition team works inside its configured project; other projects are rejected."""
+    configured = team_teambition_project(team_id)
+    if configured is not None and project_id != configured:
+        raise TeambitionRejected(
+            "TB_CROSS_PROJECT: the %s belongs to Teambition project %s, but this team is "
+            "bound to project %s. Cross-project access is rejected and nothing was read "
+            "or written." % (subject, project_id, configured)
+        )
+
+
+def external_task(b):
+    """External bindings are only resolved through Panel, never through local issue data."""
+    return b.get("source_type") == "external" or is_teambition_task(b.get("task_id"))
+
+
+def teambition_call(route, body):
+    """Panel proxies Teambition with the caller's personal grant; report safe categories only."""
+    try:
+        return api("teambition/" + route, body)
+    except Exception as exc:
+        code = getattr(exc, "code", None)
+        if getattr(exc, "business_code", None):
+            # PanelError already carries a code-only message; keep its certainty class.
+            if getattr(exc, "definite_rejection", False):
+                raise TeambitionRejected(str(exc)) from None
+            raise TeambitionIndeterminate(str(exc)) from None
+        if code in (401, 403, 404, 409):
+            raise TeambitionRejected(
+                "Teambition access rejected (Panel HTTP %s): the personal authorization may be "
+                "missing or revoked, or the task is not linked to this team and Agent. "
+                "Re-authorize or rebind in Panel; reset unbinds the session. No local fallback."
+                % code
+            ) from None
+        if code in (400, 422):
+            raise TeambitionRejected(
+                "Teambition request rejected (Panel HTTP %s): check project_id, external_id, "
+                "updated and page parameters against the listing" % code
+            ) from None
+        if code is not None:
+            raise RuntimeError(
+                "Teambition is unavailable (Panel HTTP %s): it is not configured for the team "
+                "or the upstream failed. Do not treat this as an empty list or an authorized task."
+                % code
+            ) from None
+        raise
+
+
+def teambition_issue(body):
+    """Unified Teambition collaboration endpoint for list/get/prepare/create/update/comment/claim/release/complete."""
+    return teambition_call("issue", body)
+
+
+def teambition_trace(body):
+    """Local-only trace read; remains available when Teambition is disabled."""
+    return teambition_call("trace", body)
+
+
+def teambition_resolve(team_id, task_id, agent_id):
+    """Translate a historical task-* identity through Panel; never read local issue data.
+
+    Panel needs the actual Agent so it can create the personal user + Agent link
+    for the resolved task. The response is checked against the team's project.
+    """
+    task_id = ident(task_id)
+    agent_id = ident(agent_id)
+    try:
+        data = api(
+            "teambition/resolve",
+            {"team_id": team_id, "task_id": task_id, "agent_id": agent_id},
+        )
+    except Exception as exc:
+        code = getattr(exc, "code", None)
+        if getattr(exc, "business_code", None):
+            if getattr(exc, "definite_rejection", False):
+                raise TeambitionRejected(str(exc)) from None
+            raise TeambitionIndeterminate(str(exc)) from None
+        if code in (401, 403, 404):
+            if code == 404:
+                raise TeambitionRejected(
+                    "Teambition resolve rejected (Panel HTTP 404): the historical task_id %s "
+                    "is not mapped to a Teambition task in this team. No local fallback: "
+                    "choose a task from the Teambition listing." % task_id
+                ) from None
+            raise TeambitionRejected(
+                "Teambition access rejected (Panel HTTP %s) while resolving the historical "
+                "task_id %s: the personal authorization is missing or revoked. No local "
+                "fallback: re-authorize in Panel or choose a task from the Teambition "
+                "listing." % (code, task_id)
+            ) from None
+        if code is not None:
+            raise RuntimeError(
+                "Teambition resolve is unavailable (Panel HTTP %s): the historical task_id "
+                "could not be verified. Do not treat it as a local task or retry blindly." % code
+            ) from None
+        raise
+    if (
+        not isinstance(data, dict)
+        or not is_teambition_task(data.get("task_id"))
+        or not isinstance(data.get("project_id"), str)
+        or not data["project_id"]
+        or not isinstance(data.get("external_id"), str)
+        or not data["external_id"]
+        or data.get("legacy_task_id") != task_id
+    ):
+        raise RuntimeError(
+            "Teambition resolve response does not match the identity contract for this "
+            "historical task_id; nothing was routed"
+        )
+    require_team_project(team_id, data["project_id"], "historical task " + task_id)
+    return data
+
+
+def check_teambition_task(
+    task, team_id, agent_id, task_id=None, external_id=None, project_id=None
+):
+    external = task.get("external") if isinstance(task, dict) else None
+    if (
+        not isinstance(task, dict)
+        or not is_teambition_task(task.get("task_id"))
+        or task.get("team_id") != team_id
+        or task.get("agent_id") != agent_id
+        or task.get("source_type") != "external"
+        or not isinstance(external, dict)
+        or external.get("provider") != TEAMBITION_PROVIDER
+    ):
+        raise RuntimeError(
+            "Teambition response does not match the external task contract for this team and "
+            "Agent; nothing was bound"
+        )
+    require_team_project(team_id, external.get("project_id"))
+    if task_id is not None and task["task_id"] != task_id:
+        raise RuntimeError(
+            "Teambition returned a different task than requested; nothing was bound"
+        )
+    if external_id is not None and external.get("external_id") != external_id:
+        raise RuntimeError(
+            "Teambition returned a different external_id than requested; nothing was bound"
+        )
+    if project_id is not None and external.get("project_id") != project_id:
+        raise RuntimeError(
+            "Teambition returned a different project than requested; nothing was bound"
+        )
+    return task
+
+
+def teambition_context(team_id, agent_id, task_id, session_id=None):
+    """Re-read an existing mapping; Panel re-verifies the grant and the Agent link each time."""
+    task_id = ident(task_id)
+    body = {"team_id": team_id, "agent_id": agent_id, "task_id": task_id}
+    if session_id is not None:
+        body["session_id"] = ident(session_id)
+    task = teambition_call("context", body)
+    return check_teambition_task(task, team_id, agent_id, task_id=task_id)
+
+
+def is_memhub_task_id(value):
+    """Memhub identities live in the task- namespace; anything else is a raw Teambition ID."""
+    return isinstance(value, str) and value.startswith("task-")
+
+
+def teambition_selection(request, team_project=None):
+    """Validate the selection fields for one Teambition task.
+
+    external_id is always required. Inside an integrated team project_id
+    defaults to the team's project and updated may be omitted when only a raw
+    Teambition task ID is known, in which case bind_teambition_task reads the
+    live task first. The explicit entry of a non-integrated team keeps
+    requiring all three fields copied from one listed item.
+    """
+    if (
+        not isinstance(request, dict)
+        or not request
+        or set(request) - TEAMBITION_SELECT_FIELDS
+    ):
+        raise ValueError(
+            "teambition selection requires external_id, and accepts project_id and "
+            "updated copied from one task in a Teambition listing"
+        )
+    if not isinstance(request.get("external_id"), str) or not request["external_id"].strip():
+        raise ValueError("teambition.external_id is required")
+    external_id = ident(request["external_id"])
+    project_id = request.get("project_id")
+    if project_id is None:
+        if team_project is None:
+            raise ValueError("teambition.project_id is required")
+        project_id = team_project
+    project_id = ident(project_id)
+    updated = request.get("updated")
+    if updated is None and team_project is None:
+        raise ValueError(
+            "teambition.updated must be the updated value copied from the task listing"
+        )
+    if (
+        updated is not None
+        and (
+            type(updated) not in (str, int)
+            or (isinstance(updated, str) and not updated)
+            or len(str(updated)) > 200
+        )
+    ):
+        raise ValueError(
+            "teambition.updated must be the updated value copied from the task listing"
+        )
+    return project_id, external_id, updated
+
+
+def same_teambition_task(binding, request):
+    """True when the persisted mapping already points at the requested Teambition task."""
+    try:
+        project_id, external_id, _updated = teambition_selection(
+            request, team_teambition_project(binding.get("team_id"))
+        )
+    except ValueError:
+        return False
+    external = binding.get("external")
+    return (
+        binding.get("source_type") == "external"
+        and isinstance(external, dict)
+        and external.get("provider") == TEAMBITION_PROVIDER
+        and external.get("project_id") == project_id
+        and external.get("external_id") == external_id
+    )
+
+
+def teambition_read_task(team_id, external_id, project_id):
+    """Read one Teambition task by its raw ID through Panel with the caller's own grant.
+
+    Used when the user names a task by its Teambition ID and no listing item
+    exists to copy `updated` from. Panel checks the personal authorization and
+    the task's project; the returned `updated` is what the following bind must
+    still match, so a task changed in between is rejected by Panel.
+    """
+    try:
+        detail = api(
+            "teambition/task",
+            {"team_id": team_id, "task_id": external_id, "project_id": project_id},
+        )
+    except Exception as exc:
+        code = getattr(exc, "code", None)
+        if getattr(exc, "business_code", None):
+            if getattr(exc, "definite_rejection", False):
+                raise TeambitionRejected(str(exc)) from None
+            raise TeambitionIndeterminate(str(exc)) from None
+        if code == 404:
+            raise TeambitionRejected(
+                "Teambition task not found (Panel HTTP 404): the Teambition task ID %s is "
+                "not visible to your authorization in project %s. Check the ID or choose a "
+                "task from the Teambition listing; nothing was bound." % (external_id, project_id)
+            ) from None
+        if code in (401, 403):
+            raise TeambitionRejected(
+                "Teambition access rejected (Panel HTTP %s) while reading the Teambition "
+                "task ID %s: the personal authorization is missing or revoked. No local "
+                "fallback: re-authorize in Panel or choose a task from the Teambition "
+                "listing." % (code, external_id)
+            ) from None
+        if code is not None:
+            raise RuntimeError(
+                "Teambition task read is unavailable (Panel HTTP %s): the Teambition task ID "
+                "%s could not be verified. Do not treat it as a local task or retry blindly."
+                % (code, external_id)
+            ) from None
+        raise
+    if not isinstance(detail, dict) or detail.get("projectId") != project_id:
+        raise TeambitionRejected(
+            "TB_CROSS_PROJECT: the Teambition task %s is not in project %s, but this team "
+            "is bound to that project. Nothing was bound." % (external_id, project_id)
+        )
+    if detail.get("id") is not None and detail["id"] != external_id:
+        raise RuntimeError(
+            "Teambition returned a different task than requested; nothing was bound"
+        )
+    updated = detail.get("updated")
+    if type(updated) not in (str, int) or (isinstance(updated, str) and not updated):
+        raise RuntimeError(
+            "Teambition task read did not return an updated value; nothing was bound"
+        )
+    return detail
+
+
+def bind_teambition_task(team_id, agent_id, request, session_id=None):
+    project_id, external_id, updated = teambition_selection(
+        request, team_teambition_project(team_id)
+    )
+    require_team_project(team_id, project_id, "Teambition selection")
+    if updated is None:
+        updated = teambition_read_task(team_id, external_id, project_id)["updated"]
+    body = {
+        "team_id": team_id,
+        "agent_id": agent_id,
+        "project_id": project_id,
+        "external_id": external_id,
+        "updated": updated,
+    }
+    if session_id is not None:
+        body["session_id"] = ident(session_id)
+    task = teambition_call("bind", body)
+    return check_teambition_task(
+        task, team_id, agent_id, external_id=external_id, project_id=project_id
+    )
+
+
+def teambition_choices(team, request):
+    """List authorized projects, or one page of tasks; nothing is cached across calls."""
+    if not isinstance(request, dict) or set(request) - TEAMBITION_LIST_FIELDS:
+        raise ValueError(
+            "teambition listing accepts only project_id, page_token and page_size"
+        )
+    project_id = request.get("project_id")
+    if project_id is None:
+        if set(request) & {"page_token", "page_size"}:
+            raise ValueError("page_token and page_size require a Teambition project_id")
+        result = teambition_call("projects", {"team_id": team})
+        items = result.get("items") if isinstance(result, dict) else None
+        if not isinstance(items, list) or not all(
+            isinstance(x, dict) and isinstance(x.get("id"), str) and x["id"]
+            for x in items
+        ):
+            raise RuntimeError("Teambition project listing is invalid; retry later")
+        return {
+            "projects": {"items": items, "total": len(items)},
+            "tasks": None,
+            "read_only": True,
+            "next": "Choose a project, then call choices again with "
+            "teambition={project_id,page_token?,page_size?} to list its tasks.",
+        }
+    page = {"team_id": team, "project_id": ident(project_id)}
+    if "page_size" in request:
+        size = request["page_size"]
+        if type(size) is not int or not 1 <= size <= 100:
+            raise ValueError("teambition.page_size must be an integer from 1 to 100")
+        page["page_size"] = size
+    token = request.get("page_token")
+    if token is not None and (not isinstance(token, str) or not token or len(token) > 2000):
+        raise ValueError("teambition.page_token must be copied from nextPageToken")
+    if token is not None:
+        page["page_token"] = token
+    result = teambition_call("tasks", page)
+    items = result.get("items") if isinstance(result, dict) else None
+    if not isinstance(items, list) or not all(
+        isinstance(x, dict)
+        and isinstance(x.get("id"), str)
+        and x["id"]
+        and x.get("projectId") == page["project_id"]
+        and "updated" in x
+        for x in items
+    ):
+        raise RuntimeError(
+            "Teambition task listing is invalid or mixes projects; retry later"
+        )
+    next_token = result.get("nextPageToken")
+    if next_token is not None and (
+        not isinstance(next_token, str) or not next_token or len(next_token) > 2000
+    ):
+        raise RuntimeError("Teambition nextPageToken is invalid; do not continue paging")
+    if next_token is not None and next_token == token:
+        raise RuntimeError(
+            "Teambition repeated the page token; the listing is incomplete, do not treat it as complete"
+        )
+    return {
+        "projects": None,
+        "tasks": {
+            "project_id": page["project_id"],
+            "items": items,
+            "total_on_page": len(items),
+            "nextPageToken": next_token,
+            "complete": next_token is None,
+        },
+        "read_only": True,
+        "next": "Bind the user's choice with select_agent_task and "
+        "teambition={project_id,external_id,updated} copied from that item.",
+    }
+
+
+def teambition_route_request(request, binding, bound_task, team_project):
+    """Normalize a request for a Teambition team before it reaches the task executor.
+
+    The team's project becomes the default, historical task-* identities are
+    resolved through Panel (task, parent, blockers, list filter), and a bound
+    task-tb- ID is reused without a second lookup.
+    """
+    r = dict(request)
+    scope = r.get("teambition")
+    scope = dict(scope) if isinstance(scope, dict) else {}
+    if scope.get("project_id") is not None:
+        require_team_project(
+            binding["team_id"], scope["project_id"], "teambition.project_id"
+        )
+    else:
+        scope["project_id"] = team_project
+    r["teambition"] = scope
+
+    def resolve_reference(value, subject):
+        if value is None or is_teambition_task(value):
+            return value
+        return teambition_resolve(binding["team_id"], value, binding["agent_id"])[
+            "task_id"
+        ]
+
+    bound_id = binding.get("task_id")
+    bound_tb = (
+        bound_task.get("task_id")
+        if isinstance(bound_task, dict) and is_teambition_task(bound_task.get("task_id"))
+        else None
+    )
+    identifier = r.get("task_id") or bound_id
+    if (
+        r.get("operation") == "get"
+        and isinstance(identifier, str)
+        and identifier
+        and not is_memhub_task_id(identifier)
+    ):
+        # A raw Teambition task ID addresses get through its external_id.
+        r.pop("task_id", None)
+        scope["external_id"] = identifier
+        r["teambition"] = scope
+    elif identifier and not is_teambition_task(identifier):
+        if bound_tb and identifier == bound_id:
+            r["task_id"] = bound_tb
+        else:
+            r["task_id"] = resolve_reference(identifier, "task_id")
+    if r.get("parent_id"):
+        r["parent_id"] = resolve_reference(r["parent_id"], "parent_id filter")
+    issue = r.get("issue")
+    if isinstance(issue, dict):
+        issue = dict(issue)
+        if issue.get("parent_id"):
+            issue["parent_id"] = resolve_reference(issue["parent_id"], "parent task")
+        if isinstance(issue.get("blocked_by"), list):
+            issue["blocked_by"] = [
+                resolve_reference(x, "blocker") for x in issue["blocked_by"]
+            ]
+        r["issue"] = issue
+    return r
 
 
 def db():
@@ -76,7 +546,8 @@ def member(team):
     return t
 
 
-def validate(b):
+def validate(b, task=None, session_id=None, verify_task=True):
+    """Check team, Agent and task scope. A task resolved in this request may be reused."""
     t = member(b["team_id"])
     a = api("meta/agent/get", {"agent_id": b["agent_id"]})
     if (
@@ -87,25 +558,47 @@ def validate(b):
         raise ValueError(
             "Agent must be active, owned by the configured user and in the selected team"
         )
-    task = None
-    if b.get("task_id"):
-        task = api("meta/task/get", {"task_id": b["task_id"]})
-        links = api("meta/task-agent/list", {"task_id": b["task_id"]}).get("items", [])
-        if task.get("team_id") != b["team_id"] or not any(
-            x["agent_id"] == b["agent_id"] for x in links
-        ):
-            raise ValueError("Task must belong to the team and be linked to the Agent")
+    if task is not None:
+        if not b.get("task_id") or task.get("task_id") != b["task_id"]:
+            raise RuntimeError("Resolved task does not match the binding; nothing was saved")
+    elif b.get("task_id") and verify_task:
+        if external_task(b):
+            task = teambition_context(
+                b["team_id"], b["agent_id"], b["task_id"], session_id=session_id
+            )
+        elif teambition_team(b):
+            # A historical identity inside a Teambition team is resolved through
+            # Panel; the native issue API is never consulted for it.
+            mapping = teambition_resolve(b["team_id"], b["task_id"], b["agent_id"])
+            task = teambition_context(
+                b["team_id"], b["agent_id"], mapping["task_id"], session_id=session_id
+            )
+            external = task["external"]
+            if (
+                external.get("external_id") != mapping["external_id"]
+                or external.get("project_id") != mapping["project_id"]
+            ):
+                raise RuntimeError(
+                    "Teambition resolve and context disagree about the historical task; "
+                    "nothing was used"
+                )
+        else:
+            task = api("meta/task/get", {"task_id": b["task_id"]})
+            links = api("meta/task-agent/list", {"task_id": b["task_id"]}).get("items", [])
+            if task.get("team_id") != b["team_id"] or not any(
+                x["agent_id"] == b["agent_id"] for x in links
+            ):
+                raise ValueError("Task must belong to the team and be linked to the Agent")
     return t, a, task
 
 
-def binding(sid, generation=None):
+def raw_binding(sid, generation=None):
+    """Read the persisted binding only. Callers that act on it must validate() first."""
     child = child_binding(sid)
     if child:
         if generation is not None and generation != child["generation"]:
             raise ValueError("Subagent binding generation is immutable")
-        b = json.loads(child["binding"])
-        validate(b)
-        return b
+        return json.loads(child["binding"])
     s = state(sid)
     if generation is None:
         if s["state"] != "initialized":
@@ -117,9 +610,19 @@ def binding(sid, generation=None):
         ).fetchone()
     if not r:
         raise ValueError("Unknown binding generation")
-    b = json.loads(r[0])
-    validate(b)
+    return json.loads(r[0])
+
+
+def binding(sid, generation=None):
+    b = raw_binding(sid, generation)
+    validate(b, session_id=sid)
     return b
+
+
+def resolve(sid, generation=None, verify_task=True):
+    """Validated binding plus its live team, Agent and task in a single pass."""
+    b = raw_binding(sid, generation)
+    return (b, *validate(b, session_id=sid, verify_task=verify_task))
 
 
 def ids(b):
@@ -135,8 +638,11 @@ def own_block(b):
     return "chat_memory-" + b["team_id"] + "-" + b["agent_id"]
 
 
-def choices(sid, team=None):
+def choices(sid, team=None, teambition=None):
     s = state(sid)
+    team = team or s.get("team_id") or DEFAULT["team_id"]
+    member(team)
+    project = team_teambition_project(team)
     out = {
         "session": s,
         "defaults": DEFAULT,
@@ -144,9 +650,8 @@ def choices(sid, team=None):
         "task_selection_options": [
             {"label": "暂不绑定任务", "defer_task": True},
         ],
+        "task_source": "teambition" if project else "native",
     }
-    team = team or s.get("team_id") or DEFAULT["team_id"]
-    member(team)
     out["agents"] = api(
         "meta/agent/list",
         {
@@ -156,37 +661,134 @@ def choices(sid, team=None):
             "limit": 100,
         },
     )
-    out["tasks"] = api("task/list-with-agents", {"team_id": team, "limit": 100})
+    if project is not None:
+        # A Teambition team never lists native tasks: the default project is used
+        # automatically, and a failing Teambition read propagates instead of
+        # falling back to the local list.
+        if teambition is None:
+            teambition = {"project_id": project}
+        elif teambition.get("project_id") is not None:
+            require_team_project(team, teambition["project_id"], "Teambition listing")
+        elif isinstance(teambition, dict) and teambition:
+            # Paging parameters without project_id page through the team's project.
+            teambition = {**teambition, "project_id": project}
+        out["teambition"] = teambition_choices(team, teambition)
+        out["teambition_project_id"] = project
+        out["teambition_entry"] = {
+            "only_on_request": False,
+            "project_id": project,
+            "projects": "choices with teambition={}",
+            "tasks": "choices with teambition={page_token?,page_size?}; project_id defaults to this team's project",
+            "bind": "select_agent_task with teambition={external_id,updated?,project_id?} copied from a listed item or holding a raw Teambition task ID, or task_id=<task-tb-... | historical task-... | raw Teambition task ID>",
+            "note": "该团队已接入 Teambition，所有任务命令自动走 TB 的默认项目；历史 task-* ID 由 Panel 解析为 task-tb- ID，原始 TB 任务 ID 先实时读取再绑定，跨项目拒绝，缺授权时不回落本地任务；绑定只建立关联，不是领取。",
+        }
+        tasks = out["teambition"].get("tasks")
+        out["tasks"] = (
+            {
+                "items": list(tasks["items"]),
+                "total": tasks["total_on_page"],
+                "source": "teambition",
+                "project_id": tasks["project_id"],
+                "nextPageToken": tasks["nextPageToken"],
+                "complete": tasks["complete"],
+                "read_only": True,
+            }
+            if tasks
+            else {"items": [], "total": 0, "source": "teambition"}
+        )
+        return out
+    out["teambition_entry"] = {
+        "only_on_request": True,
+        "projects": 'choices with teambition={}',
+        "tasks": "choices with teambition={project_id,page_token?,page_size?}",
+        "bind": "select_agent_task with teambition={project_id,external_id,updated}",
+        "note": "仅当用户要求选择 Teambition 任务时使用；默认不查询 TB，TB 未配置不影响本地任务。TB 任务支持受控协作，写开关默认关闭。",
+    }
+    tasks = []
+    for page in task_pages(team):
+        tasks.extend(page)
+    out["tasks"] = {"items": tasks, "total": len(tasks)}
+    if teambition is not None:
+        out["teambition"] = teambition_choices(team, teambition)
     return out
+
+
+def task_pages(team_id):
+    """Yield complete task pages, rejecting repeated or partial listings."""
+    offset = 0
+    seen_ids = set()
+    seen_pages = set()
+    expected_total = None
+    first_page = True
+    while True:
+        page = api(
+            "task/list-with-agents",
+            {"team_id": team_id, "limit": 100, "offset": offset},
+        )
+        items = page["items"]
+        total = page.get("total")
+        if first_page:
+            expected_total = total
+            first_page = False
+        elif total != expected_total:
+            raise ValueError("Task list changed while reading; retry the task choices")
+        if not items:
+            if total is not None and offset < total:
+                raise ValueError(
+                    "Incomplete task listing; cannot confirm that no tasks are available"
+                )
+            return
+        for item in items:
+            identifier = item.get("task_id") if isinstance(item, dict) else None
+            if isinstance(identifier, str) and identifier:
+                if identifier in seen_ids:
+                    raise ValueError(
+                        "Task listing repeated a page; retry the task choices"
+                    )
+                seen_ids.add(identifier)
+        signature = json.dumps(
+            items, sort_keys=True, ensure_ascii=False, default=str
+        )
+        if signature in seen_pages:
+            raise ValueError("Task listing repeated a page; retry the task choices")
+        seen_pages.add(signature)
+        if total is not None and offset + len(items) > total:
+            raise ValueError("Task listing exceeded the reported total")
+        yield items
+        offset += len(items)
+        if total is not None:
+            if offset >= total:
+                return
+        elif len(items) < 100:
+            return
 
 
 def require_task_selection(b):
     """Require a task unless none exist or the user explicitly deferred selection."""
     if b.get("task_id") or b.get("task_selection_deferred") is True:
         return
-    offset = 0
-    while True:
-        page = api(
-            "task/list-with-agents",
-            {"team_id": b["team_id"], "limit": 100, "offset": offset},
+    project = team_teambition_project(b["team_id"])
+    if project is not None:
+        # Native pages say nothing about a Teambition team. Ask Panel for one
+        # item of its default project; a failed read propagates and never
+        # counts as "no tasks".
+        page = teambition_choices(
+            b["team_id"], {"project_id": project, "page_size": 1}
         )
-        items = page["items"]
+        if page["tasks"] and page["tasks"]["total_on_page"]:
+            raise ValueError(
+                "Task selection required: this Teambition team has tasks in project "
+                + project
+                + "; list choices and ask the user to select one, or explicitly defer"
+            )
+        return
+    for items in task_pages(b["team_id"]):
         if any(
             any(a.get("agent_id") == b["agent_id"] for a in t.get("agents", []))
             for t in items
         ):
             raise ValueError(
                 "Task selection required: list choices and ask the user to select a linked task"
-            )
-        offset += len(items)
-        total = page.get("total")
-        if (total is not None and offset >= total) or (
-            total is None and len(items) < 100
-        ):
-            return
-        if not items:
-            raise ValueError(
-                "Incomplete task listing; cannot confirm that no tasks are available"
             )
 
 
@@ -198,10 +800,25 @@ def session(r):
         raise ValueError(
             "Subagent inherits a pinned binding; ask the parent to manage session selection"
         )
+    teambition = r.get("teambition")
+    if teambition is not None and (
+        op not in ("choices", "select_agent_task") or not isinstance(teambition, dict)
+    ):
+        raise ValueError(
+            "teambition must be an object and is only valid for choices and select_agent_task"
+        )
     if op == "status":
-        return {"session": s, "defaults": DEFAULT}
+        return {
+            "session": s,
+            "defaults": DEFAULT,
+            "task_source": (
+                "teambition"
+                if team_teambition_project(s.get("team_id") or DEFAULT["team_id"])
+                else "native"
+            ),
+        }
     if op == "choices":
-        return choices(sid, r.get("team_id"))
+        return choices(sid, r.get("team_id"), teambition)
     expected = r.get("expected_generation")
     if expected != s["generation"]:
         raise ValueError("Session generation changed; read status and retry")
@@ -212,6 +829,22 @@ def session(r):
         raise ValueError("defer_task is only valid when selecting an Agent")
     if defer_task and r.get("task_id"):
         raise ValueError("Cannot provide task_id with defer_task")
+    if (
+        op == "select_agent_task"
+        and teambition is None
+        and teambition_team(s)
+        and isinstance(r.get("task_id"), str)
+        and r["task_id"]
+        and not is_memhub_task_id(r["task_id"])
+    ):
+        # In an integrated team a task_id outside the Memhub task- namespace is
+        # the raw Teambition task ID the user named. Bind it exactly like
+        # teambition={external_id}: Panel reads the live task, then binds it.
+        teambition = {"external_id": r["task_id"]}
+        r = {**r}
+        r.pop("task_id")
+    if teambition is not None and (r.get("task_id") or defer_task):
+        raise ValueError("teambition selection cannot be combined with task_id or defer_task")
     if op == "reset":
         with db() as d:
             cur = d.execute(
@@ -230,6 +863,7 @@ def session(r):
         }
     ns = dict(s)
     trail = []
+    checked = None
     if op == "initialize_defaults":
         if not r.get("confirmed"):
             raise ValueError("Explicit confirmation of defaults required")
@@ -242,7 +876,7 @@ def session(r):
         ns["task_selection_deferred"] = defer_task
         ns["state"] = "initialized"
         trail = ["asset_confirm", "team_select", "agent_task_select", "initialized"]
-        validate(ns)
+        checked = validate(ns, session_id=sid)
         require_task_selection(ns)
     elif op == "confirm_assets":
         if s["state"] != "asset_confirm" or not r.get("confirmed"):
@@ -263,31 +897,104 @@ def session(r):
                 raise ValueError(
                     "Cannot change the Agent when completing task selection"
                 )
-            if s.get("task_id") and defer_task:
-                raise ValueError("A task is already selected; reset before deferring")
-            if not r.get("task_id") and not defer_task:
+            if s.get("task_id"):
+                if defer_task:
+                    raise ValueError("A task is already selected; reset before deferring")
+                if teambition is not None:
+                    # Compare with the persisted mapping only; a bound session never binds again.
+                    if not same_teambition_task(raw_binding(sid), teambition):
+                        raise ValueError(
+                            "A different task is already selected; reset/reinitialize to change it. "
+                            "No Teambition bind was sent."
+                        )
+                    return context(sid)
+                same = s["task_id"] == r.get("task_id") and r.get("task_id")
+                if (
+                    not same
+                    and teambition_team(s)
+                    and isinstance(r.get("task_id"), str)
+                    and r["task_id"]
+                    and not is_teambition_task(r["task_id"])
+                ):
+                    # Re-selecting the same task through its historical ID is idempotent.
+                    same = (
+                        teambition_resolve(s["team_id"], r["task_id"], r["agent_id"])[
+                            "task_id"
+                        ]
+                        == s["task_id"]
+                    )
+                if same:
+                    return context(sid)
+                raise ValueError(
+                    "A task is already selected; reset/reinitialize to change it"
+                )
+            if not r.get("task_id") and not defer_task and teambition is None:
                 raise ValueError(
                     "A task is required to complete an initialized binding"
                 )
             if defer_task and s.get("task_selection_deferred"):
                 return context(sid)
-            if s.get("task_id"):
-                if s["task_id"] == r["task_id"]:
-                    return context(sid)
-                raise ValueError(
-                    "A task is already selected; reset/reinitialize to change it"
-                )
             # Existing queued writes and child agents keep the old immutable generation.
             ns["generation"] = expected + 1
-        ns.update(
-            agent_id=r["agent_id"], task_id=r.get("task_id"), state="initialized",
-            task_selection_deferred=defer_task,
+        ns.update(agent_id=r["agent_id"], state="initialized", task_selection_deferred=defer_task)
+        external = None
+        resolved = None
+        if teambition is not None:
+            resolved = bind_teambition_task(
+                ident(ns["team_id"]), r["agent_id"], teambition, session_id=sid
+            )
+            external = dict(resolved["external"])
+        elif is_teambition_task(r.get("task_id")):
+            resolved = teambition_context(
+                ident(ns["team_id"]), r["agent_id"], r["task_id"], session_id=sid
+            )
+            external = dict(resolved["external"])
+        elif isinstance(r.get("task_id"), str) and r["task_id"].startswith(TEAMBITION_PREFIX):
+            raise ValueError(
+                "Invalid Teambition task_id: expected task-tb- followed by 32 lowercase hex characters"
+            )
+        elif r.get("task_id") and teambition_team(ns):
+            # Historical identity in a Teambition team: Panel maps it to the
+            # internal task-tb- ID and the project before anything is bound.
+            mapping = teambition_resolve(ns["team_id"], r["task_id"], r["agent_id"])
+            resolved = teambition_context(
+                ns["team_id"], r["agent_id"], mapping["task_id"], session_id=sid
+            )
+            if (
+                resolved["external"].get("external_id") != mapping["external_id"]
+                or resolved["external"].get("project_id") != mapping["project_id"]
+            ):
+                raise RuntimeError(
+                    "Teambition resolve and context disagree about the historical task; "
+                    "nothing was bound"
+                )
+            external = dict(
+                resolved["external"], legacy_task_id=mapping["legacy_task_id"]
+            )
+            resolved = {**resolved, "external": external}
+        ns.update(task_id=resolved["task_id"] if resolved else r.get("task_id"))
+        if external:
+            ns.update(source_type="external", external=external)
+        else:
+            ns.pop("source_type", None)
+            ns.pop("external", None)
+        # The bind/context response is the live task; do not query Teambition again for it.
+        checked = (
+            validate(ns, task=resolved, session_id=sid)
+            if resolved
+            else validate(ns, session_id=sid)
         )
-        validate(ns)
         require_task_selection(ns)
         trail = ["initialized"]
     else:
         raise ValueError("Unsupported session operation")
+    stored = None
+    if ns["state"] == "initialized":
+        stored = {k: ns[k] for k in ["team_id", "agent_id", "task_id"]}
+        if ns.get("task_selection_deferred"):
+            stored["task_selection_deferred"] = True
+        if ns.get("source_type") == "external":
+            stored.update(source_type="external", external=ns["external"])
     with db() as d:
         cur = d.execute(
             "UPDATE sessions SET generation=?,state=?,team_id=?,agent_id=?,task_id=?,updated=? WHERE sid=? AND generation=? AND state=?",
@@ -313,17 +1020,11 @@ def session(r):
         if ns["state"] == "initialized":
             d.execute(
                 "INSERT INTO bindings VALUES (?,?,?)",
-                (
-                    sid,
-                    ns["generation"],
-                    json.dumps({
-                        **{k: ns[k] for k in ["team_id", "agent_id", "task_id"]},
-                        **({"task_selection_deferred": True}
-                           if ns.get("task_selection_deferred") else {}),
-                    }),
-                ),
+                (sid, ns["generation"], json.dumps(stored)),
             )
-    return context(sid) if ns["state"] == "initialized" else {"session": state(sid)}
+    if ns["state"] == "initialized":
+        return context(sid, verified=(stored, *checked))
+    return {"session": state(sid)}
 
 
 def parallel(jobs):
@@ -341,9 +1042,8 @@ def parallel(jobs):
     return out
 
 
-def context(sid):
-    b = binding(sid)
-    t, a, task = validate(b)
+def context(sid, verified=None):
+    b, t, a, task = verified if verified is not None else resolve(sid)
     assets = parallel(
         {
             "knowledge": lambda: api(
@@ -362,15 +1062,18 @@ def context(sid):
     assets["status_note"] = (
         "asset_status is metadata lifecycle, not Wiki ingestion status; use documents/pages for available content. Memory counts in agent-fixed are placeholders, not actual layer totals."
     )
+    project = team_teambition_project(b["team_id"])
     return {
         "session": state(sid),
         "user_id": C["user_id"],
         "team": t,
         "agent": a,
         "task": task,
+        "task_source": "teambition" if project else "native",
         "assets": assets,
         "own_memory_block_id": own_block(b),
         "source": "live native Panel APIs",
+        **({"teambition_project_id": project} if project else {}),
     }
 
 
@@ -390,37 +1093,79 @@ def memory(b, r):
     layer = r.get("layer", "L1")
     if layer not in ("L0", "L1", "L2", "L3"):
         raise ValueError("Invalid layer")
+    task_id = b.get("task_id")
     if r.get("query") and layer in ("L0", "L1"):
-        return api(
-            "chat-memory/search",
-            {
-                "block_id": block,
-                "layer": layer,
-                "query": r["query"][:2000],
-                "limit": min(10, max(1, int(r.get("limit", 5)))),
-            },
-        )
+        search = {
+            "block_id": block,
+            "layer": layer,
+            "query": r["query"][:2000],
+            "limit": min(10, max(1, int(r.get("limit", 5)))),
+        }
+        if task_id:
+            search["task_id"] = task_id
+        return api("chat-memory/search", search)
     body = {
         "block_id": block,
         "layer": layer,
         "limit": min(100, max(1, int(r.get("limit", 20)))),
         "offset": max(0, int(r.get("offset", 0))),
     }
+    if layer in ("L0", "L1") and task_id:
+        body["task_id"] = task_id
     if r.get("path"):
         body["path"] = r["path"]
+    if layer == "L3" and r.get("purpose") == "injection":
+        body["purpose"] = "injection"
     return api("chat-memory/layer", body)
 
 
-def recall(sid, query):
-    b = binding(sid)
+def injection_l3(result):
+    """Never promote a legacy/raw response into an automatic L3 injection."""
+    result = dict(result) if isinstance(result, dict) else {}
+    policy = result.get("injection")
+    if not isinstance(policy, dict):
+        policy = {"state": "legacy_unknown", "allowed": False, "revision": 0,
+                  "content_sha256": None, "reason": "injection_policy_missing"}
+    items = result.get("items", [])
+    content = (items[0]["body"].split("---\n## 🗺️ Scene Navigation (Scene Index)", 1)[0].strip()
+               if isinstance(items, list) and len(items) == 1 and isinstance(items[0], dict)
+               and isinstance(items[0].get("body"), str) else "")
+    valid = (
+        policy.get("state") == "allowed" and policy.get("allowed") is True
+        and type(policy.get("revision")) is int and policy["revision"] >= 0
+        and isinstance(policy.get("reason"), str)
+        and isinstance(policy.get("content_sha256"), str)
+        and re.fullmatch(r"[a-f0-9]{64}", policy["content_sha256"]) is not None
+        and isinstance(items, list) and len(items) == 1
+        and isinstance(items[0], dict) and isinstance(items[0].get("body"), str)
+        and bool(content)
+        and hashlib.sha256(content.encode("utf-8")).hexdigest() == policy["content_sha256"]
+    )
+    if policy.get("allowed") is True and not valid:
+        policy = {**policy, "state": "unavailable", "allowed": False,
+                  "reason": "injection_response_invalid"}
+    if valid:
+        items = [{**items[0], "body": content}]
+    return {**result, "items": items if valid else [], "injection": policy}
+
+
+def recall(sid, query, scope=None):
+    b = scope if scope is not None else binding(sid)
     out = parallel(
         {
             layer: lambda layer=layer: memory(
-                b, {"layer": layer, "query": query, "limit": 3}
+                b, {"layer": layer, "query": query, "limit": 3,
+                    **({"purpose": "injection"} if layer == "L3" else {})}
             )
             for layer in ("L0", "L1", "L2", "L3")
         }
     )
+    if "L3" in out:
+        out["L3"] = injection_l3(out["L3"])
+    else:
+        out["L3"] = {"items": [], "injection": {
+            "state": "unavailable", "allowed": False, "revision": 0,
+            "content_sha256": None, "reason": "injection_read_failed"}}
     # Retrieve a few relevant scene files; always expose the scene index in MCP.
     entries = out.get("L2", {}).get("items", [])
     terms = set(re.findall(r"[a-zA-Z0-9_-]+|[\u4e00-\u9fff]{2}", query.lower()))
@@ -504,7 +1249,7 @@ def save(r):
     def capture():
         x = api(
             "chat-memory/import",
-            {k: v for k, v in data.items() if k not in ("user_id", "task_id")},
+            {k: v for k, v in data.items() if k != "user_id"},
         )
         if x.get("accepted_count") != len(msgs):
             raise RuntimeError("Unexpected accepted count")
@@ -523,7 +1268,7 @@ def save(r):
         "skill_archive": archive,
         "target": b,
         "generation": generation,
-        "note": "L0 is Agent scoped; task_id is retained for Skill archives and adapter binding.",
+        "note": "L0 is Agent scoped and task-linked when a task is bound; task_id is retained for Skill archives and adapter binding.",
     }
 
 
@@ -563,7 +1308,7 @@ def register_child(r):
         raise ValueError(
             "Parent must initialize its team/Agent before spawning memory-enabled subagents"
         )
-    b = binding(parent)
+    b, t, a, task = resolve(parent)
     root = ps.get("root_session_id", parent)
     with db() as d:
         d.execute("BEGIN IMMEDIATE")
@@ -587,7 +1332,7 @@ def register_child(r):
                 time.time(),
             ),
         )
-    return context(child)
+    return context(child, verified=(b, t, a, task))
 
 
 def save_child(r):
@@ -639,8 +1384,9 @@ def run(r):
         s = state(sid)
         if s["state"] != "initialized":
             return {"session": s, "defaults": DEFAULT}
-        out = context(sid)
-        out["recall"] = recall(sid, r.get("query", ""))
+        verified = resolve(sid)
+        out = context(sid, verified=verified)
+        out["recall"] = recall(sid, r.get("query", ""), scope=verified[0])
         return out
     if action == "save_v2":
         if child_binding(sid):
@@ -648,7 +1394,6 @@ def run(r):
         return save(r)
     if action == "context":
         return context(sid)
-    b = binding(sid)
     if child_binding(sid) and (
         action in ("create_skill", "extract_skill")
         or (action == "task" and r.get("operation") not in ("list", "get"))
@@ -656,10 +1401,43 @@ def run(r):
         raise ValueError(
             "Subagent tools are read-only; ask the parent to confirm and apply mutations"
         )
+    team_project = None
+    routed = False
+    if action == "task":
+        from project_tasks import reject_local_teambition_reference, teambition_target
+
+        operation = r.get("operation")
+        raw = raw_binding(sid)
+        team_project = team_teambition_project(raw["team_id"])
+        routed = teambition_target(r, raw, team_project)
+        if operation != "get":
+            # A local write may not reference a Teambition task; TB targets are routed by execute().
+            reject_local_teambition_reference(r, raw, team_project)
+        # Panel re-authorizes get/trace/list itself; those reads must stay
+        # available when the Teambition integration is disabled. Local task
+        # commands never depend on the bound task's live state.
+        verify_task = routed and operation not in ("list", "get", "trace")
+    else:
+        verify_task = True
+    b, _team, _agent, task = resolve(sid, verify_task=verify_task)
+    if action == "task":
+        bound_task = (
+            task
+            if routed
+            and isinstance(task, dict)
+            and is_teambition_task(task.get("task_id"))
+            else None
+        )
+        if team_project is not None:
+            r = teambition_route_request(r, b, bound_task, team_project)
     if action == "memory":
         return memory(b, r)
     if action == "search":
-        return recall(sid, r["query"])
+        scope = binding(sid)
+        out = recall(sid, r["query"], scope=scope)
+        if scope.get("task_id"):
+            out = {**out, "task_id": scope["task_id"]}
+        return out
     if action == "knowledge":
         op = r["operation"]
         key = r["knowledge_id"]
@@ -736,7 +1514,16 @@ def run(r):
     if action == "task":
         from project_tasks import execute
 
-        return execute(r, b, api, once)
+        return execute(
+            r,
+            b,
+            api,
+            once,
+            bound_task=bound_task,
+            external_issue=teambition_issue,
+            external_trace=teambition_trace,
+            team_project=team_project,
+        )
     if action == "extract_skill":
         with db() as d:
             rows = d.execute(

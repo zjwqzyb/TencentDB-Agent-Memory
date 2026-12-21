@@ -29,6 +29,7 @@ import type { ISkillStore, SkillSearchResult } from "./skill-store.interface.js"
 import { SkillVersioning } from "./skill-versioning.js";
 import { randomBase62 } from "../../utils/short-id.js";
 import { strToU8, zipSync } from "fflate";
+import { runtimeSkillMetadata, skillWriteMetadata } from "./skill-provenance.js";
 import {
   SkillPermissionError,
   assertOwner,
@@ -140,12 +141,16 @@ export interface CreateInput extends IdFields {
   content: string;
   resources?: SkillResourcePayload[];
   metadata?: Record<string, unknown>;
+  [runtimeSkillMetadata]?: Record<string, unknown>;
 }
 
 export interface UpdateInput extends IdFields {
   skill_id: string;
   expected_version: number;
   content: string;
+  /** Internal generation lineage; public schemas do not expose this field. */
+  metadata?: Record<string, unknown>;
+  [runtimeSkillMetadata]?: Record<string, unknown>;
 }
 
 export interface PatchInput extends IdFields {
@@ -154,6 +159,8 @@ export interface PatchInput extends IdFields {
   old_string: string;
   new_string: string;
   replace_all?: boolean;
+  metadata?: Record<string, unknown>;
+  [runtimeSkillMetadata]?: Record<string, unknown>;
 }
 
 export interface DeleteInput extends IdFields {
@@ -302,7 +309,7 @@ export class SkillCore {
           name: input.name,
           description: file.frontmatter.description,
           resourcesToWrite: input.resources,
-          metadata_json: input.metadata ? JSON.stringify(input.metadata) : undefined,
+          metadata_json: JSON.stringify(skillWriteMetadata(input, input.content)),
         },
       );
     } catch (e) {
@@ -325,6 +332,7 @@ export class SkillCore {
         content: input.content,
         name: head.name,
         description: file.frontmatter.description,
+        metadata_json: JSON.stringify(skillWriteMetadata(input, input.content, head.metadata_json)),
       });
       void this.versioning.cleanupExpiredVersionsForSkill(
         head.skill_id, this.versionTtlSeconds, this.maxNonHeadVersions,
@@ -364,6 +372,7 @@ export class SkillCore {
         content: newContent,
         name: head.name,
         description: file.frontmatter.description,
+        metadata_json: JSON.stringify(skillWriteMetadata(input, newContent, head.metadata_json)),
       });
       void this.versioning.cleanupExpiredVersionsForSkill(
         head.skill_id, this.versionTtlSeconds, this.maxNonHeadVersions,

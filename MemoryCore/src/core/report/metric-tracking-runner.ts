@@ -177,6 +177,7 @@ export function estimateCreditFromChars(
  *   - 不改变 run() 的签名和返回值
  */
 export class MetricTrackingRunner implements LLMRunner {
+  get supportsToolOverrides(): boolean { return this.inner.supportsToolOverrides === true; }
   private readonly inner: LLMRunner;
   private readonly getInstanceId: () => string | undefined;
   private readonly multiplier: number;

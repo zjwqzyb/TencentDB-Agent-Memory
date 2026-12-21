@@ -20,6 +20,7 @@ import { IdempotentNoOpError, SkillStoreError } from "./skill-store.interface.js
 import { SkillResourceStore, SkillResourceError, type SkillResourcePayload } from "./skill-resource-store.js";
 import type { StorageAdapter } from "../storage/adapter.js";
 import type { SkillManifestEntry, Skill } from "./types.js";
+import { normalizeMemoryMetadata } from "../provenance/contract.js";
 
 function computeContentHash(content: string): string {
   return createHash("md5").update(content, "utf-8").digest("hex");
@@ -159,7 +160,7 @@ export class SkillVersioning {
         manifest,
         storage_dir: storageDir,
         owner_agent_id: ownerAgentId,
-        metadata_json: mut.metadata_json,
+        metadata_json: JSON.stringify(normalizeMemoryMetadata(mut.metadata_json, mut.content)),
       });
     } catch (e) {
       await this.cleanupVersionDir(storageDir).catch(() => { /* ignore */ });
@@ -288,7 +289,7 @@ export class SkillVersioning {
         manifest,
         storage_dir: newStorageDir,
         owner_agent_id: head.owner_agent_id,
-        metadata_json: mut.metadata_json ?? head.metadata_json,
+        metadata_json: JSON.stringify(normalizeMemoryMetadata(mut.metadata_json ?? head.metadata_json, mut.content)),
       });
       this.onSkillVdbChanged?.(1);
       return row;

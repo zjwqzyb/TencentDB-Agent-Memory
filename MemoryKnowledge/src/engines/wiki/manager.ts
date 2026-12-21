@@ -9,10 +9,12 @@
  * 图谱小，查询时从 graph_edge 临时构建内存 graphology 实例做多跳 BFS（复用现有算法）。
  */
 
-import { existsSync, readFileSync, readdirSync, statSync, writeFileSync, mkdirSync } from "fs";
+import { existsSync, readFileSync, readdirSync, lstatSync, writeFileSync, mkdirSync } from "fs";
 import { join, basename, relative } from "path";
 import Graph from "graphology";
 import type DatabaseType from "better-sqlite3";
+import { projectWikiRead } from "./ingest-v2/provenance.js";
+import { resolveWikiContentPath } from "./ingest-v2/safe-path.js";
 import pLimit, { type LimitFunction } from "p-limit";
 import type {
   WikiPage,
@@ -44,6 +46,7 @@ import { withSpan } from "../../telemetry.js";
 import { getIngestConcurrency } from "../../config.js";
 import { slugify } from "./ingest-v2/slug.js";
 import { DEFAULT_SCHEMA, DEFAULT_PURPOSE } from "./ingest-v2/template.js";
+import type { WikiCandidateStore } from "./ingest-v2/candidate-publication.js";
 
 const log = createLogger("wiki-mgr");
 
@@ -150,6 +153,9 @@ export function createThrottledProgressFn(
 export interface IngestExecOptions {
   onProgress?: ProgressFn;
   globalLlmLimit?: LimitFunction;
+  /** Automatic imports may inject a draft-only candidate sink. */
+  candidateStore?: Pick<WikiCandidateStore, "stage">;
+  candidateContext?: { wiki_id: string; team_id: string; actor_id: string };
 }
 
 export interface WikiSourceManager {
@@ -578,6 +584,7 @@ export async function runIngestIncremental(
   llmConfig: any,
   onProgress?: ProgressFn,
   globalLlmLimit?: LimitFunction,
+  candidateOptions?: { candidateStore?: Pick<WikiCandidateStore, "stage">; candidateContext?: { wiki_id: string; team_id: string; actor_id: string } },
 ): Promise<IngestOutcome> {
   const { extractSource, commitCandidates, scanExistingPages } = await import("./ingest-v2/index.js");
   const report = createThrottledProgressFn(onProgress);
@@ -726,6 +733,8 @@ export async function runIngestIncremental(
   const { written, mergeErrors } = await commitCandidates(projectPath, allCandidates, llm, {
     globalLlmLimit,
     skipLog: allCandidates.length === 0,
+    candidateStore: candidateOptions?.candidateStore,
+    candidateContext: candidateOptions?.candidateContext,
   });
 
   if (mergeErrors.length > 0) {
@@ -795,10 +804,12 @@ export async function runIngestIncremental(
 }
 
 function findMdFiles(dir: string): string[] {
+  if (lstatSync(dir).isSymbolicLink()) return [];
   const files: string[] = [];
   for (const entry of readdirSync(dir)) {
     const full = join(dir, entry);
-    if (statSync(full).isDirectory()) files.push(...findMdFiles(full));
+    if (lstatSync(full).isSymbolicLink()) continue;
+    if (lstatSync(full).isDirectory()) files.push(...findMdFiles(full));
     else if (entry.endsWith(".md") || entry.endsWith(".txt")) files.push(full);
   }
   return files;
@@ -830,6 +841,7 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
   function scanWikiDir(projectPath: string): WikiPage[] {
     const wikiDir = join(projectPath, "wiki");
     if (!existsSync(wikiDir)) throw new Error(`wiki/ not found: ${wikiDir}`);
+    if (lstatSync(wikiDir).isSymbolicLink()) throw new Error("Wiki directory symlink not allowed");
     const pages: WikiPage[] = [];
     scanRecursive(wikiDir, wikiDir, pages);
     return pages;
@@ -838,7 +850,8 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
   function scanRecursive(baseDir: string, dir: string, pages: WikiPage[]) {
     for (const entry of readdirSync(dir)) {
       const full = join(dir, entry);
-      const stat = statSync(full);
+      const stat = lstatSync(full);
+      if (stat.isSymbolicLink()) continue;
       if (stat.isDirectory()) { if (entry !== "media") scanRecursive(baseDir, full, pages); }
       else if (entry.endsWith(".md")) {
         try {
@@ -1012,6 +1025,7 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
         llmConfig,
         opts?.onProgress,
         opts?.globalLlmLimit,
+        { candidateStore: opts?.candidateStore, candidateContext: opts?.candidateContext },
       );
     });
 
@@ -1087,11 +1101,10 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
 
       // 支持 raw/ 前缀：直接从项目根读取
       if (relPath.startsWith("raw/")) {
-        const fullPath = join(state.path, relPath);
-        if (!fullPath.startsWith(join(state.path, "raw"))) return null; // 防路径穿越
-        try { return readFileSync(fullPath, "utf-8"); } catch {}
-        if (!relPath.endsWith(".md")) {
-          try { return readFileSync(fullPath + ".md", "utf-8"); } catch {}
+        for (const candidate of relPath.endsWith(".md") ? [relPath] : [relPath, relPath + ".md"]) {
+          const fullPath = resolveWikiContentPath(state.path, candidate);
+          if (!fullPath) continue;
+          try { return readFileSync(fullPath, "utf-8"); } catch {}
         }
         return null;
       }
@@ -1101,13 +1114,10 @@ export function createWikiSourceManager(dataDir: string): WikiSourceManager {
       //   "concepts/l0-录入.md"      → 去掉 wiki/ 前缀
       //   "concepts/l0-录入"         → id 格式（不带 .md）
       const cleanPath = relPath.replace(/^wiki\//, "");
-      const base = join(state.path, "wiki");
-      let fullPath = join(base, cleanPath);
-      if (!fullPath.startsWith(base)) return null;
-      // 先直接尝试，再补 .md
-      try { return readFileSync(fullPath, "utf-8"); } catch {}
-      if (!cleanPath.endsWith(".md")) {
-        try { return readFileSync(fullPath + ".md", "utf-8"); } catch {}
+      for (const candidate of cleanPath.endsWith(".md") ? [cleanPath] : [cleanPath, cleanPath + ".md"]) {
+        const fullPath = resolveWikiContentPath(state.path, `wiki/${candidate}`);
+        if (!fullPath) continue;
+        try { return projectWikiRead(state.path, relative(state.path, fullPath).replace(/\\/g, "/"), readFileSync(fullPath, "utf-8")); } catch {}
       }
       return null;
     },

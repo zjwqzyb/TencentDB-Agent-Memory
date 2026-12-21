@@ -355,9 +355,12 @@ export interface SearchSkillsOptions {
 
 /** 抽取接口的结构化对话消息。对齐 interface.yaml §SkillImportMessage。 */
 export interface ExtractMessage {
-  role: "user" | "assistant" | "tool_call" | "tool_result";
+  role: "user" | "assistant" | "tool_call" | "tool_result" | "unknown";
   content: string;
   timestamp?: string;
+  id?: string;
+  event_time?: string | null;
+  recorded_at?: string | null;
 }
 
 /**

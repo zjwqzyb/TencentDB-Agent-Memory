@@ -7,6 +7,7 @@
  */
 
 import type { RecallResult } from "./hooks/recall.js";
+import { historicalContext, validateL3Injection } from "./history-context.js";
 
 interface L1Item {
   id: string;
@@ -43,48 +44,20 @@ const MEMORY_TOOLS_GUIDE = `<memory-tools-guide>
 function formatL1Memories(items: L1Item[]): string | undefined {
   if (items.length === 0) return undefined;
 
-  const lines: string[] = [
-    "<relevant-memories>",
-    "",
-  ];
-
-  for (const item of items) {
-    const typeTag = item.type ? `[${item.type}]` : "";
-    lines.push(`- ${typeTag} ${item.content}`);
-  }
-
-  lines.push("");
-  lines.push("</relevant-memories>");
-
-  return lines.join("\n");
+  return historicalContext({ L1: items });
 }
 
 /**
  * Format stable system context: Persona + Scene Navigation + Tools Guide.
  */
 function formatSystemContext(
-  persona: string | null,
+  persona: unknown,
   scenes: SceneEntry[],
 ): string | undefined {
-  const parts: string[] = [];
-
-  // Persona (L3)
-  if (persona) {
-    parts.push("<user-persona>");
-    parts.push(persona);
-    parts.push("</user-persona>");
-  }
-
-  // Scene Navigation (L2 index) — only if not already in persona
-  if (scenes.length > 0 && (!persona || !persona.includes("Scene Navigation"))) {
-    parts.push("");
-    parts.push("## 🗺️ Scene Navigation");
-    parts.push("*以下是当前场景记忆索引，可使用 tdai_read_file 读取详细内容。*");
-    parts.push("");
-    for (const scene of scenes) {
-      parts.push(`- \`${scene.path}\``);
-    }
-  }
+  const parts: string[] = [historicalContext({
+    L3: validateL3Injection(persona),
+    L2_navigation: scenes,
+  })];
 
   // Tools guide (always append)
   parts.push("");
@@ -99,7 +72,7 @@ function formatSystemContext(
  */
 export function formatRecallResult(
   l1Items: L1Item[],
-  persona: string | null,
+  persona: unknown,
   scenes: SceneEntry[],
 ): RecallResult {
   return {

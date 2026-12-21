@@ -1471,6 +1471,15 @@ export class SqliteMetadataStore implements IMetadataStore {
     return this.getAssetById(assetId);
   }
 
+  compareAndSwapAssetMetadata(expected: Pick<AssetEntity, "asset_id" | "metadata_json" | "updated_at" | "status" | "visibility">, metadata: string, patch: Partial<AssetEntity> = {}): AssetEntity | null {
+    return this.withImmediateTx(() => {
+      const current = this.getAssetById(expected.asset_id);
+      if (!current || current.metadata_json !== expected.metadata_json || current.updated_at !== expected.updated_at
+        || current.status !== expected.status || current.visibility !== expected.visibility) return null;
+      return this.updateAsset(expected.asset_id, { ...patch, metadata_json: metadata });
+    });
+  }
+
   deleteAssets(assetIds: string[]): BatchDeleteResult {
     // 物理删除 meta_assets，并级联清理绑定与 ACL。
     // 已不存在视为幂等成功（Skill 钩子/handler 双通道会二次调用）。

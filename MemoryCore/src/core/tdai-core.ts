@@ -29,6 +29,8 @@ import type {
   MemorySearchParams,
   ConversationSearchParams,
 } from "./types.js";
+import { join } from "node:path";
+import { modelGenerationRef } from "./provenance/contract.js";
 import type { MemoryTdaiConfig } from "../config.js";
 import type { IMemoryStore } from "./store/types.js";
 import type { EmbeddingService } from "./store/embedding.js";
@@ -76,6 +78,7 @@ import {
   resolveSkillConfig,
   SKILL_REVIEW_PROMPT,
   SKILL_REVIEW_PROMPT_STRICT,
+  SkillCandidateStore,
 } from "./skill/index.js";
 // Skill async-extract 现在完全走 conversation-add 侧的 agent 队列 + Worker
 // (SkillTriggerService.archive → agent 队列 → SkillConversationExtractWorker),
@@ -207,6 +210,7 @@ export class TdaiCore {
   // gated on cfg.skill?.enabled and resolveSkillConfig's degradation matrix.
   private skillCore?: SkillCore;
   private skillExtractor?: SkillExtractor;
+  private skillCandidateStore?: SkillCandidateStore;
   private resolvedSkillConfig?: ResolvedSkillConfig;
   /**
    * 可选：skill 生命周期钩子，用来把 create/access/archive 同步到上层 asset 注册表。
@@ -451,6 +455,7 @@ export class TdaiCore {
       messages: turn.messages,
       sessionKey: turn.sessionKey,
       sessionId: turn.sessionId,
+      teamId: turn.teamId, userId: turn.userId, agentId: turn.agentId, taskId: turn.taskId,
       cfg: this.cfg,
       pluginDataDir: this.dataDir,
       logger: this.logger,
@@ -582,6 +587,11 @@ export class TdaiCore {
   /** Skill review-agent extractor (may be undefined when extraction.enabled=false or no LLM). */
   getSkillExtractor(): SkillExtractor | undefined {
     return this.skillExtractor;
+  }
+
+  /** Draft Skill candidates, kept separate from the formal Skill store. */
+  getSkillCandidateStore(): SkillCandidateStore | undefined {
+    return this.skillCandidateStore;
   }
 
   /** The resolved skill config (with degradation matrix). undefined → skill not constructed. */
@@ -833,6 +843,7 @@ export class TdaiCore {
       const { runner, snapshot } = await buildJobRunner("l1", false);
       this.logJobOutcome("l1", snapshot, "started");
       const l1Runner = createL1Runner({
+        generation: modelGenerationRef(snapshot),
         pluginDataDir: this.dataDir,
         cfg: this.cfg,
         openclawConfig,
@@ -861,6 +872,7 @@ export class TdaiCore {
       const { runner, snapshot } = await buildJobRunner("l2", true);
       this.logJobOutcome("l2", snapshot, "started");
       const l2Runner = createL2Runner({
+        generation: modelGenerationRef(snapshot),
         pluginDataDir: this.dataDir,
         cfg: this.cfg,
         openclawConfig,
@@ -885,6 +897,7 @@ export class TdaiCore {
       const { runner, snapshot } = await buildJobRunner("l3", true);
       this.logJobOutcome("l3", snapshot, "started");
       const l3Runner = createL3Runner({
+        generation: modelGenerationRef(snapshot),
         pluginDataDir: this.dataDir,
         cfg: this.cfg,
         openclawConfig,
@@ -1071,6 +1084,9 @@ export class TdaiCore {
         // only affects the next job, and paused/invalid state fails closed.
         this.skillExtractor = new SkillExtractor({
           core: this.skillCore,
+          candidateStore: this.skillCandidateStore ??= new SkillCandidateStore({
+            storage_path: join(this.dataDir, "skill", "candidates.json"),
+          }),
           // Read the instance id at job start so a later setInstanceId() is honored.
           runnerProvider: async () => this.buildSkillRunnerForInstance(this.instanceId ?? "default"),
           systemPrompt: SKILL_REVIEW_PROMPT,
@@ -1248,6 +1264,7 @@ export class TdaiCore {
     this.logJobOutcome("l1", snapshot, "started");
 
     const runner = createL1Runner({
+      generation: modelGenerationRef(snapshot),
       pluginDataDir: this.dataDir,
       cfg: this.cfg,
       openclawConfig,
@@ -1310,6 +1327,7 @@ export class TdaiCore {
     this.logJobOutcome("l2", snapshot, "started");
 
     const runner = createL2Runner({
+      generation: modelGenerationRef(snapshot),
       pluginDataDir: this.dataDir,
       cfg: this.cfg,
       openclawConfig,
@@ -1366,6 +1384,7 @@ export class TdaiCore {
     this.logJobOutcome("l3", snapshot, "started");
 
     const runner = createL3Runner({
+      generation: modelGenerationRef(snapshot),
       pluginDataDir: this.dataDir,
       cfg: this.cfg,
       openclawConfig,

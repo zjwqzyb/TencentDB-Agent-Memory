@@ -19,6 +19,10 @@
 export interface ConversationMessage {
   role: string;
   content: string;
+  id?: string;
+  timestamp?: string;
+  event_time?: string | null;
+  recorded_at?: string | null;
 }
 
 /** 抽取结果中单个 skill 候选的形状。 */

@@ -18,6 +18,9 @@
 
 import { tool, jsonSchema } from "ai";
 import { SkillCoreError, type SkillCore } from "./skill-core.js";
+import { deriveProvenance, legacyProvenance, normalizeMemoryMetadata, readProvenance, type EvidenceEnvelope, type GenerationRef } from "../provenance/contract.js";
+import { runtimeSkillMetadata } from "./skill-provenance.js";
+import { stageSkillCandidateWithRetry, type SkillCandidateStore } from "./skill-candidate-store.js";
 
 export type ExtractedAction =
   | "create"
@@ -27,6 +30,8 @@ export type ExtractedAction =
 
 export interface ExtractedSkillCandidate {
   action: ExtractedAction;
+  candidate_id?: string;
+  status?: "draft" | "validated" | "published" | "withdrawn";
   name: string;
   skill_id?: string;
   version?: number;
@@ -42,6 +47,12 @@ export interface CreateSkillToolsOptions {
   task_id?: string;
   auditSink: ExtractedSkillCandidate[];
   logger?: { info(msg: string): void; warn(msg: string): void; error(msg: string): void };
+  /** Caller-validated evidence, never an LLM tool parameter. */
+  evidence?: EvidenceEnvelope[];
+  generation?: Partial<GenerationRef>;
+  /** Automatic extraction stages writes here; manual callers omit this. */
+  candidateStore?: Pick<SkillCandidateStore, "stage">;
+  session_id?: string;
 }
 
 function jsonError(e: unknown): string {
@@ -52,13 +63,39 @@ function jsonError(e: unknown): string {
 }
 
 export function createSkillTools(opts: CreateSkillToolsOptions) {
-  const { core, user_id, team_id, agent_id, task_id, auditSink, logger } = opts;
+  const { core, user_id, team_id, agent_id, task_id, auditSink, logger, candidateStore, session_id } = opts;
   // Read 路径：不带 task_id — audit 字段不参与检索。skill-core.ts:list/search
   // 内部已经再兜底 undefine 掉 task_id, 但工具层依然显式区分以让意图清晰、
   // 并防止未来 core 侧回退时又把 bug 引回来。
   // Write 路径：带 task_id 落审计列 (记 skill 首次落库时的对话上下文)。
   const readIds = { user_id, team_id, agent_id };
   const writeIds = { user_id, team_id, agent_id, task_id };
+  function checkedEvidence(inputs: EvidenceEnvelope[]): EvidenceEnvelope[] {
+    return inputs.map((input) => {
+      const evidence = readProvenance({ provenance: input });
+      for (const scope of [evidence.scope, ...evidence.source_refs.map((ref) => ref.scope)]) {
+        if ((scope.team_id && scope.team_id !== team_id) || (scope.agent_id && scope.agent_id !== agent_id)
+          || (scope.user_id && scope.user_id !== user_id)) throw new Error("SKILL_EVIDENCE_SCOPE_MISMATCH");
+      }
+      return evidence;
+    });
+  }
+  async function generatedMetadata(content: string, skillId?: string): Promise<Record<string, unknown>> {
+    const existing = skillId ? await core.get({ ...readIds, skill_id: skillId }) : undefined;
+    const metadata = existing ? normalizeMemoryMetadata(existing.metadata_json, existing.content) : {};
+    return {
+      ...metadata,
+      provenance: deriveProvenance({
+        content,
+        inputs: [...checkedEvidence(opts.evidence?.length ? opts.evidence : [legacyProvenance("missing_archive_message_identity")]),
+          ...checkedEvidence(existing ? [readProvenance(metadata, existing.content)] : [])],
+        generation: opts.generation,
+      }),
+    };
+  }
+  function stage(input: Parameters<SkillCandidateStore["stage"]>[0]) {
+    return candidateStore ? stageSkillCandidateWithRetry(candidateStore, input) : undefined;
+  }
 
   return {
     skill_list: tool({
@@ -131,7 +168,12 @@ export function createSkillTools(opts: CreateSkillToolsOptions) {
       }),
       execute: async ({ name, content }) => {
         try {
-          const r = await core.create({ ...writeIds, name, content });
+          const staged = stage({ team_id, user_id, agent_id, task_id, session_id, action: "create", name, content, evidence: checkedEvidence(opts.evidence ?? []) });
+          if (staged) {
+            auditSink.push({ action: "create", candidate_id: staged.candidate_id, status: staged.status, name, skill_id: staged.skill_id ?? undefined, version: staged.version ?? undefined });
+            return JSON.stringify({ ok: true, candidate_id: staged.candidate_id, status: staged.status, name });
+          }
+          const r = await core.create({ ...writeIds, name, content, [runtimeSkillMetadata]: await generatedMetadata(content) });
           auditSink.push({ action: "create", name, skill_id: r.skill_id, version: r.version, description: r.description });
           logger?.info(`[skill-tools] created ${r.skill_id}`);
           return JSON.stringify({ ok: true, skill_id: r.skill_id, version: r.version });
@@ -152,7 +194,13 @@ export function createSkillTools(opts: CreateSkillToolsOptions) {
       }),
       execute: async ({ skill_id, content, expected_version }) => {
         try {
-          const r = await core.update({ ...writeIds, skill_id, content, expected_version });
+          const current = await core.get({ ...readIds, skill_id });
+          const staged = stage({ team_id, user_id, agent_id, task_id, session_id, action: "update", name: current.name, skill_id, version: expected_version, content, evidence: checkedEvidence(opts.evidence ?? []), payload: { expected_version } });
+          if (staged) {
+            auditSink.push({ action: "update", candidate_id: staged.candidate_id, status: staged.status, name: current.name, skill_id, version: expected_version });
+            return JSON.stringify({ ok: true, candidate_id: staged.candidate_id, status: staged.status, version: expected_version });
+          }
+          const r = await core.update({ ...writeIds, skill_id, content, expected_version, [runtimeSkillMetadata]: await generatedMetadata(content, skill_id) });
           auditSink.push({ action: "update", name: r.name, skill_id, version: r.version });
           return JSON.stringify({ ok: true, version: r.version });
         } catch (e) { return jsonError(e); }
@@ -177,7 +225,15 @@ export function createSkillTools(opts: CreateSkillToolsOptions) {
       }),
       execute: async ({ skill_id, old_string, new_string, replace_all, expected_version }) => {
         try {
-          const r = await core.patch({ ...writeIds, skill_id, old_string, new_string, replace_all, expected_version });
+          const previous = await core.get({ ...readIds, skill_id });
+          const content = replace_all ? previous.content.split(old_string).join(new_string)
+            : previous.content.replace(old_string, new_string);
+          const staged = stage({ team_id, user_id, agent_id, task_id, session_id, action: "patch", name: previous.name, skill_id, version: expected_version, content, evidence: checkedEvidence(opts.evidence ?? []), payload: { old_string, new_string, replace_all, expected_version } });
+          if (staged) {
+            auditSink.push({ action: "patch", candidate_id: staged.candidate_id, status: staged.status, name: previous.name, skill_id, version: expected_version });
+            return JSON.stringify({ ok: true, candidate_id: staged.candidate_id, status: staged.status, version: expected_version });
+          }
+          const r = await core.patch({ ...writeIds, skill_id, old_string, new_string, replace_all, expected_version, [runtimeSkillMetadata]: await generatedMetadata(content, skill_id) });
           auditSink.push({ action: "patch", name: r.name, skill_id, version: r.version });
           return JSON.stringify({ ok: true, version: r.version });
         } catch (e) { return jsonError(e); }
@@ -205,6 +261,12 @@ export function createSkillTools(opts: CreateSkillToolsOptions) {
       }),
       execute: async ({ skill_id, path, content, encoding, mime_type, is_executable, expected_version }) => {
         try {
+          const current = await core.get({ ...readIds, skill_id });
+          const staged = stage({ team_id, user_id, agent_id, task_id, session_id, action: "files_write", name: current.name, skill_id, version: expected_version, evidence: checkedEvidence(opts.evidence ?? []), payload: { path, content, encoding: encoding ?? "utf-8", mime_type, is_executable, expected_version } });
+          if (staged) {
+            auditSink.push({ action: "files_write", candidate_id: staged.candidate_id, status: staged.status, name: current.name, skill_id, version: expected_version });
+            return JSON.stringify({ ok: true, candidate_id: staged.candidate_id, status: staged.status, version: expected_version });
+          }
           const r = await core.writeFiles({
             ...writeIds, skill_id, expected_version,
             files: [{ path, content, encoding: encoding ?? "utf-8", mime_type, is_executable }],

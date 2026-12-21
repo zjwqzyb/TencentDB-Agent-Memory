@@ -1,0 +1,236 @@
+.ta-panel {
+  font-size: 13px;
+  color: var(--tea-color-text-primary);
+  background: var(--tea-color-bg-container-default);
+  padding: 8px 0; /* align with '任务描述' heading/content */
+}
+
+/* No redundant header card: plain heading row matching section headings */
+.ta-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.ta-title {
+  font-weight: 600;
+  margin-right: auto;
+  font-size: 14px; /* matches section heading size */
+  color: var(--tea-color-text-primary);
+}
+
+.ta-btn {
+  display: inline-block;
+  padding: 2px 8px;
+  line-height: 1.5;
+  font-size: 13px; /* removed overly dense 12px mini text */
+  border: 1px solid var(--tea-color-border-primary-default);
+  border-radius: 4px; /* shared 4px radius */
+  background: transparent;
+  color: var(--tea-color-text-primary);
+  cursor: pointer;
+  white-space: nowrap;
+  text-decoration: none;
+}
+.ta-btn:hover {
+  color: var(--tea-color-text-brand-default);
+  border-color: var(--tea-color-text-brand-default);
+}
+.ta-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+.ta-btn:focus-visible,
+.ta-name a:focus-visible,
+.ta-thumb-btn:focus-visible,
+.ta-lightbox-close:focus-visible {
+  outline: 2px solid var(--tea-color-text-brand-default);
+  outline-offset: 2px;
+}
+
+.ta-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.ta-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--tea-color-border-primary-default); /* restrained */
+}
+.ta-row:last-child {
+  border-bottom: none;
+}
+
+/* Inline thumbnail: functional hit area, reads like part of the link */
+.ta-thumb-btn {
+  padding: 0;
+  border: none;
+  background: none;
+  cursor: zoom-in;
+  line-height: 0;
+  border-radius: 4px;
+  flex-shrink: 0;
+}
+.ta-thumb {
+  width: 40px;
+  height: 40px;
+  object-fit: cover;
+  border-radius: 4px;
+  display: block;
+  border: 1px solid var(--tea-color-border-primary-default);
+}
+
+.ta-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+.ta-name {
+  word-break: break-all;
+  overflow-wrap: anywhere; /* filenames wrap */
+  font-size: 13px; /* aligns with table text */
+}
+/* Filename "button" reads like a link */
+.ta-name a,
+.ta-name button {
+  color: var(--tea-color-text-brand-default);
+  text-decoration: none;
+  background: none;
+  border: none;
+  padding: 0;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.ta-name a:hover,
+.ta-name button:hover {
+  text-decoration: underline;
+}
+.ta-meta {
+  font-size: 12px;
+  color: var(--tea-color-text-secondary);
+}
+
+.ta-hint,
+.ta-error {
+  padding: 4px 0;
+  font-size: 13px;
+}
+.ta-hint {
+  color: var(--tea-color-text-secondary);
+}
+.ta-error {
+  color: var(--tea-color-text-error, #b12828);
+} /* token-safe error tone */
+
+.ta-lightbox {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.7);
+  z-index: 100;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-direction: column;
+  gap: 8px;
+}
+.ta-lightbox-img {
+  max-width: 90vw;
+  max-height: 85vh;
+  border-radius: 4px;
+}
+.ta-lightbox-close {
+  background: var(--tea-color-bg-container-default);
+  color: var(--tea-color-text-primary);
+  border: 1px solid var(--tea-color-border-primary-default);
+}
+
+.ta-dialog {
+  width: min(980px, 92vw);
+  max-height: 88vh;
+  margin: auto !important; /* tailwind reset margins — centers dialog */
+  padding: 0;
+  border: 1px solid var(--tea-color-border-primary-default);
+  border-radius: 4px;
+  background: var(--tea-color-bg-container-default);
+  color: var(--tea-color-text-primary);
+  overflow: auto;
+}
+.ta-dialog::backdrop {
+  background: rgba(0, 0, 0, 0.4);
+}
+.ta-dialog-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--tea-color-border-primary-default);
+  position: sticky;
+  top: 0;
+  background: var(--tea-color-bg-container-default);
+  z-index: 1;
+}
+.ta-dialog-head .ta-name {
+  margin-right: auto;
+  min-width: 0; /* headline fits, truncates gracefully */
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Responsive preview / canvas inside dialog */
+.ta-dialog img,
+.ta-dialog canvas,
+.ta-dialog video,
+.ta-dialog iframe,
+.ta-dialog pre {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  box-sizing: border-box;
+}
+.ta-dialog canvas {
+  width: 100%;
+}
+.ta-dialog pre {
+  overflow: auto;
+  margin: 0;
+  padding: 12px;
+  font-size: 13px;
+}
+
+/* Small screens */
+@media (max-width: 640px) {
+  .ta-head {
+    flex-wrap: wrap;
+  }
+  .ta-btn {
+    font-size: 13px;
+  }
+  .ta-thumb {
+    width: 32px;
+    height: 32px;
+  }
+  .ta-dialog {
+    width: 94vw;
+    max-height: 85vh;
+  }
+  .ta-lightbox-img {
+    max-width: 96vw;
+    max-height: 80vh;
+  }
+}
+
+/* Dark / light compatibility: explicit token-driven surfaces */
+@media (prefers-color-scheme: dark) {
+  .ta-dialog {
+    background: var(--tea-color-bg-container-default);
+  }
+}

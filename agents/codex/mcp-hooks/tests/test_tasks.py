@@ -179,6 +179,18 @@ class TaskOperationsTests(unittest.TestCase):
         )
         self.assertEqual(self.mutations, 1)
 
+    def test_local_comment_with_images_is_still_rejected_before_any_call(self):
+        with self.assertRaisesRegex(
+            ValueError, "images are supported only for create and update"
+        ):
+            self.call(
+                "comment",
+                expected_revision=1,
+                body="with picture",
+                images=[{"name": "a.png", "data_base64": "iVBORw0KGgo="}],
+            )
+        self.assertEqual(self.calls, [])
+
     def test_get_explicit_task_or_default_bound_task_and_no_numeric_issue_number(self):
         self.assertEqual(self.call("get")["task_id"], "task-existing")
         self.assertEqual(
@@ -306,7 +318,11 @@ class TaskOperationsTests(unittest.TestCase):
         self.assertEqual(len(self.calls), count)
 
     def test_child_may_get_but_cannot_comment_or_update(self):
-        with patch.object(rt, "binding", return_value=self.binding), patch.object(
+        # run() resolves the validated binding once; stub that entry point, not binding().
+        validated = (self.binding, None, None, None)
+        with patch.object(rt, "resolve", return_value=validated), patch.object(
+            rt, "raw_binding", return_value=self.binding
+        ), patch.object(
             rt, "child_binding", return_value={"parent": "parent"}
         ), patch.object(rt, "api", self.api):
             self.assertEqual(
@@ -325,7 +341,19 @@ class TaskOperationsTests(unittest.TestCase):
 class CommandTests(unittest.TestCase):
     def test_catalog_covers_cli_actions_and_new_workflows(self):
         actions = {action for _, action, _ in COMMANDS}
-        self.assertEqual(actions, {"list", "get", "create", "update", "comment"})
+        self.assertEqual(
+            actions,
+            {
+                "list",
+                "get",
+                "create",
+                "update",
+                "comment",
+                "claim",
+                "complete",
+                "dependency",
+            },
+        )
         text = instruction()
         for command, _, _ in COMMANDS:
             self.assertIn(command, text)
@@ -334,6 +362,10 @@ class CommandTests(unittest.TestCase):
             "revision=0",
             "request_id",
             "不自动",
+            "TB_WRITE_INDETERMINATE",
+            "writeback.state=applied",
+            "prepare",
+            "trace",
             "parent_id",
             "blocked_by",
             "evidence",
@@ -385,6 +417,22 @@ class PanelErrorTests(unittest.TestCase):
             with self.assertRaises(self.api.PanelError) as raised:
                 self.api.api("meta/issue/update", {})
         self.assertTrue(raised.exception.definite_rejection)
+
+    def test_only_teambition_issue_requests_with_images_wait_60_seconds(self):
+        image = {"name": "a.png", "data_base64": "iVBORw0KGgo="}
+        expectations = [
+            ("teambition/issue", {"operation": "comment", "images": [image]}, 60),
+            ("teambition/issue", {"operation": "comment", "images": []}, 12),
+            ("teambition/issue", {"operation": "update", "description": "x"}, 12),
+            ("meta/issue/update", {"images": [image]}, 12),
+            ("knowledge/code-graph/query", {"query": "x"}, 50),
+        ]
+        with patch.object(
+            self.api, "panel_request", return_value={"code": 0, "data": {}}
+        ) as request:
+            for path, body, timeout in expectations:
+                self.api.api(path, body)
+                self.assertEqual(request.call_args.kwargs["timeout"], timeout, path)
 
     def test_conflict_after_preflight_is_not_replayed(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(

@@ -13,12 +13,16 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import { createPublicationRepository, buildPublicationScope, type PublicationCandidate } from "../core/profile/publication.js";
+import { publicationStorageView } from "../core/profile/publication-view.js";
+import type { GenerationRef } from "../core/provenance/contract.js";
 import { createHash, randomUUID } from "node:crypto";
 import type { MemoryTdaiConfig } from "../config.js";
 import { MemoryPipelineManager } from "./pipeline-manager.js";
 import type { L2Runner } from "./pipeline-manager.js";
 import { SessionFilter } from "./session-filter.js";
 import { extractL1Memories } from "../core/record/l1-extractor.js";
+import type { L1ExtractionResult } from "../core/record/l1-extractor.js";
 import { readConversationMessagesGroupedBySessionId } from "../core/conversation/l0-recorder.js";
 import type { ConversationMessage } from "../core/conversation/l0-recorder.js";
 import { CheckpointManager } from "./checkpoint.js";
@@ -28,12 +32,9 @@ import type { IMemoryStore } from "../core/store/types.js";
 import { memoryPromptResolveKey, resolveMemoryPrompts } from "../core/memory-prompt/resolver.js";
 import {
   buildGenerationLogIdentity,
-  buildGenerationProvenance,
-  buildPromptGenerationRef,
   MemoryGenerationLogStore,
 } from "../core/memory-generation-log/store.js";
 import {
-  buildMemoryGenerationRefId,
   type MemoryGenerationLog,
 } from "../core/memory-generation-log/types.js";
 import { writeGenerationProvenanceBestEffort } from "../core/memory-generation-log/best-effort.js";
@@ -68,8 +69,6 @@ import {
 } from "../core/profile/profile-scope.js";
 import {
   pullProfilesToLocal,
-  listLocalProfiles,
-  syncLocalProfilesToStore,
 } from "../core/profile/profile-sync.js";
 import { createScopedStorageAdapter, scopeProfileStorageView, StorageAdapter } from "../core/storage/adapter.js";
 import type { Logger } from "../core/types.js";
@@ -100,8 +99,14 @@ const TAG = "[memory-tdai] [pipeline-factory]";
 export const L1_BATCH_PROCESS = 10;
 export const L1_BATCH_QUERY = L1_BATCH_PROCESS * 2;
 
-function supportsProfileSyncWrite(store?: IMemoryStore): boolean {
-  return !!(store?.syncProfiles || store?.deleteProfiles);
+/**
+ * A checkpoint may advance only after every L1 write in the slice has
+ * committed.  `success` is the primary result, while `writeFailures` is kept
+ * as a defensive fence for adapters that return a partially populated result
+ * during an interrupted write.
+ */
+export function isL1SliceCommitted(result: Pick<L1ExtractionResult, "success" | "writeFailures">): boolean {
+  return result.success === true && (result.writeFailures?.length ?? 0) === 0;
 }
 
 export const PROFILE_L2_KEY_PREFIX = "profile:";
@@ -154,16 +159,36 @@ function profileOptionsForScope(scope: string): ProfileScopeOptions | undefined 
   return { scope, isolation: parseProfileIsolationScope(scope) };
 }
 
-async function discoverProfileScopes(dataDir: string, storage: StorageAdapter | undefined, logger: Logger): Promise<string[]> {
-  const scopes = new Set<string>();
+type ProfileExecutionScope = { scope: string; isolation?: ProfileIsolation };
+async function discoverProfileScopes(dataDir: string, storage: StorageAdapter | undefined, logger: Logger, store?: IMemoryStore): Promise<ProfileExecutionScope[]> {
+  const scopes = new Map<string, ProfileExecutionScope>();
+  const add = (scope: string, isolation = parseProfileIsolationScope(scope)) => {
+    const key = buildPublicationScope(isolation);
+    if (!scopes.has(key)) scopes.set(key, { scope, isolation });
+  };
+  // Publications may exist only in the database, with no legacy files.
+  for (const raw of await store?.listProfilePublicationScopes?.() ?? []) {
+    const scope = JSON.parse(raw) as unknown;
+    if (!Array.isArray(scope) || scope[0] !== "profile-publication-v1") throw new Error("PUBLICATION_INVALID_SCOPE");
+    if (scope.length === 2 && scope[1] === "global") { add(DEFAULT_PROFILE_SCOPE); continue; }
+    if (scope.length !== 4 || !["team", "user"].includes(scope[1])
+      || (scope[2] !== null && typeof scope[2] !== "string") || (scope[3] !== null && typeof scope[3] !== "string")) throw new Error("PUBLICATION_INVALID_SCOPE");
+    const isolation: ProfileIsolation = { [scope[1] === "user" ? "userId" : "teamId"]: scope[2] ?? undefined, agentId: scope[3] ?? undefined };
+    add(buildProfileIsolationScope(isolation), isolation);
+  }
   if (storage) {
     try {
-      const result = await storage.getBackend().listObjects("profiles/", { recursive: true, maxKeys: 10000 });
+      let marker: string | undefined;
+      do {
+      const result = await storage.getBackend().listObjects("profiles/", { recursive: true, maxKeys: 1000, marker });
       for (const entry of result.entries) {
         const rest = entry.key.startsWith("profiles/") ? entry.key.slice("profiles/".length) : "";
         const encoded = rest.split("/")[0];
-        if (encoded) scopes.add(decodeURIComponent(encoded));
+        if (encoded) add(decodeURIComponent(encoded));
       }
+      if (result.nextMarker && result.nextMarker === marker) throw new Error("PROFILE_SCOPE_PAGINATION_STALLED");
+      marker = result.nextMarker;
+      } while (marker);
     } catch (err) {
       logger.debug?.(`${TAG} [L3] Failed to discover storage profile scopes: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -171,13 +196,13 @@ async function discoverProfileScopes(dataDir: string, storage: StorageAdapter | 
     try {
       const entries = await fs.promises.readdir(path.join(dataDir, "profiles"), { withFileTypes: true });
       for (const entry of entries) {
-        if (entry.isDirectory()) scopes.add(decodeURIComponent(entry.name));
+        if (entry.isDirectory()) add(decodeURIComponent(entry.name));
       }
     } catch {
       // No scoped profiles yet; legacy root mode below handles existing unscoped scene files.
     }
   }
-  return Array.from(scopes).sort();
+  return [...scopes.values()].sort((a,b) => buildPublicationScope(a.isolation).localeCompare(buildPublicationScope(b.isolation)));
 }
 
 // ============================
@@ -390,6 +415,7 @@ async function _doInitStores(
  * runs extractL1Memories for each group, and updates the checkpoint cursor.
  */
 export function createL1Runner(opts: {
+  generation?: Partial<GenerationRef>;
   pluginDataDir: string;
   cfg: MemoryTdaiConfig;
   openclawConfig: unknown;
@@ -461,6 +487,7 @@ export function createL1Runner(opts: {
               role: m.role as "user" | "assistant",
               content: m.content,
               timestamp: m.timestamp,
+              event_time: m.timestamp > 0 ? new Date(m.timestamp).toISOString() : null,
               sessionId: g.sessionId,
               teamId: g.teamId,
               taskId: g.taskId,
@@ -495,11 +522,12 @@ export function createL1Runner(opts: {
               role: m.role as "user" | "assistant",
               content: m.content,
               timestamp: m.timestamp,
+              event_time: m.event_time ?? null,
               sessionId: g.sessionId,
-              teamId: undefined,
-              taskId: undefined,
-              userId: "",
-              agentId: "",
+              teamId: m.teamId,
+              taskId: m.taskId,
+              userId: m.userId ?? "",
+              agentId: m.agentId ?? "",
               recordedAtMs: m.recordedAtMs,
             });
           }
@@ -545,13 +573,13 @@ export function createL1Runner(opts: {
       let maxRecordedAtMs = 0;
       for (const m of processed) {
         if (m.recordedAtMs > maxRecordedAtMs) maxRecordedAtMs = m.recordedAtMs;
-        const groupKey = `${m.userId}\u0000${m.agentId}\u0000${m.sessionId}`;
+        const groupKey = `${m.teamId ?? ""}\u0000${m.userId}\u0000${m.agentId}\u0000${m.sessionId}\u0000${m.taskId ?? ""}`;
         let g = groupMap.get(groupKey);
         if (!g) {
           g = { sessionId: m.sessionId, teamId: m.teamId, taskId: m.taskId, userId: m.userId, agentId: m.agentId, messages: [] };
           groupMap.set(groupKey, g);
         }
-        g.messages.push({ id: m.id, role: m.role, content: m.content, timestamp: m.timestamp });
+        g.messages.push({ ...m });
       }
       const groups: Array<{ sessionId: string; teamId?: string; taskId?: string; userId: string; agentId: string; messages: ConversationMessage[] }> = [];
       for (const group of groupMap.values()) {
@@ -623,6 +651,7 @@ export function createL1Runner(opts: {
           baseDir: pluginDataDir,
           config,
           options: {
+            generation: opts.generation,
             enableDedup: cfg.extraction.enableDedup,
             maxMemoriesPerSession: cfg.extraction.maxMemoriesPerSession,
             model: cfg.extraction.model,
@@ -644,6 +673,10 @@ export function createL1Runner(opts: {
           storage,
         });
 
+        if (!isL1SliceCommitted(l1Result)) {
+          const failures = l1Result.writeFailures?.map((failure) => failure.code).join(",") || "extraction_failed";
+          throw new Error(`L1 slice incomplete; checkpoint retained (${failures})`);
+        }
         totalExtracted += l1Result.extractedCount;
         totalStored += l1Result.storedCount;
         if (l1Result.storedCount > 0) {
@@ -711,7 +744,31 @@ export function createPersister(
  *
  * Used by both `index.ts` (live runtime) and `seed-runtime.ts` (seed CLI).
  */
+async function logProfileCandidate(candidate: PublicationCandidate, layer: "l2" | "l3", options: {
+  dataDir: string; storage?: StorageAdapter; instanceId?: string; startedAt: number;
+  isolation?: ProfileIsolation; logger: Logger;
+}): Promise<void> {
+  const generation = candidate.generation;
+  if (!generation.generation_log_key || !generation.generation_log_id || !generation.generation_id) return;
+  const finished = Date.now();
+  const log: MemoryGenerationLog = {
+    schema_version: 1, generation_id: generation.generation_id, log_id: generation.generation_log_id,
+    layer, status: "succeeded", instance_id: options.instanceId ?? "standalone",
+    team_id: options.isolation?.teamId, agent_id: options.isolation?.agentId, user_id: options.isolation?.userId,
+    session_id: options.isolation?.sessionId,
+    prompt: { memory_prompt_id: generation.memory_prompt_id ?? `builtin:${layer}`, version: generation.memory_prompt_version ?? 1,
+      source: (generation.memory_prompt_source ?? "system") as MemoryGenerationLog["prompt"]["source"], prompt_sha256: generation.prompt_sha256 ?? "" },
+    input_refs: candidate.sources.map(source => ({ layer: source.id.startsWith("l1:") ? "l1" : source.id.startsWith("l3:") ? "l3" : "l2", record_id: source.id })),
+    output_refs: [{ layer, record_id: candidate.id }], model: generation.model ?? undefined,
+    started_at_ms: options.startedAt, finished_at_ms: finished, latency_ms: finished - options.startedAt,
+  };
+  const root = options.storage ?? new StorageAdapter(new LocalStorageBackend(options.dataDir));
+  await writeGenerationProvenanceBestEffort({ layer, logger: options.logger,
+    writeLog: () => new MemoryGenerationLogStore(root, options.instanceId ?? "standalone").write(log, generation.generation_log_key!) });
+}
+
 export function createL2Runner(opts: {
+  generation?: Partial<GenerationRef>;
   pluginDataDir: string;
   cfg: MemoryTdaiConfig;
   openclawConfig: unknown;
@@ -731,7 +788,6 @@ export function createL2Runner(opts: {
   executionContext?: L3JevExecutionContext;
 }): L2Runner {
   const { pluginDataDir, cfg, openclawConfig, vectorStore, logger, instanceId, llmRunner, storage, checkpointLock } = opts;
-  let profileBaseline = new Map<string, { version: number; contentMd5: string; createdAtMs: number }>();
 
   return async (sessionKey: string, cursor?: string) => {
     const jevGateId = opts.executionContext?.jevGateId ?? randomUUID();
@@ -746,7 +802,7 @@ export function createL2Runner(opts: {
       return;
     }
 
-    let records: Array<{ content: string; created_at: string; id: string; updatedAt: string; teamId?: string; userId?: string; agentId?: string; sessionId?: string; taskId?: string }>;
+    let records: Array<{ content: string; created_at: string; id: string; metadata: Record<string, unknown>; source_message_ids: string[]; updatedAt: string; teamId?: string; userId?: string; agentId?: string; sessionId?: string; taskId?: string }>;
 
     if (vectorStore && !vectorStore.isDegraded()) {
       const { queryMemoryRecords } = await import("../core/record/l1-reader.js");
@@ -776,6 +832,8 @@ export function createL2Runner(opts: {
         content: r.content,
         created_at: r.createdAt,
         id: r.id,
+        metadata: r.metadata,
+        source_message_ids: r.source_message_ids,
         updatedAt: r.updatedAt,
         teamId: r.teamId,
         userId: r.userId,
@@ -801,7 +859,6 @@ export function createL2Runner(opts: {
     }
 
     let processedTotal = 0;
-    let anyEmptyExtraction = false;
     const l2PromptTargets = [...grouped.values()].map((groupRecords) => ({
       teamId: groupRecords[0]?.teamId,
       agentId: groupRecords[0]?.agentId,
@@ -814,11 +871,16 @@ export function createL2Runner(opts: {
       const groupDataDir = scopedDataDir(pluginDataDir, ctx);
       const groupScope = buildIsolationScope(ctx);
       const groupProfileOptions = profileOptionsForScope(groupScope);
-      const groupBaseline = vectorStore?.pullProfiles && !vectorStore.isDegraded()
-        ? await pullProfilesToLocal(groupDataDir, vectorStore, logger, groupStorage, groupProfileOptions)
-        : profileBaseline;
+      const publication = createPublicationRepository({ dataDir: groupDataDir, storage: groupStorage, store: vectorStore, isolation: ctx });
+      const publishedSnapshot = await publication.readSnapshot();
+      if (!publishedSnapshot && vectorStore?.pullProfiles && !vectorStore.isDegraded()) {
+        await pullProfilesToLocal(groupDataDir, vectorStore, logger, groupStorage, groupProfileOptions);
+      }
 
+      const l2StartMs = Date.now();
       const extractor = new SceneExtractor({
+        publication,
+        generation: { model: cfg.persona.model ?? null, ...opts.generation },
         dataDir: groupDataDir,
         config: openclawConfig!,
         model: cfg.persona.model,
@@ -842,6 +904,8 @@ export function createL2Runner(opts: {
         content: r.content,
         created_at: r.created_at,
         id: r.id,
+        metadata: r.metadata,
+        source_message_ids: r.source_message_ids,
       }));
 
       const preCheckpoint = new CheckpointManager(groupDataDir, logger, groupStorage, checkpointLock);
@@ -849,19 +913,11 @@ export function createL2Runner(opts: {
       const preScenesProcessed = preState.scenes_processed;
       const preTotalProcessed = preState.total_processed;
 
-      const l2StartMs = Date.now();
-      const resolvedL2Prompt = l2Prompts.get(memoryPromptResolveKey({
-        teamId: ctx.teamId,
-        agentId: ctx.agentId,
-        layer: "l2",
-      }));
       const extractResult = await extractor.extract(memories);
-      if (!(extractResult.success && extractResult.memoriesProcessed > 0)) continue;
-      if (extractResult.emptyExtraction) {
-        anyEmptyExtraction = true;
-        logger.warn(`${TAG} [L2] Extraction produced no file changes (empty run), skipping checkpoint increment`);
-        continue;
-      }
+      if (!extractResult.success) throw new Error(extractResult.error ?? "L2_CANDIDATE_GENERATION_FAILED");
+      if (!extractResult.candidateId) throw new Error("L2_CANDIDATE_NOT_DURABLE");
+      const candidate = (await publication.read())?.candidates[extractResult.candidateId];
+      if (!candidate) throw new Error("L2_CANDIDATE_NOT_DURABLE");
       const diagnosticsMode = cfg.persona.jev?.diagnostics?.mode ?? "off";
       if (extractResult.sceneDiff && diagnosticsMode !== "off") {
         latestSceneDiff = summarizeSceneDiff(extractResult.sceneDiff);
@@ -956,62 +1012,8 @@ export function createL2Runner(opts: {
         );
       }
 
-      const l2FinishedAt = Date.now();
-      const l2PromptRef = buildPromptGenerationRef(resolvedL2Prompt, "l2");
-      let changedProfiles = (await listLocalProfiles(groupDataDir, groupStorage, groupProfileOptions))
-        .filter((profile) => groupBaseline.get(profile.id)?.contentMd5 !== profile.contentMd5 || !groupBaseline.has(profile.id));
-      if (vectorStore && supportsProfileSyncWrite(vectorStore)) {
-        changedProfiles = (await syncLocalProfilesToStore(
-          groupDataDir, vectorStore, groupBaseline, logger, groupStorage, groupProfileOptions,
-        )) ?? changedProfiles;
-      }
-      if (changedProfiles.length === 0) {
-        logger.debug?.(`${TAG} [L2] No changed Scene profiles, skipping generation provenance`);
-        await checkpoint.incrementScenesProcessed();
-        await checkpoint.incrementMemoriesSincePersona(extractResult.memoriesProcessed);
-        processedTotal += extractResult.memoriesProcessed;
-        continue;
-      }
-      const l2Identity = buildGenerationLogIdentity("l2", l2FinishedAt, changedProfiles[0]?.id);
-      const l2Provenance = buildGenerationProvenance(l2Identity, l2PromptRef);
-      const rootStorage = storage ?? new StorageAdapter(new LocalStorageBackend(pluginDataDir));
-      const l2Log: MemoryGenerationLog = {
-        schema_version: 1,
-        log_id: l2Identity.logId,
-        generation_id: l2Identity.generationId,
-        instance_id: instanceId ?? "standalone",
-        layer: "l2",
-        status: "succeeded",
-        team_id: ctx.teamId,
-        agent_id: ctx.agentId,
-        user_id: ctx.userId,
-        session_id: ctx.sessionId,
-        task_id: ctx.taskId,
-        prompt: l2PromptRef,
-        anchor_memory_id: changedProfiles[0]?.id,
-        input_refs: groupRecords.map((record) => ({ layer: "l1", record_id: record.id })),
-        output_refs: changedProfiles.map((profile) => ({ layer: "l2", record_id: profile.id })),
-        model: cfg.persona.model,
-        prompt_mode: cfg.persona.promptMode,
-        started_at_ms: l2StartMs,
-        finished_at_ms: l2FinishedAt,
-        latency_ms: l2FinishedAt - l2StartMs,
-      };
-      const l2LogStore = new MemoryGenerationLogStore(rootStorage, instanceId ?? "standalone");
-      await writeGenerationProvenanceBestEffort({
-        layer: "l2",
-        logger,
-        writeLog: () => l2LogStore.write(l2Log, l2Identity.key),
-        writeRefs: vectorStore?.upsertMemoryGenerationRefs && changedProfiles.length > 0
-          ? () => vectorStore.upsertMemoryGenerationRefs!(changedProfiles.map((profile) => ({
-              generation_ref_id: buildMemoryGenerationRefId("l2", profile.id),
-              layer: "l2" as const,
-              memory_id: profile.id,
-              ...l2Provenance,
-              created_at_ms: l2FinishedAt,
-            })))
-          : undefined,
-      });
+      await logProfileCandidate(candidate, "l2", { dataDir: pluginDataDir, storage, instanceId, startedAt: l2StartMs, isolation: ctx, logger });
+      logger.info(`${TAG} [L2] candidate=${candidate.id}, state=${candidate.state}; published profile unchanged`);
       await checkpoint.incrementScenesProcessed();
       await checkpoint.incrementMemoriesSincePersona(extractResult.memoriesProcessed);
       processedTotal += extractResult.memoriesProcessed;
@@ -1026,7 +1028,6 @@ export function createL2Runner(opts: {
         jevGateId,
       };
     }
-    if (anyEmptyExtraction) return { skipped: true };
   };
 }
 
@@ -1041,6 +1042,7 @@ export function createL2Runner(opts: {
  * PersonaGenerator. Used by both `index.ts` and `seed-runtime.ts`.
  */
 export function createL3Runner(opts: {
+  generation?: Partial<GenerationRef>;
   pluginDataDir: string;
   cfg: MemoryTdaiConfig;
   openclawConfig: unknown;
@@ -1056,7 +1058,7 @@ export function createL3Runner(opts: {
   const { pluginDataDir, cfg, openclawConfig, vectorStore, logger, instanceId, llmRunner, storage } = opts;
 
   return async (context?: L3JevExecutionContext) => {
-    const scopes = await discoverProfileScopes(pluginDataDir, storage, logger);
+    const scopes = await discoverProfileScopes(pluginDataDir, storage, logger, vectorStore);
     const taskIsolation = context &&
       (context.teamId || context.userId || context.agentId)
       ? {
@@ -1070,42 +1072,61 @@ export function createL3Runner(opts: {
     // originating profile. The in-process scheduler has no task identity and
     // retains the legacy behavior of walking every discovered profile scope.
     const executionScopes = taskIsolation
-      ? [buildProfileIsolationScope(taskIsolation)]
+      ? [{ scope: buildProfileIsolationScope(taskIsolation), isolation: taskIsolation }]
       : scopes.length > 0
         ? scopes
-        : [DEFAULT_PROFILE_SCOPE];
+        : [{ scope: DEFAULT_PROFILE_SCOPE, isolation: undefined }];
     let generatedAny = false;
-    const l3PromptTargets = executionScopes.map((scope) => {
+    const l3PromptTargets = executionScopes.map(({ isolation: executionIsolation }) => {
       // The default scope ("global") carries no team/agent, so parsing yields
       // undefined — a prompt target with both dimensions unset, which is the
       // right lookup key for it.
-      const isolation = parseProfileIsolationScope(scope) ?? {};
+      const isolation = executionIsolation ?? {};
       return { teamId: isolation.teamId, agentId: isolation.agentId, layer: "l3" as const };
     });
     const l3Prompts = await resolveMemoryPrompts(vectorStore, l3PromptTargets);
 
-    for (const scope of executionScopes) {
+    for (const { scope, isolation: executionIsolation } of executionScopes) {
       const scopeStartedAt = Date.now();
       const scopedDir = scopedDataDirForScope(pluginDataDir, scope);
       const scopedStore = scopedStorageForScope(storage, scope);
       const profileOptions = profileOptionsForScope(scope);
+      const publication = createPublicationRepository({ dataDir: scopedDir, storage: scopedStore, store: vectorStore, isolation: executionIsolation });
+      const publishedSnapshot = await publication.readSnapshot();
+      const publishedStorage = publishedSnapshot ? publicationStorageView(scopedStore ?? new StorageAdapter(new LocalStorageBackend(scopedDir)), publishedSnapshot, executionIsolation) : scopedStore;
       const personaBeforeHash = (cfg.persona.jev?.diagnostics?.mode ?? "off") === "off"
         ? undefined
-        : await readPersonaBodyHash(scopedDir, scopedStore);
+        : await readPersonaBodyHash(scopedDir, publishedStorage);
 
       const trigger = new PersonaTrigger({
         dataDir: scopedDir,
         interval: cfg.persona.triggerEveryN,
         logger,
         storage: scopedStore,
+        profileStorage: publishedStorage,
       });
 
       const triggerResult = await trigger.shouldGenerate();
       let shouldGenerate = triggerResult.should;
       let generationReason = triggerResult.reason;
+      if (publishedSnapshot) {
+        const state = await publication.read();
+        const latestL3 = Object.values(state?.candidates ?? {}).filter(candidate => Object.hasOwn(candidate.documents, "persona.md")
+          || candidate.generation.memory_prompt_id === "builtin:l3").sort((a, b) => b.history[0].revision - a.history[0].revision)[0];
+        const currentSources = Object.entries(publishedSnapshot.documents).filter(([key]) => key.startsWith("scene_blocks/"))
+          .map(([key, document]) => ["l2:" + key.slice(13), JSON.stringify(document.provenance)]).sort();
+        const previousSources = latestL3?.sources.filter(source => source.id.startsWith("l2:"))
+          .map(source => [source.id, JSON.stringify(source.provenance)]).sort();
+        if (JSON.stringify(currentSources) !== JSON.stringify(previousSources)) {
+          shouldGenerate = true; generationReason = "Published scene evidence changed";
+        } else if (latestL3 && ["candidate", "validated", "rejected"].includes(latestL3.state)
+          && latestL3.base_release_id === publishedSnapshot.release_id && !triggerResult.reason.startsWith("主动请求")) {
+          shouldGenerate = false; generationReason = "Current published scene evidence already has an L3 candidate";
+        }
+      }
       let jevAddedLockMs = 0;
       let gateId = context?.jevGateId;
-      const scopeIsolation = parseProfileIsolationScope(scope) ?? {};
+      const scopeIsolation = executionIsolation ?? {};
       if (!shouldGenerate && cfg.persona.triggerMode === "jev") {
         const gateStartedAt = Date.now();
         const gate = await evaluateL3JevGate({
@@ -1114,6 +1135,7 @@ export function createL3Runner(opts: {
           logger,
           instanceId,
           storage: scopedStore,
+          profileStorage: publishedStorage,
           checkpointLock: opts.checkpointLock,
           triggerReason: triggerResult.reason,
           context: {
@@ -1156,7 +1178,7 @@ export function createL3Runner(opts: {
           const skippedCheckpoint = await new CheckpointManager(scopedDir, logger, scopedStore, opts.checkpointLock).read();
           emitCheckpointDiagnostic({
             logger, cfg, instanceId, context, gateId,
-            scopeIsolation: parseProfileIsolationScope(scope) ?? {},
+            scopeIsolation: executionIsolation ?? {},
             generationResult: "not_invoked",
             checkpointBefore: skippedCheckpoint.last_persona_time,
             checkpointAfter: skippedCheckpoint.last_persona_time,
@@ -1170,7 +1192,7 @@ export function createL3Runner(opts: {
         continue;
       }
 
-      if (!openclawConfig && !llmRunner) {
+      if (!openclawConfig && !llmRunner && !(publishedSnapshot?.documents["persona.md"] && !publishedSnapshot.index.length)) {
         logger.warn(`${TAG} [L3] No OpenClaw config and no LLM runner, skipping persona generation`);
         return;
       }
@@ -1178,18 +1200,16 @@ export function createL3Runner(opts: {
       // Guard: no scene files → nothing to generate from. Skip without marking
       // checkpoint so cold-start trigger remains available for the next attempt.
       const { readSceneIndex } = await import("../core/scene/scene-index.js");
-      const sceneIndex = await readSceneIndex(scopedDir, scopedStore);
-      if (sceneIndex.length === 0) {
+      const sceneIndex = publishedSnapshot?.index ?? await readSceneIndex(scopedDir, scopedStore);
+      if (sceneIndex.length === 0 && !publishedSnapshot?.documents["persona.md"]) {
         logger.info(`${TAG} [L3] No scene files available for scope=${scope}, skipping (checkpoint unchanged)`);
         continue;
       }
 
-      // Pull remote profiles to establish fresh baseline before generation.
-      // This ensures syncLocalProfilesToStore() has correct baselineVersion
-      // for the optimistic-lock check instead of defaulting to 0.
-      let profileBaseline = new Map<string, { version: number; contentMd5: string; createdAtMs: number }>();
-      if (vectorStore?.pullProfiles && !vectorStore.isDegraded()) {
-        profileBaseline = await pullProfilesToLocal(scopedDir, vectorStore, logger, scopedStore, profileOptions);
+      // Legacy input is readable for review; generation never synchronizes
+      // candidate output into those mutable projections.
+      if (!publishedSnapshot && vectorStore?.pullProfiles && !vectorStore.isDegraded()) {
+        await pullProfilesToLocal(scopedDir, vectorStore, logger, scopedStore, profileOptions);
       }
 
       if (context?.signal?.aborted) {
@@ -1207,6 +1227,8 @@ export function createL3Runner(opts: {
         layer: "l3",
       }));
       const generator = new PersonaGenerator({
+        publication,
+        generation: { model: cfg.persona.model ?? null, ...opts.generation },
         dataDir: scopedDir,
         config: openclawConfig,
         model: cfg.persona.model,
@@ -1219,11 +1241,10 @@ export function createL3Runner(opts: {
         storage: scopedStore,
         traceContext: scopeIsolation,
       });
-      const genResult = await generator.generateLocalPersona(generationReason);
-
       const checkpoint = new CheckpointManager(scopedDir, logger, scopedStore, opts.checkpointLock);
       const cp = await checkpoint.read();
       const personaMarker = cp.total_processed;
+      const genResult = await generator.generateLocalPersona(generationReason);
 
       if (genResult === "failed") {
         emitCheckpointDiagnostic({
@@ -1231,107 +1252,34 @@ export function createL3Runner(opts: {
           generationResult: "failed", checkpointBefore: cp.last_persona_time,
           checkpointAfter: cp.last_persona_time, advanceReason: "generation_failed",
           personaBeforeHash,
-          personaAfterHash: await readPersonaBodyHash(scopedDir, scopedStore),
+          personaAfterHash: await readPersonaBodyHash(scopedDir, publishedStorage),
           scopeStartedAt, jevAddedLockMs,
         });
         throw new Error(`${TAG} [L3] Persona generation failed (scope=${scope})`);
       }
       if (genResult === "unchanged") {
         logger.info(`${TAG} [L3] Persona generation skipped (no changes, scope=${scope})`);
-        await checkpoint.markPersonaGenerated(personaMarker);
+        await checkpoint.markPersonaGenerated(personaMarker, cp);
         const after = await checkpoint.read();
         emitCheckpointDiagnostic({
           logger, cfg, instanceId, context, gateId, scopeIsolation,
           generationResult: "unchanged", checkpointBefore: cp.last_persona_time,
           checkpointAfter: after.last_persona_time, advanceReason: "generator_unchanged",
           personaBeforeHash,
-          personaAfterHash: await readPersonaBodyHash(scopedDir, scopedStore),
+          personaAfterHash: await readPersonaBodyHash(scopedDir, publishedStorage),
           scopeStartedAt, jevAddedLockMs,
         });
         continue;
       }
 
-      const l3FinishedAt = Date.now();
-      const l3PromptRef = buildPromptGenerationRef(resolvedL3Prompt, "l3");
-      let changedProfiles = (await listLocalProfiles(scopedDir, scopedStore, profileOptions))
-        .filter((profile) => profileBaseline.get(profile.id)?.contentMd5 !== profile.contentMd5 || !profileBaseline.has(profile.id));
-      if (vectorStore && supportsProfileSyncWrite(vectorStore)) {
-        changedProfiles = (await syncLocalProfilesToStore(
-          scopedDir, vectorStore, profileBaseline, logger, scopedStore, profileOptions,
-        )) ?? changedProfiles;
-      }
-      if (changedProfiles.length === 0) {
-        logger.debug?.(`${TAG} [L3] No changed Persona profiles, skipping generation provenance`);
-        await checkpoint.markPersonaGenerated(personaMarker);
-        const checkpointAfterSync = await checkpoint.read();
-        emitCheckpointDiagnostic({
-          logger, cfg, instanceId, context, gateId, scopeIsolation,
-          generationResult: "generated",
-          checkpointBefore: cp.last_persona_time,
-          checkpointAfter: checkpointAfterSync.last_persona_time,
-          advanceReason: "generation_succeeded_no_profile_diff",
-          personaBeforeHash,
-          personaAfterHash: await readPersonaBodyHash(scopedDir, scopedStore),
-          scopeStartedAt,
-          jevAddedLockMs,
-        });
-        generatedAny = true;
-        continue;
-      }
-      const l3Identity = buildGenerationLogIdentity("l3", l3FinishedAt, changedProfiles[0]?.id);
-      const l3Provenance = buildGenerationProvenance(l3Identity, l3PromptRef);
-      const rootStorage = storage ?? new StorageAdapter(new LocalStorageBackend(pluginDataDir));
-      const l3Log: MemoryGenerationLog = {
-        schema_version: 1,
-        log_id: l3Identity.logId,
-        generation_id: l3Identity.generationId,
-        instance_id: instanceId ?? "standalone",
-        layer: "l3",
-        status: "succeeded",
-        team_id: scopeIsolation.teamId,
-        agent_id: scopeIsolation.agentId,
-        user_id: scopeIsolation.userId,
-        session_id: scopeIsolation.sessionId,
-        prompt: l3PromptRef,
-        anchor_memory_id: changedProfiles[0]?.id,
-        input_refs: sceneIndex.map((scene) => ({ layer: "l2", record_id: scene.filename })),
-        output_refs: changedProfiles.map((profile) => ({ layer: "l3", record_id: profile.id })),
-        model: cfg.persona.model,
-        prompt_mode: cfg.persona.promptMode,
-        started_at_ms: l3StartMs,
-        finished_at_ms: l3FinishedAt,
-        latency_ms: l3FinishedAt - l3StartMs,
-      };
-      const l3LogStore = new MemoryGenerationLogStore(rootStorage, instanceId ?? "standalone");
-      await writeGenerationProvenanceBestEffort({
-        layer: "l3",
-        logger,
-        writeLog: () => l3LogStore.write(l3Log, l3Identity.key),
-        writeRefs: vectorStore?.upsertMemoryGenerationRefs && changedProfiles.length > 0
-          ? () => vectorStore.upsertMemoryGenerationRefs!(changedProfiles.map((profile) => ({
-              generation_ref_id: buildMemoryGenerationRefId("l3", profile.id),
-              layer: "l3" as const,
-              memory_id: profile.id,
-              ...l3Provenance,
-              created_at_ms: l3FinishedAt,
-            })))
-          : undefined,
-      });
-
-      await checkpoint.markPersonaGenerated(personaMarker);
-      const checkpointAfterGeneration = await checkpoint.read();
-      emitCheckpointDiagnostic({
-        logger, cfg, instanceId, context, gateId, scopeIsolation,
-        generationResult: "generated", checkpointBefore: cp.last_persona_time,
-        checkpointAfter: checkpointAfterGeneration.last_persona_time,
-        advanceReason: "generation_succeeded",
-        personaBeforeHash,
-        personaAfterHash: await readPersonaBodyHash(scopedDir, scopedStore),
-        scopeStartedAt,
-        jevAddedLockMs,
-      });
+      if (!generator.lastCandidateId) throw new Error("L3_CANDIDATE_NOT_DURABLE");
+      const candidate = (await publication.read())?.candidates[generator.lastCandidateId];
+      if (!candidate) throw new Error("L3_CANDIDATE_NOT_DURABLE");
+      await logProfileCandidate(candidate, "l3", { dataDir: pluginDataDir, storage, instanceId, startedAt: l3StartMs, isolation: scopeIsolation, logger });
+      await checkpoint.markPersonaGenerated(personaMarker, cp);
+      logger.info(`${TAG} [L3] candidate=${candidate.id}, state=${candidate.state}; published profile unchanged`);
       generatedAny = true;
-      logger.info(`${TAG} [L3] Persona generation succeeded (scope=${scope})`);
+
     }
 
     if (!generatedAny) {

@@ -118,6 +118,7 @@ docker run -d --name memory-hub \
 | `PANEL_PORT` | `8125` | Panel 服务端口 |
 | `KNOWLEDGE_PORT` | `8424` | KS 服务端口 |
 | `KNOWLEDGE_DATA_DIR` | `/data/knowledge` | KS 数据目录（SQLite、git clone、wiki 文件、日志） |
+| `PANEL_TASK_ATTACHMENT_DIR` | `${KNOWLEDGE_DATA_DIR}/task-attachments` | 任务附件原件与索引，随数据卷备份。若单独指定目录，请同时挂载并备份。 |
 | `KNOWLEDGE_DB_PATH` | `/data/knowledge/knowledge.db` | KS SQLite 数据库路径 |
 | `TMC_CALLBACK_URL` | `http://127.0.0.1:8125` | KS ingest 完成回调 Panel 的根地址（容器内自动回环，一般不用改） |
 | `KNOWLEDGE_TIMEOUT_MS` | `15000` | Panel 调 KS 的请求超时 |

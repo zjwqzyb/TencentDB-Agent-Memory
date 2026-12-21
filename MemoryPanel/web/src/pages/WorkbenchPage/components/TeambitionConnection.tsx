@@ -1,0 +1,359 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { useTranslation } from 'react-i18next';
+import { Alert, Button } from 'tea-component';
+import { ExternalLink, Link2, RefreshCw, Unlink } from 'lucide-react';
+import { teambitionConnectionApi, type TeambitionStatus } from './teambition-connection-api';
+import TeambitionTaskBrowser, { type TeambitionAgentOption } from './TeambitionTaskBrowser';
+import '../styles/teambition-connection.css';
+
+type PendingAction = 'status' | 'start' | 'disconnect' | null;
+type CallbackOutcome = 'connected' | 'error';
+
+const CALLBACK_ERROR_MESSAGES = {
+  disabled: {
+    zh: 'Teambition 连接功能当前未启用，请联系管理员启用并核对配置。',
+    en: 'Teambition connection is disabled. Ask an administrator to enable it and check the configuration.',
+  },
+  authorization_denied: {
+    zh: '你取消了授权或 Teambition 拒绝了授权。请重新连接，并在 Teambition 页面同意所需权限。',
+    en: 'Authorization was canceled or denied by Teambition. Reconnect and approve the requested permissions on the Teambition page.',
+  },
+  invalid_callback: {
+    zh: '授权回调无效或缺少必要信息，请回到 Memhub 重新发起连接。',
+    en: 'The authorization callback is invalid or incomplete. Return to Memhub and start the connection again.',
+  },
+  browser_binding_required: {
+    zh: '授权已过期、已使用或与当前浏览器不匹配。请使用发起连接的同一浏览器重新连接。',
+    en: 'The authorization expired, was already used, or does not match this browser. Reconnect using the same browser that started the connection.',
+  },
+  issuer_mismatch: {
+    zh: '授权服务来源校验失败。请重新连接；若仍失败，请联系管理员核对授权服务配置。',
+    en: 'The authorization issuer could not be verified. Reconnect. If the problem persists, ask an administrator to check the authorization service configuration.',
+  },
+  authorization_changed: {
+    zh: '连接期间授权状态发生变化。请重新发起连接，避免继续使用之前打开的授权页面。',
+    en: 'The authorization state changed while connecting. Start a new connection and avoid using an authorization page opened earlier.',
+  },
+  scope_changed: {
+    zh: '团队或项目授权范围已变化。请重新连接；若仍失败，请联系管理员核对范围配置。',
+    en: 'The team or project authorization scope changed. Reconnect. If the problem persists, ask an administrator to check the scope configuration.',
+  },
+  exchange_failed: {
+    zh: 'Teambition 未能完成授权码交换。请重新连接；若仍失败，请联系管理员核对授权配置和网络。',
+    en: 'Teambition could not exchange the authorization code. Reconnect. If the problem persists, ask an administrator to check the authorization configuration and network.',
+  },
+  organization_mismatch: {
+    zh: '当前 Teambition 账号不属于已配置的组织。请切换到正确的 Teambition 账号或组织后重新连接。',
+    en: 'The current Teambition account does not belong to the configured organization. Switch to the correct Teambition account or organization, then reconnect.',
+  },
+  identity_rejected: {
+    zh: 'Teambition 拒绝了当前账号的身份验证。请确认账号有效且有权访问已配置组织后重试。',
+    en: 'Teambition rejected the current account identity. Confirm that the account is active and can access the configured organization, then try again.',
+  },
+  identity_unavailable: {
+    zh: '暂时无法验证 Teambition 账号。请稍后重试；若持续失败，请联系管理员检查 Teambition 服务状态。',
+    en: 'The Teambition account cannot be verified right now. Try again later. If the problem persists, ask an administrator to check the Teambition service status.',
+  },
+  request_failed: {
+    zh: '连接请求未完成。请重新连接；若仍失败，请记录失败时间并联系管理员。',
+    en: 'The connection request could not be completed. Reconnect. If the problem persists, note the failure time and contact an administrator.',
+  },
+} as const;
+
+type CallbackReason = keyof typeof CALLBACK_ERROR_MESSAGES;
+
+export interface TeambitionCallbackResult {
+  outcome: CallbackOutcome;
+  reason: CallbackReason | null;
+}
+
+const GENERIC_CALLBACK_ERROR = {
+  zh: 'Teambition 连接失败。请重新发起连接；若仍失败，请联系管理员。',
+  en: 'Teambition connection failed. Start a new connection. If the problem persists, contact an administrator.',
+} as const;
+
+export interface TeambitionConnectionState {
+  status: TeambitionStatus | null;
+  error: string;
+}
+
+const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
+
+function isCallbackReason(value: string): value is CallbackReason {
+  return Object.prototype.hasOwnProperty.call(CALLBACK_ERROR_MESSAGES, value);
+}
+
+export function getCallbackErrorMessage(reason: CallbackReason | null, language: string): string {
+  const message = reason ? CALLBACK_ERROR_MESSAGES[reason] : GENERIC_CALLBACK_ERROR;
+  return language.startsWith('zh') ? message.zh : message.en;
+}
+
+/** Consume only the two documented outcomes and remove the recognized callback fields. */
+export function consumeCallbackResult(): TeambitionCallbackResult | null {
+  const queryStart = window.location.hash.indexOf('?');
+  if (queryStart < 0) return null;
+  const params = new URLSearchParams(window.location.hash.slice(queryStart + 1));
+  const outcomes = params.getAll('teambition');
+  if (outcomes.length !== 1 || !['connected', 'error'].includes(outcomes[0])) return null;
+
+  const outcome = outcomes[0] as CallbackOutcome;
+  const reasons = params.getAll('reason');
+  const reason =
+    outcome === 'error' && reasons.length === 1 && isCallbackReason(reasons[0]) ? reasons[0] : null;
+  params.delete('teambition');
+  params.delete('reason');
+  const query = params.toString();
+  const url = new URL(window.location.href);
+  url.hash = `${window.location.hash.slice(0, queryStart)}${query ? `?${query}` : ''}`;
+  window.history.replaceState(window.history.state, '', `${url.pathname}${url.search}${url.hash}`);
+  return { outcome, reason };
+}
+
+export default function TeambitionConnection({
+  teamId,
+  agents,
+  showTaskBrowser = true,
+  onStateChange,
+}: {
+  teamId: string;
+  agents: TeambitionAgentOption[];
+  showTaskBrowser?: boolean;
+  onStateChange?: (state: TeambitionConnectionState) => void;
+}) {
+  const { i18n } = useTranslation();
+  const zh = i18n.language.startsWith('zh');
+  const w = useCallback((cn: string, en: string) => (zh ? cn : en), [zh]);
+  const [status, setStatus] = useState<TeambitionStatus | null>(null);
+  const [pending, setPending] = useState<PendingAction>(null);
+  const [error, setError] = useState('');
+  const [callbackResult, setCallbackResult] = useState<TeambitionCallbackResult | null>(null);
+  const [remoteRevokeUnconfirmed, setRemoteRevokeUnconfirmed] = useState(false);
+  const requestSequence = useRef(0);
+  const activeRequest = useRef<AbortController | null>(null);
+  const callbackConsumed = useRef(false);
+
+  useEffect(() => {
+    onStateChange?.({ status, error });
+  }, [error, onStateChange, status]);
+
+  const loadStatus = useCallback(
+    async (preserveStatus: boolean) => {
+      const sequence = ++requestSequence.current;
+      activeRequest.current?.abort();
+      const controller = new AbortController();
+      activeRequest.current = controller;
+      setPending('status');
+      setError('');
+      if (!preserveStatus) setStatus(null);
+      try {
+        const result = await teambitionConnectionApi.status(teamId, controller.signal);
+        if (sequence === requestSequence.current && !controller.signal.aborted) setStatus(result);
+      } catch (requestError) {
+        if (sequence === requestSequence.current && !controller.signal.aborted) {
+          if (!preserveStatus) setStatus(null);
+          setError(errorText(requestError));
+        }
+      } finally {
+        if (sequence === requestSequence.current && !controller.signal.aborted) setPending(null);
+      }
+    },
+    [teamId],
+  );
+
+  useEffect(() => {
+    if (!callbackConsumed.current) {
+      callbackConsumed.current = true;
+      setCallbackResult(consumeCallbackResult());
+    }
+    void loadStatus(false);
+    return () => {
+      requestSequence.current += 1;
+      activeRequest.current?.abort();
+    };
+  }, [loadStatus]);
+
+  async function connect() {
+    if (pending) return;
+    const sequence = ++requestSequence.current;
+    activeRequest.current?.abort();
+    const controller = new AbortController();
+    activeRequest.current = controller;
+    setPending('start');
+    setError('');
+    setCallbackResult(null);
+    setRemoteRevokeUnconfirmed(false);
+    try {
+      const authorizationUrl = await teambitionConnectionApi.start(teamId, controller.signal);
+      if (sequence !== requestSequence.current || controller.signal.aborted) return;
+      if (!authorizationUrl) {
+        setError(
+          w('服务端返回了无效的授权地址。', 'The server returned an invalid authorization URL.'),
+        );
+        return;
+      }
+      window.location.assign(authorizationUrl);
+    } catch (requestError) {
+      if (sequence === requestSequence.current && !controller.signal.aborted) {
+        setError(errorText(requestError));
+      }
+    } finally {
+      if (sequence === requestSequence.current && !controller.signal.aborted) setPending(null);
+    }
+  }
+
+  async function disconnect() {
+    if (pending) return;
+    const sequence = ++requestSequence.current;
+    activeRequest.current?.abort();
+    const controller = new AbortController();
+    activeRequest.current = controller;
+    setPending('disconnect');
+    setError('');
+    setCallbackResult(null);
+    setRemoteRevokeUnconfirmed(false);
+    try {
+      const result = await teambitionConnectionApi.disconnect(teamId, controller.signal);
+      if (sequence === requestSequence.current && !controller.signal.aborted) {
+        setStatus((current) => ({
+          ...result,
+          ...(result.default_project_id === undefined && current?.default_project_id !== undefined
+            ? { default_project_id: current.default_project_id }
+            : {}),
+        }));
+        setRemoteRevokeUnconfirmed(result.remote_revoked === false);
+      }
+    } catch (requestError) {
+      if (sequence === requestSequence.current && !controller.signal.aborted) {
+        setError(errorText(requestError));
+      }
+    } finally {
+      if (sequence === requestSequence.current && !controller.signal.aborted) setPending(null);
+    }
+  }
+
+  const defaultProjectId = status?.default_project_id?.trim() || '';
+  const writeReauthorizationRequired =
+    status?.connected === true && status.write_reauthorization_required === true;
+  if (!status?.configured && !defaultProjectId && status !== null && !error && !callbackResult) {
+    return null;
+  }
+
+  return (
+    <section className="_memory-panel-card _memory-workbench-teambition" aria-label="Teambition">
+      <div className="_memory-workbench-teambition-summary">
+        <Link2 size={18} aria-hidden="true" />
+        <div className="_memory-workbench-teambition-name">
+          <h2>Teambition</h2>
+          <p>{w('个人连接', 'Personal connection')}</p>
+        </div>
+        <span
+          role="status"
+          className={`_memory-workbench-teambition-status${
+            status?.connected ? ' is-connected' : ''
+          }`}
+        >
+          {status === null
+            ? w('状态未知', 'Status unknown')
+            : status.connected
+              ? w('已连接', 'Connected')
+              : w('未连接', 'Not connected')}
+        </span>
+      </div>
+      <div className="_memory-workbench-teambition-actions">
+        <Button
+          type="text"
+          className="_memory-workbench-teambition-refresh"
+          disabled={pending !== null}
+          onClick={() => {
+            setCallbackResult(null);
+            void loadStatus(true);
+          }}
+          title={w('刷新状态', 'Refresh status')}
+          aria-label={w('刷新 Teambition 连接状态', 'Refresh Teambition connection status')}
+        >
+          <RefreshCw size={16} className={pending === 'status' ? 'is-spinning' : undefined} />
+        </Button>
+        {status?.connected ? (
+          <>
+            {writeReauthorizationRequired && (
+              <Button
+                type="primary"
+                disabled={pending !== null}
+                loading={pending === 'start'}
+                onClick={() => void connect()}
+              >
+                <ExternalLink size={16} /> {w('重新授权', 'Reauthorize')}
+              </Button>
+            )}
+            <Button
+              type="error"
+              disabled={pending !== null}
+              loading={pending === 'disconnect'}
+              onClick={() => void disconnect()}
+            >
+              <Unlink size={16} /> {w('解除连接', 'Disconnect')}
+            </Button>
+          </>
+        ) : status !== null ? (
+          <Button
+            type="primary"
+            disabled={pending !== null}
+            loading={pending === 'start'}
+            onClick={() => void connect()}
+          >
+            <ExternalLink size={16} /> {w('连接', 'Connect')}
+          </Button>
+        ) : null}
+      </div>
+      {status === null && pending === 'status' && !error && (
+        <p className="_memory-workbench-teambition-loading" role="status">
+          {w('正在确认团队任务入口…', 'Checking the team task source…')}
+        </p>
+      )}
+      {(error || callbackResult || remoteRevokeUnconfirmed || writeReauthorizationRequired) && (
+        <div className="_memory-workbench-teambition-error">
+          {callbackResult?.outcome === 'connected' && (
+            <Alert type="success">{w('Teambition 已连接。', 'Teambition connected.')}</Alert>
+          )}
+          {(callbackResult?.outcome === 'error' || error) && (
+            <Alert type="error">
+              {callbackResult?.outcome === 'error'
+                ? getCallbackErrorMessage(callbackResult.reason, i18n.language)
+                : `${error} ${
+                    status === null
+                      ? w(
+                          '原生任务写入暂未开放，请重试。',
+                          'Native task writing remains unavailable. Please retry.',
+                        )
+                      : ''
+                  }`}
+            </Alert>
+          )}
+          {remoteRevokeUnconfirmed && (
+            <Alert type="warning">
+              {w(
+                '本地已解除连接，但尚未确认 Teambition 远端授权已撤销。',
+                'Disconnected locally, but remote Teambition authorization revocation is unconfirmed.',
+              )}
+            </Alert>
+          )}
+          {writeReauthorizationRequired && (
+            <Alert type="warning">
+              {w(
+                '当前为只读个人授权，仍可查看 Teambition 任务。服务已启用写入，需本人重新授权后才能写入。',
+                'Your personal authorization is read-only. You can still view Teambition tasks. Writing is enabled for the service and requires you to reauthorize before you can write.',
+              )}
+            </Alert>
+          )}
+        </div>
+      )}
+      {status?.connected && pending !== 'disconnect' && showTaskBrowser && (
+        <TeambitionTaskBrowser
+          teamId={teamId}
+          agents={agents}
+          defaultProjectId={defaultProjectId || undefined}
+        />
+      )}
+    </section>
+  );
+}

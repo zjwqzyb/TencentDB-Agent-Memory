@@ -17,12 +17,16 @@
  * path) rather than silently mis-scoring.
  */
 
+import { l1RecordFromRow, l1RevisionToken, sameL1CommitRecord, l1Scope } from "../../record/l1-commit.js";
+import { assertPublicationWrite } from "../../profile/publication-storage.js";
 import { MongoServerError, type Collection, type Db, type Document } from "mongodb";
 import type { MongoConfig } from "../../instance-config-provider.js";
 import type { MongoClientPool } from "./client-pool.js";
 import type { EmbeddingProviderInfo } from "../embedding.js";
 import type {
   IMemoryStore,
+  L1CommitRequest,
+  L1CommitResult,
   StoreCapabilities,
   StoreInitResult,
   StoreLogger,
@@ -121,6 +125,49 @@ export class MongoMemoryStore implements IMemoryStore {
     this.mongoConfig = opts.mongoConfig;
     this.logger = opts.logger;
     this.searchIndexWaitMs = opts.searchIndexWaitMs ?? 60_000;
+  }
+
+  async readProfilePublication(scope: string): Promise<string | null> {
+    await this._ensureInit();
+    if (this.degraded) throw new Error("PROFILE_PUBLICATION_STORE_UNAVAILABLE");
+    const doc = await this.db!.collection<{ _id: string; revision: number; state_json: string }>("profile_publications")
+      .findOne({ _id: scope }, { readConcern: { level: "majority" } });
+    if (!doc) return null;
+    if (typeof doc.state_json !== "string") throw new Error("PROFILE_PUBLICATION_STATE_CORRUPT");
+    assertPublicationWrite(scope, doc.revision - 1, doc.state_json);
+    return doc.state_json;
+  }
+
+  async listProfilePublicationScopes(): Promise<string[]> {
+    await this._ensureInit();
+    if (this.degraded) throw new Error("PROFILE_PUBLICATION_STORE_UNAVAILABLE");
+    const docs = await this.db!.collection<{ _id: string }>("profile_publications")
+      .find({}, { projection: { _id: 1 }, readConcern: { level: "majority" } }).sort({ _id: 1 }).toArray();
+    if (docs.some(doc => typeof doc._id !== "string")) throw new Error("PROFILE_PUBLICATION_SCOPE_CORRUPT");
+    return docs.map(doc => doc._id);
+  }
+
+  async compareAndSwapProfilePublication(scope: string, expectedRevision: number, json: string): Promise<boolean> {
+    assertPublicationWrite(scope, expectedRevision, json);
+    await this._ensureInit();
+    if (this.degraded) throw new Error("PROFILE_PUBLICATION_STORE_UNAVAILABLE");
+    const collection = this.db!.collection<{ _id: string; revision: number; state_json: string }>("profile_publications");
+    if (expectedRevision === 0) {
+      try {
+        const result = await collection.insertOne({ _id: scope, revision: 1, state_json: json }, { writeConcern: { w: "majority" } });
+        if (!result.acknowledged) throw new Error("PROFILE_PUBLICATION_WRITE_UNACKNOWLEDGED");
+        return true;
+      } catch (error) {
+        // Unknown durability/network errors propagate. Only a proven duplicate
+        // key is a CAS conflict; never upsert over a concurrently created head.
+        if (error instanceof MongoServerError && error.code === 11000) return false;
+        throw error;
+      }
+    }
+    const result = await collection.updateOne({ _id: scope, revision: expectedRevision },
+      { $set: { revision: expectedRevision + 1, state_json: json } }, { writeConcern: { w: "majority" } });
+    if (!result.acknowledged) throw new Error("PROFILE_PUBLICATION_WRITE_UNACKNOWLEDGED");
+    return result.matchedCount === 1;
   }
 
   // ── Lifecycle ───────────────────────────────────────────
@@ -293,6 +340,79 @@ export class MongoMemoryStore implements IMemoryStore {
       { upsert: true },
     );
     return true;
+  }
+
+  /** No fallback: unsupported/failed transactions must preserve old records. */
+  async commitL1Replacement(input: L1CommitRequest): Promise<L1CommitResult> {
+    const { record, filter, expectedTargets } = input;
+    const matches = (candidate: MemoryRecord): boolean => {
+      const scope = l1Scope(candidate);
+      return Object.entries(filter).every(([key, value]) => value === undefined || scope[key as keyof IsolationFilter] === value);
+    };
+    if (![filter.teamId, filter.userId, filter.agentId].every(v => typeof v === "string" && v.trim())) {
+      return { status: "conflict", reason: "scope_required" };
+    }
+    if (!matches(record)) return { status: "conflict", reason: "record_scope_mismatch" };
+    if (!record.id || expectedTargets.some(t => !t.id || !t.token || t.id === record.id)
+      || new Set(expectedTargets.map(t => t.id)).size !== expectedTargets.length) {
+      return { status: "conflict", reason: "invalid_targets" };
+    }
+    const coll = await this.coll(COLLECTIONS.L1);
+    const client = await this.pool.getClient(this.mongoConfig);
+    const session = client.startSession();
+    // Sentinel errors abort withTransaction, rolling back any preceding writes.
+    const casConflict = new Error("L1_COMMIT_CAS_CONFLICT");
+    try {
+      const result = await session.withTransaction(async (): Promise<L1CommitResult> => {
+        const currentDoc = await coll.findOne({ _id: record.id } as never, { session });
+        const current = currentDoc && l1RecordFromRow(docToL1RecordRow(currentDoc as unknown as L1Doc));
+        if (current && matches(current) && sameL1CommitRecord(current, record)) {
+          for (const target of expectedTargets) {
+            if (target.id !== record.id && await coll.findOne({ _id: target.id } as never, { session })) {
+              return { status: "conflict", reason: "committed_targets_present" };
+            }
+          }
+          return { status: "already_committed" };
+        }
+        const targets: Array<{ expected: { id: string; token: string }; doc: Document }> = [];
+        for (const expected of expectedTargets) {
+          const doc = await coll.findOne({ _id: expected.id } as never, { session });
+          const target = doc && l1RecordFromRow(docToL1RecordRow(doc as unknown as L1Doc));
+          if (!doc || !target || !matches(target) || l1RevisionToken(target) !== expected.token) {
+            return { status: "conflict", reason: "target_changed_or_out_of_scope" };
+          }
+          targets.push({ expected, doc });
+        }
+        if (current) {
+          return { status: "conflict", reason: "record_id_exists" };
+        }
+        const doc = l1RecordToDoc(record);
+        // Persist normalized defaults so row→record token matches writer scope.
+        const scope = l1Scope(record);
+        Object.assign(doc, { team_id: scope.teamId, user_id: scope.userId,
+          agent_id: scope.agentId, session_id: scope.sessionId, task_id: scope.taskId });
+        const inserted = await coll.insertOne(doc as never, { session });
+        if (!inserted.acknowledged) throw new Error("L1_COMMIT_INSERT_UNACKNOWLEDGED");
+        for (const target of targets) {
+          const deleted = await coll.deleteOne(target.doc, { session });
+          if (deleted.deletedCount !== 1) throw casConflict;
+        }
+        return { status: "committed" };
+      }, { readConcern: { level: "snapshot" }, writeConcern: { w: "majority" }, readPreference: "primary" });
+      if (!result) throw new Error("L1_COMMIT_TRANSACTION_ABORTED");
+      return result;
+    } catch (error) {
+      if (error === casConflict) return { status: "conflict", reason: "concurrent_modification" };
+      // A competing create-only insert may win after our snapshot was read.
+      // A later identical retry reconciles the committed record.
+      // Never label unknown transaction-commit results as success.
+      if (error instanceof MongoServerError && error.code === 11000) {
+        return { status: "conflict", reason: "record_id_exists" };
+      }
+      throw error;
+    } finally {
+      await session.endSession();
+    }
   }
 
   async deleteL1(recordId: string, filter?: IsolationFilter): Promise<boolean> {

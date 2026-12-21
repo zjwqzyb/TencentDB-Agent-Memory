@@ -1,3 +1,4 @@
+import { encodeMemoryMetadata } from "../../provenance/contract.js";
 /**
  * TcvdbMemoryStore: Tencent Cloud VectorDB backend implementing IMemoryStore.
  *
@@ -687,7 +688,7 @@ export class TcvdbMemoryStore implements IMemoryStore {
       timestamp_end: tsEnd,
       created_time_ms: isoToEpochMs(record.createdAt),
       updated_time_ms: isoToEpochMs(record.updatedAt),
-      metadata_json: JSON.stringify(record.metadata),
+      metadata_json: JSON.stringify(encodeMemoryMetadata(record.metadata, record.source_message_ids)),
       memory_type: DEFAULT_MEMORY_TYPE,
     };
     if (!this.embeddingEnabled) doc.vector = [1];
@@ -738,7 +739,7 @@ export class TcvdbMemoryStore implements IMemoryStore {
           timestamp_end: tsEnd,
           created_time_ms: isoToEpochMs(record.createdAt),
           updated_time_ms: isoToEpochMs(record.updatedAt),
-          metadata_json: JSON.stringify(record.metadata),
+          metadata_json: JSON.stringify(encodeMemoryMetadata(record.metadata, record.source_message_ids)),
           memory_type: DEFAULT_MEMORY_TYPE,
         };
         if (!this.embeddingEnabled) doc.vector = [1];
@@ -774,14 +775,15 @@ export class TcvdbMemoryStore implements IMemoryStore {
     }
   }
 
-  async deleteL1Batch(recordIds: string[]): Promise<boolean> {
+  async deleteL1Batch(recordIds: string[], filter?: IsolationFilter): Promise<boolean> {
     if (recordIds.length === 0) return true;
     try {
       await this._ensureInit();
       if (this.degraded) return false;
-      await this.client.deleteDoc(this.l1Collection, {
-        query: { documentIds: recordIds },
-      });
+      const filterExpr = joinFilter(buildIsolationConditions(filter));
+      const query: Record<string, unknown> = { documentIds: recordIds };
+      if (filterExpr) query.filter = filterExpr;
+      await this.client.deleteDoc(this.l1Collection, { query });
       return true;
     } catch (err) {
       this.logger?.warn(`${TAG} [L1-deleteBatch] FAILED: ${err instanceof Error ? err.message : String(err)}`);
@@ -857,7 +859,10 @@ export class TcvdbMemoryStore implements IMemoryStore {
   async queryL1Records(filter?: L1QueryFilter): Promise<L1RecordRow[]> {
     try {
       await this._ensureInit();
-      if (this.degraded) return [];
+      if (this.degraded) {
+        if (filter?.strict) throw new Error("L1_QUERY_DEGRADED");
+        return [];
+      }
 
       // Build filter expression
       const conditions = buildIsolationConditions(filter);
@@ -931,6 +936,7 @@ export class TcvdbMemoryStore implements IMemoryStore {
       }));
     } catch (err) {
       this.logger?.warn(`${TAG} [L1-query] FAILED: ${err instanceof Error ? err.message : String(err)}`);
+      if (filter?.strict) throw err;
       return [];
     }
   }

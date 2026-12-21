@@ -325,8 +325,8 @@ class TaskSelectionTests(unittest.TestCase):
         self.initialize()
         original = rt.validate
 
-        def racing(binding):
-            result = original(binding)
+        def racing(binding, task=None, session_id=None):
+            result = original(binding, task=task, session_id=session_id)
             with rt.db() as conn:
                 conn.execute(
                     "UPDATE sessions SET generation=2,task_id='concurrent' WHERE sid='isolated-test'"

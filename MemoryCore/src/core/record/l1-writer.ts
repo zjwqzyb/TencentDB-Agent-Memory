@@ -22,6 +22,11 @@ import type { EmbeddingService } from "../store/embedding.js";
 import type { StorageAdapter } from "../storage/adapter.js";
 import { StoragePaths } from "../storage/types.js";
 import type { Logger } from "../types.js";
+import { deriveProvenance, encodeMemoryMetadata, legacyProvenance, normalizeMemoryMetadata, readProvenance, sourceMessageIds } from "../provenance/contract.js";
+import { queryMemoryRecords, readMemoryRecords } from "./l1-reader.js";
+import { l1Hash, l1InputIdentity, l1RevisionToken, l1Scope, sameL1CommitRecord, L1CommitError, type L1CommitJournal } from "./l1-commit.js";
+import { commitStorage, commitJournalKey, readCommitJournal, writeCommitJournal, completeL1Commit, withL1CommitLock } from "./l1-commit-storage.js";
+import { assessL1Merge } from "./l1-merge-policy.js";
 
 // ============================
 // Types
@@ -39,6 +44,7 @@ export type MemoryType =
 
 /** Metadata for episodic memories (activity time range) */
 export interface EpisodicMetadata {
+  [key: string]: unknown;
   activity_start_time?: string; // ISO 8601
   activity_end_time?: string; // ISO 8601
 }
@@ -134,6 +140,10 @@ export interface DedupDecision {
   merged_priority?: number;
   /** Union of all related timestamps (for update/merge) */
   merged_timestamps?: string[];
+  /** Runtime safety verdict. Never trusted when read directly from model JSON. */
+  safety_reason?: string;
+  conflict?: boolean;
+  expected_targets?: Array<{ id: string; token: string }>;
 }
 
 const TAG = "[memory-tdai][l1-writer]";
@@ -160,196 +170,208 @@ export function generateMemoryId(): string {
  * v3: supports multi-target removal for update/merge.
  * v3.1: optional VectorStore + EmbeddingService for dual-write (JSONL + vector).
  */
-export async function writeMemory(params: {
+export interface WriteMemoryParams {
   memory: ExtractedMemory;
   decision: DedupDecision;
   baseDir: string;
   sessionKey: string;
   sessionId?: string;
   taskId?: string;
-  /** Tenancy isolation propagated into MemoryRecord and downstream store. */
   teamId?: string;
   userId?: string;
   agentId?: string;
   logger?: Logger;
-  /** Optional vector store for dual-write (JSONL + vector DB) */
   vectorStore?: IMemoryStore;
-  /** Optional embedding service (required when vectorStore is provided) */
   embeddingService?: EmbeddingService;
-  /** StorageAdapter for file operations (COS/local). Falls back to fs when absent. */
   storage?: StorageAdapter;
-}): Promise<MemoryRecord | null> {
-  const { memory, decision, baseDir, sessionKey, sessionId, taskId, teamId, userId, agentId, logger, vectorStore, embeddingService, storage } = params;
+  /** Internal, explicitly authorized same-owner session inventory. Never derived from model output. */
+  sharedSessions?: ReadonlyArray<{ sessionId: string; sessionKey: string }>;
+}
 
-  if (decision.action === "skip") {
-    logger?.debug?.(`${TAG} Skipping memory: ${memory.content.slice(0, 50)}...`);
-    return null;
-  }
+export async function writeMemory(params: WriteMemoryParams): Promise<MemoryRecord | null> {
+  return withL1CommitLock(params.baseDir, !params.vectorStore, async () => writeMemoryLocked(params));
+}
 
-  const now = new Date().toISOString();
-
-  let nextVersion = 0;
-  if ((decision.action === "update" || decision.action === "merge") && decision.target_ids.length > 0 && vectorStore) {
-    try {
-      const existing = await vectorStore.queryL1Records({ recordIds: decision.target_ids });
-      const maxVersion = existing.reduce((max, row) => Math.max(max, row.version ?? 0), 0);
-      nextVersion = maxVersion + 1;
-    } catch (err) {
-      logger?.warn?.(`${TAG} Failed to read existing memory version, defaulting to v0: ${err instanceof Error ? err.message : String(err)}`);
+async function writeMemoryLocked(params: WriteMemoryParams): Promise<MemoryRecord | null> {
+  const { memory, baseDir, logger, vectorStore, embeddingService } = params;
+  let decision = { ...params.decision };
+  const scope = l1Scope({ ...params, sessionId: params.sessionId || DEFAULT_ISOLATION_ID });
+  const adapter = commitStorage(baseDir, params.storage);
+  if (!vectorStore && adapter.getBackend().type !== "local") throw new L1CommitError("file_only_backend_requires_atomic_commit");
+  const operationId = l1InputIdentity(memory, scope);
+  const incomingEvidence = readProvenance(memory.metadata, memory.content);
+  for (const [field, key] of [["team_id", "teamId"], ["user_id", "userId"], ["agent_id", "agentId"],
+    ["session_id", "sessionId"], ["task_id", "taskId"]] as const) {
+    if (incomingEvidence.scope[field] && incomingEvidence.scope[field] !== scope[key]) {
+      throw new L1CommitError("incoming_scope_mismatch", operationId);
     }
   }
-
-  // Determine final content, type, priority based on action
-  let finalContent: string;
-  let finalType: MemoryType;
-  let finalPriority: number;
-  let finalTimestamps: string[];
-
-  if (decision.action === "merge" || decision.action === "update") {
-    finalContent = decision.merged_content ?? memory.content;
-    finalType = decision.merged_type ?? memory.type;
-    finalPriority = decision.merged_priority ?? memory.priority;
-    finalTimestamps = decision.merged_timestamps ?? [now];
-  } else {
-    // store
-    finalContent = memory.content;
-    finalType = memory.type;
-    finalPriority = memory.priority;
-    finalTimestamps = [now];
+  const journalKey = commitJournalKey(scope, operationId);
+  let journal = await readCommitJournal(adapter, journalKey);
+  const matchesOwner = (r: MemoryRecord) => {
+    const s = l1Scope(r);
+    return s.teamId === scope.teamId && s.userId === scope.userId && s.agentId === scope.agentId && s.taskId === scope.taskId
+      && ((s.sessionId === scope.sessionId && s.sessionKey === scope.sessionKey)
+        || params.sharedSessions?.some((v) => v.sessionId === s.sessionId && v.sessionKey === s.sessionKey));
+  };
+  if (journal && (journal.operation_id !== operationId || l1Hash(journal.filter) !== l1Hash(scope))) {
+    throw new L1CommitError("journal_identity_mismatch", operationId);
   }
+  if (journal?.state === "committed") return journal.record;
+  // A confirmed CAS conflict made no backend changes. A fresh decision may safely replan.
+  if (journal?.state === "conflict") journal = null;
 
-  const record: MemoryRecord = {
-    id: decision.record_id || generateMemoryId(),
-    content: finalContent,
-    type: finalType,
-    priority: finalPriority,
-    scene_name: memory.scene_name,
-    source_message_ids: memory.source_message_ids,
-    metadata: memory.metadata,
-    timestamps: finalTimestamps,
-    createdAt: now,
-    updatedAt: now,
-    version: nextVersion,
-    sessionKey,
-    sessionId: sessionId || DEFAULT_ISOLATION_ID,
-    taskId,
-    teamId,
-    // Tenancy isolation — propagated end-to-end so SQLite / TCVDB upsert
-    // can persist the row's owner. Empty strings preserve pre-isolation
-    // behaviour for callers that haven't been updated yet.
-    userId: userId || DEFAULT_ISOLATION_ID,
-    agentId: agentId || DEFAULT_ISOLATION_ID,
-  };
-
-  const shardDate = formatLocalDate(new Date());
-  const recordKey = StoragePaths.record(shardDate);
-
-  // Helper: append a JSONL line
-  // - standalone (no storage): write to local fs
-  // - service (storage provided): write via StorageAdapter, no fs fallback
-  //
-  // Guard log (CR-2 fix, 2026-05-19): if storage is absent, emit a warn so any
-  // missed wiring (e.g. caller forgot to pass storage in service mode) is
-  // immediately visible instead of silently writing to ephemeral pod fs.
-  // In standalone mode this warn is benign — the gateway auto-wires a
-  // LocalStorageBackend at startup (server.ts:199-203), so storage should
-  // normally be defined. Seeing this warn = caller forgot to pass it.
-  const appendRecord = async (line: string) => {
-    if (storage) {
-      await storage.appendFile(recordKey, line);
-    } else {
-      logger?.warn?.(
-        `${TAG} [CR-2 guard] writeMemory called without storage adapter; ` +
-        `falling back to local fs at ${baseDir}/records/${shardDate}.jsonl. ` +
-        `In service mode this means JSONL is written to ephemeral pod fs and ` +
-        `will be lost on restart. Caller must pass 'storage' to writeMemory.`,
-      );
-      const fs = await import("node:fs/promises");
-      const path = await import("node:path");
-      const recordsDir = path.default.join(baseDir, "records");
-      await fs.default.mkdir(recordsDir, { recursive: true });
-      await fs.default.appendFile(path.default.join(recordsDir, `${shardDate}.jsonl`), line, "utf-8");
-    }
-  };
-
-  if ((decision.action === "update" || decision.action === "merge") && decision.target_ids.length > 0) {
-    // Remove target records from VectorStore (real-time deletion for retrieval accuracy).
-    // JSONL is append-only — old records remain in files and are cleaned up periodically
-    // by memory-cleaner (which reconciles against VectorStore as source of truth).
-    if (vectorStore) {
+  if (!journal) {
+    const requested = [...new Set(decision.target_ids)];
+    let previousRecords: MemoryRecord[] = [];
+    let targetReadFailed = false;
+    if (requested.length) {
       try {
-        const deleteFilter = teamId || userId || agentId || sessionId
-          ? { teamId, userId, agentId, sessionId: sessionId || undefined, sessionKey }
-          : undefined;
-        if (deleteFilter) {
-          await vectorStore.deleteL1Batch(decision.target_ids, deleteFilter);
-        } else {
-          await vectorStore.deleteL1Batch(decision.target_ids);
-        }
-        logger?.debug?.(`${TAG} VectorStore: deleted ${decision.target_ids.length} target record(s) for ${decision.action}`);
+        const existing = vectorStore
+          ? await queryMemoryRecords(vectorStore, { strict: true, recordIds: requested, teamId: scope.teamId, userId: scope.userId,
+              agentId: scope.agentId, taskId: scope.taskId, ...(params.sharedSessions?.length ? {} : { sessionId: scope.sessionId, sessionKey: scope.sessionKey }) }, logger)
+          : params.sharedSessions?.length
+            ? (await Promise.all([scope, ...params.sharedSessions].map((s) => readMemoryRecords(s.sessionKey, baseDir, logger, adapter, { strict: true })))).flat()
+            : await readMemoryRecords(scope.sessionKey, baseDir, logger, adapter, { strict: true });
+        previousRecords = existing.filter((row) => requested.includes(row.id) && matchesOwner(row));
       } catch (err) {
-        logger?.warn?.(
-          `${TAG} VectorStore delete failed for ${decision.action}: ${err instanceof Error ? err.message : String(err)}`,
-        );
+        targetReadFailed = true;
+        logger?.warn?.(`${TAG} Scoped predecessor read failed; no replacement: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
-    try {
-      await appendRecord(JSON.stringify(record) + "\n");
-    } catch (err) {
-      logger?.warn?.(`${TAG} JSONL append failed (non-fatal, VDB write continues): ${err instanceof Error ? err.message : String(err)}`);
+    if (targetReadFailed) throw new L1CommitError("target_read_failed", operationId);
+    const complete = !targetReadFailed && requested.length === previousRecords.length;
+    const expected = decision.expected_targets;
+    if (expected && previousRecords.some((r) => expected.find((e) => e.id === r.id)?.token !== l1RevisionToken(r))) {
+      throw new L1CommitError("candidate_revision_changed", operationId);
     }
-    logger?.debug?.(`${TAG} ${decision.action} memory: removed [${decision.target_ids.join(",")}] from VectorStore → ${record.id}: ${finalContent.slice(0, 80)}...`);
-  } else {
-    // store: append a new line
-    try {
-      await appendRecord(JSON.stringify(record) + "\n");
-    } catch (err) {
-      logger?.warn?.(`${TAG} JSONL append failed (non-fatal, VDB write continues): ${err instanceof Error ? err.message : String(err)}`);
+    // Aggregated provenance has a null envelope session but retains each source's
+    // session. Only a caller-supplied inventory may authorize that lineage.
+    const sessionInventory = params.sharedSessions?.length
+      ? new Set([scope.sessionId, ...params.sharedSessions.map((s) => s.sessionId)]) : undefined;
+    const authorizedSessions = sessionInventory && [memory, ...previousRecords].every((item) =>
+      readProvenance(item.metadata, item.content).source_refs.every((ref) =>
+        ref.scope.team_id === scope.teamId && ref.scope.user_id === scope.userId
+        && ref.scope.agent_id === scope.agentId && (ref.scope.task_id || "") === scope.taskId
+        && !!ref.scope.session_id && sessionInventory.has(ref.scope.session_id)))
+      ? sessionInventory : undefined;
+    const assessed = assessL1Merge(memory, previousRecords, decision, { authorizedSessions });
+    let conflict = !!decision.conflict || assessed.conflict;
+    let reason = decision.safety_reason || assessed.reason;
+    if (!complete && ["update", "merge", "skip"].includes(decision.action)) {
+      conflict = true; reason = targetReadFailed ? "target_read_failed" : "missing_target_lineage";
+      decision = { ...decision, action: "store" };
+    } else decision = { ...decision, action: assessed.action };
+    if (decision.action === "skip") return null;
+    const replacing = decision.action === "merge" || decision.action === "update";
+    const targets = replacing ? previousRecords : [];
+    if (targets.length && vectorStore && !vectorStore.commitL1Replacement) {
+      throw new L1CommitError("atomic_replacement_unsupported", operationId);
     }
-    logger?.debug?.(`${TAG} Stored memory ${record.id}: ${finalContent.slice(0, 80)}...`);
+    const now = new Date().toISOString();
+    // Only a policy-approved decision may rewrite text. Unsafe decisions preserve the incoming claim verbatim.
+    const content = memory.content;
+    const { l1_commit: _untrustedCommit, l1_conflict: _untrustedConflict, ...businessMetadata } = memory.metadata;
+    let metadata = normalizeMemoryMetadata(encodeMemoryMetadata(businessMetadata, memory.source_message_ids), memory.content);
+    let sourceIds = sourceMessageIds(metadata);
+    if (replacing) {
+      const current = readProvenance(metadata, memory.content);
+      sourceIds = [...new Set([...sourceIds, ...targets.flatMap((r) => r.source_message_ids)])].sort();
+      metadata = encodeMemoryMetadata({ ...metadata, provenance: deriveProvenance({ content,
+        inputs: [current, ...targets.map((r) => readProvenance(r.metadata, r.content))],
+        generation: current.generation, supersedes: targets.map((r) => r.id) }) }, sourceIds);
+    }
+    if (conflict) {
+      const provenance = readProvenance(metadata, content);
+      provenance.status = "unverified";
+      provenance.issues = [...new Set([...provenance.issues, reason || "unresolved_merge_conflict"])];
+      metadata = { ...metadata, provenance, l1_conflict: { status: "unresolved", reason,
+        target_ids: previousRecords.map((r) => r.id) } };
+    }
+    // Event history comes from validated source evidence, never model timestamps or commit time.
+    const timestamps = [...new Set(readProvenance(metadata, content).source_refs.map((r) => r.event_time)
+      .filter((t): t is string => !!t))].sort();
+    const stableEventId = l1Hash({ scope, sources: sourceIds });
+    metadata = { ...metadata, l1_commit: { operation_id: operationId, journal_key: journalKey, event_id: stableEventId,
+      previous_ids: targets.map((r) => r.id), action: decision.action, safety_reason: reason } };
+    const record: MemoryRecord = { id: `l1_${operationId}`, content,
+      type: memory.type,
+      priority: replacing ? Math.min(memory.priority, ...targets.map((r) => r.priority)) : memory.priority,
+      scene_name: memory.scene_name, source_message_ids: sourceIds, metadata, timestamps,
+      createdAt: now, updatedAt: now, version: targets.length ? Math.max(...targets.map((r) => r.version ?? 0)) + 1 : 1,
+      ...scope };
+    // Do not permit a model proposal to overwrite an existing identity by claiming its ID.
+    if (targets.some((r) => r.id === record.id)) throw new L1CommitError("replacement_reuses_target_id", operationId);
+    journal = { schema_version: 1, operation_id: operationId, state: "prepared", record,
+      previous_records: targets, expected_targets: targets.map((r) => ({ id: r.id, token: l1RevisionToken(r) })),
+      filter: scope, recorded_at: now };
+    await writeCommitJournal(adapter, journalKey, journal);
   }
-
-  // === Vector Store dual-write ===
-  if (vectorStore) {
-    try {
-      logger?.debug?.(
-        `${TAG} [vec-dual-write] START id=${record.id}, contentLen=${record.content.length}, ` +
-        `content="${record.content.slice(0, 80)}..."`,
-      );
-
+  // A prepared journal is recovery evidence, never a durable sharing grant.
+  // Recheck today's explicit inventory even when this operation was prepared
+  // with a broader inventory before its outcome became unknown.
+  const retrySessions = new Set([scope.sessionId, ...(params.sharedSessions ?? []).map((s) => s.sessionId)]);
+  if (journal.previous_records.some((prior) => !matchesOwner(prior)
+    || readProvenance(prior.metadata, prior.content).source_refs.some((ref) =>
+      ref.scope.team_id !== scope.teamId || ref.scope.user_id !== scope.userId || ref.scope.agent_id !== scope.agentId
+      || (ref.scope.task_id || "") !== scope.taskId || !ref.scope.session_id || !retrySessions.has(ref.scope.session_id)))) {
+    throw new L1CommitError("retry_scope_not_authorized", operationId);
+  }
+  let record = journal.record;
+  // Archive must succeed before destructive changes. Prepared entries remain invisible to JSONL readers.
+  const shardDate = record.createdAt.slice(0, 10);
+  const recordKey = StoragePaths.record(shardDate);
+  const archive = await adapter.readFile(recordKey) ?? "";
+  const alreadyArchived = archive.split("\n").some((line) => {
+    try { const r = JSON.parse(line) as MemoryRecord; return r.id === record.id && sameL1CommitRecord(r, record); }
+    catch { return false; }
+  });
+  if (!alreadyArchived) await adapter.appendFile(recordKey, (archive && !archive.endsWith("\n") ? "\n" : "") + JSON.stringify(record) + "\n");
+  try {
+    if (vectorStore) {
       let embedding: Float32Array | undefined;
-
       if (embeddingService) {
-        try {
-          embedding = await embeddingService.embed(record.content);
-          logger?.debug?.(
-            `${TAG} [vec-dual-write] Embedding OK: dims=${embedding.length}, ` +
-            `norm=${Math.sqrt(Array.from(embedding).reduce((s, v) => s + v * v, 0)).toFixed(4)}`,
-          );
-        } catch (embedErr) {
-          // Embedding failed — pass undefined to upsert() which writes
-          // metadata + FTS only, skipping the vec0 table.
-          logger?.warn(
-            `${TAG} [vec-dual-write] Embedding FAILED for id=${record.id}, ` +
-            `will write metadata only: ${embedErr instanceof Error ? embedErr.message : String(embedErr)}`,
-          );
-        }
+        try { embedding = await embeddingService.embed(record.content); }
+        catch { logger?.warn?.(`${TAG} Embedding unavailable; committing metadata and FTS only`); }
       }
-
-      const upsertOk = await vectorStore.upsertL1(record, embedding);
-      logger?.debug?.(`${TAG} [vec-dual-write] upsert result=${upsertOk} id=${record.id}`);
-    } catch (err) {
-      // Vector write failure should NOT block the main JSONL write
-      logger?.warn?.(
-        `${TAG} [vec-dual-write] FAILED (JSONL already written) id=${record.id}: ${err instanceof Error ? err.message : String(err)}`,
-      );
+      if (vectorStore.commitL1Replacement) {
+        const filter = journal.previous_records.some((r) => r.sessionId !== record.sessionId || r.sessionKey !== record.sessionKey)
+          ? { teamId: scope.teamId, userId: scope.userId, agentId: scope.agentId, taskId: scope.taskId }
+          : scope;
+        const result = await vectorStore.commitL1Replacement({ record, embedding, expectedTargets: journal.expected_targets, filter });
+        if (result.status === "conflict") {
+          journal = { ...journal, state: "conflict", reason: result.reason || "cas_conflict" };
+          await writeCommitJournal(adapter, journalKey, journal);
+          throw new L1CommitError(journal.reason!, operationId);
+        }
+        if (result.status === "already_committed") {
+          const persisted = (await queryMemoryRecords(vectorStore, { strict: true, recordIds: [record.id], ...scope }))[0];
+          if (!persisted || !sameL1CommitRecord(persisted, record)) throw new L1CommitError("commit_readback_mismatch", operationId);
+          const preparedToken = l1RevisionToken(record);
+          record = persisted;
+          journal = { ...journal, record };
+          if (l1RevisionToken(persisted) !== preparedToken) await adapter.appendFile(recordKey, JSON.stringify(record) + "\n");
+        }
+      } else {
+        if (journal.expected_targets.length) throw new L1CommitError("atomic_replacement_unsupported", operationId);
+        const existing = (await queryMemoryRecords(vectorStore, { strict: true, recordIds: [record.id], ...scope })).filter((r) => r.id === record.id);
+        if (existing.length && !sameL1CommitRecord(existing[0], record)) throw new L1CommitError("record_identity_conflict", operationId);
+        if (!existing.length && !await vectorStore.upsertL1(record, embedding)) throw new L1CommitError("upsert_not_acknowledged", operationId);
+      }
+    } else {
+      const existing = params.sharedSessions?.length
+        ? (await Promise.all([scope, ...params.sharedSessions].map((s) => readMemoryRecords(s.sessionKey, baseDir, logger, adapter, { strict: true })))).flat()
+        : await readMemoryRecords(scope.sessionKey, baseDir, logger, adapter, { strict: true });
+      if (journal.expected_targets.some((e) => !existing.some((r) => r.id === e.id && matchesOwner(r) && l1RevisionToken(r) === e.token))) {
+        throw new L1CommitError("candidate_revision_changed", operationId);
+      }
     }
-  } else {
-    logger?.debug?.(
-      `${TAG} [vec-dual-write] SKIPPED id=${record.id}: vectorStore=${!!vectorStore}`,
-    );
+  } catch (err) {
+    if (err instanceof L1CommitError) throw err;
+    throw new L1CommitError("backend_commit_failed", operationId);
   }
-
+  // A receipt failure is a partial commit. Retrying resolves the identical persisted operation.
+  await completeL1Commit(adapter, journalKey, journal);
   return record;
 }
 

@@ -7,6 +7,8 @@ export interface SceneBlockMeta {
   updated: string;
   summary: string;
   heat: number;
+  /** Machine evidence travels with the Markdown across all profile backends. */
+  metadata?: Record<string, unknown>;
 }
 
 export interface SceneBlock {
@@ -42,6 +44,7 @@ export function parseSceneBlock(raw: string, filename: string): SceneBlock {
     updated: extractMetaField(metaBlock, "updated"),
     summary: extractMetaField(metaBlock, "summary"),
     heat: parseInt(extractMetaField(metaBlock, "heat"), 10) || 0,
+    ...parseMetadata(extractMetaField(metaBlock, "metadata")),
   };
 
   return { filename, meta, content };
@@ -64,8 +67,20 @@ export function formatMeta(meta: SceneBlockMeta): string {
     `updated: ${meta.updated}`,
     `summary: ${meta.summary}`,
     `heat: ${meta.heat}`,
+    ...(meta.metadata ? [`metadata: ${JSON.stringify(meta.metadata)}`] : []),
     META_END,
   ].join("\n");
+}
+
+function parseMetadata(value: string): { metadata?: Record<string, unknown> } {
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? { metadata: parsed as Record<string, unknown> }
+      : {};
+  } catch {
+    return {};
+  }
 }
 
 function extractMetaField(metaBlock: string, field: string): string {

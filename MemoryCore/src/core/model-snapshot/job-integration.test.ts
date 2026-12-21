@@ -14,13 +14,13 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 
 const captured = vi.hoisted(() => {
   return {
-    created: [] as Array<{ job: string; llmRunner: any }>,
+    created: [] as Array<{ job: string; llmRunner: any; generation: any }>,
   };
 });
 
 vi.mock("../../utils/pipeline-factory.js", () => {
   const record = (job: string, opts: any) => {
-    captured.created.push({ job, llmRunner: opts.llmRunner });
+    captured.created.push({ job, llmRunner: opts.llmRunner, generation: opts.generation });
   };
   return {
     L1_BATCH_PROCESS: 10,
@@ -211,6 +211,8 @@ describe("managed snapshot → memory L1/L2/L3 jobs", () => {
     expect(recorded[0].url).toBe("/v1/chat/completions");
     expect(recorded[0].headers.authorization).toBe("Bearer sk-v1");
     expect(recorded[0].body.model).toBe("deepseek-chat");
+    expect(captured.created[0].generation).toMatchObject({ model: "deepseek-chat", model_config_version: 1 });
+    expect(JSON.stringify(captured.created[0].generation)).not.toMatch(/sk-v1|trap-key/);
   });
 
   it("L2 and L3 hit the managed endpoint/model/credential", async () => {
@@ -221,6 +223,7 @@ describe("managed snapshot → memory L1/L2/L3 jobs", () => {
     expect(trapHits).toBe(0);
     const models = recorded.map((r) => r.body.model);
     expect(models).toEqual(["glm-4", "glm-4", "glm-4"]);
+    for (const job of captured.created) expect(job.generation).toMatchObject({ model: "glm-4", model_config_version: 2 });
     for (const req of recorded) {
       expect(req.url).toBe("/v1/chat/completions");
       expect(req.headers.authorization).toBe("Bearer sk-v2");

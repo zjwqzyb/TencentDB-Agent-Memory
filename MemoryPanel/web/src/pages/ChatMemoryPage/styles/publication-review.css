@@ -1,0 +1,204 @@
+._publication-review {
+  color: var(--tea-color-text-primary);
+  line-height: 1.6;
+  min-width: 0;
+}
+
+._publication-review h3,
+._publication-review h4,
+._publication-review p {
+  margin: 0 0 8px;
+}
+
+._publication-review-toolbar,
+._publication-review-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+._publication-review-toolbar {
+  justify-content: space-between;
+  margin-bottom: 16px;
+}
+
+._publication-review-layout {
+  display: grid;
+  grid-template-columns: minmax(170px, 220px) minmax(0, 1fr);
+  gap: 16px;
+}
+
+._publication-review-list {
+  padding: 0;
+  margin: 8px 0 0;
+  list-style: none;
+  max-height: 55vh;
+  overflow-y: auto;
+}
+
+._publication-review-list li + li {
+  margin-top: 8px;
+}
+
+._publication-review-candidate {
+  display: grid;
+  gap: 4px;
+  padding: 12px;
+  width: 100%;
+  border: 1px solid var(--tea-color-border-primary-default);
+  border-radius: 6px;
+  text-align: left;
+  color: var(--tea-color-text-primary);
+  background: var(--tea-color-bg-primary-default);
+  font: inherit;
+  cursor: pointer;
+}
+
+._publication-review-candidate[aria-pressed='true'] {
+  border-color: var(--tea-color-border-brand-default);
+  background: var(--tea-color-bg-brand-lighten-default);
+}
+
+._publication-review-candidate:hover:not(:disabled) {
+  background: var(--tea-color-bg-secondary-default);
+}
+
+._publication-review button:focus-visible,
+._publication-review select:focus-visible,
+._publication-review input:focus-visible,
+._publication-review textarea:focus-visible,
+._publication-review summary:focus-visible {
+  outline: 2px solid var(--tea-color-border-brand-default);
+  outline-offset: 3px;
+}
+
+._publication-review button:disabled {
+  cursor: not-allowed;
+  opacity: 0.65;
+}
+
+._publication-review-id {
+  font-family: var(--font-mono);
+  overflow-wrap: anywhere;
+  font-size: 12px;
+}
+
+._publication-review-hint {
+  color: var(--tea-color-text-secondary);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+._publication-review-section {
+  min-width: 0;
+  margin-bottom: 16px;
+  padding: 16px;
+  border: 1px solid var(--tea-color-border-primary-default);
+  border-radius: 6px;
+}
+
+._publication-review-error {
+  padding: 12px;
+  margin: 0 0 16px;
+  border: 1px solid var(--tea-color-border-error-default, var(--tea-color-border-primary-default));
+  border-radius: 6px;
+  color: var(--tea-color-text-error-default, var(--tea-color-text-primary));
+  background: var(--tea-color-bg-error-lighten-default, var(--tea-color-bg-secondary-default));
+  overflow-wrap: anywhere;
+}
+
+._publication-review-diff {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin: 8px 0 16px;
+}
+
+._publication-review pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.7;
+  padding: 12px;
+  margin: 8px 0;
+  max-height: 360px;
+  overflow: auto;
+  background: var(--tea-color-bg-secondary-default);
+  border-radius: 4px;
+}
+
+._publication-review details {
+  min-width: 0;
+  margin: 8px 0;
+}
+
+._publication-review summary {
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+._publication-review-field {
+  display: grid;
+  gap: 6px;
+  margin-bottom: 12px;
+  min-width: 0;
+}
+
+._publication-review select {
+  width: 100%;
+  min-height: 32px;
+  padding: 4px 8px;
+  background: var(--tea-color-bg-primary-default);
+  border: 1px solid var(--tea-color-border-primary-default);
+  border-radius: 4px;
+  color: var(--tea-color-text-primary);
+  font: inherit;
+}
+
+._publication-review-evidence {
+  border: 0;
+  padding: 0;
+  margin: 0 0 12px;
+  min-width: 0;
+}
+
+._publication-review-evidence label {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 4px 0;
+  min-height: 24px;
+  overflow-wrap: anywhere;
+}
+
+._publication-review-edit textarea {
+  min-height: 160px;
+  font-family: var(--font-mono);
+}
+
+._publication-review-history {
+  padding-left: 20px;
+}
+
+._publication-review-history li {
+  margin-bottom: 12px;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 760px) {
+  ._publication-review-layout,
+  ._publication-review-diff {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  ._publication-review-list {
+    max-height: 220px;
+  }
+
+  ._publication-review-section {
+    padding: 12px;
+  }
+}

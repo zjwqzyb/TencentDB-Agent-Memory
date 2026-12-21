@@ -9,6 +9,7 @@ import { stripScenarioMeta, copyToClipboard } from '../utils/memory-utils';
 import { useUserDisplayName } from '@/services/user-profile-store';
 import { tea } from '@/lib/tea-bridge';
 import { MarkdownView } from '@/components/MarkdownView';
+import { PublicationReview } from './PublicationReview';
 import type { ChatMemorySearchHit } from '@/lib/teamApi';
 import {
   AppIcon,
@@ -471,6 +472,16 @@ export function BlockDetail({
       : undefined;
   // 上传者展示名（回退 user_id）
   const uploaderName = useUserDisplayName(block.uploaded_by_user_id);
+  // Borrowed blocks may expose the viewing Agent in agent_id. The asset ID,
+  // matching the backend parser, identifies the actual owner and team.
+  const publicationMarker = block.id.lastIndexOf('-agt');
+  const publicationScope =
+    block.id.startsWith('chat_memory-') && publicationMarker > 12
+      ? {
+          teamId: block.id.slice(12, publicationMarker),
+          agentId: block.id.slice(publicationMarker + 1),
+        }
+      : null;
 
   // ── 编辑（L1/L2/L3）──
   const [editing, setEditing] = useState<{
@@ -482,11 +493,10 @@ export function BlockDetail({
   const [saving, setSaving] = useState(false);
 
   function openEdit(item: AtomicItem) {
-    if (layer === 'L0') return;
-    // L2 正文带 META 头，编辑框只展示纯正文（写回时后端会用现有 META 重建）。
-    const draft = layer === 'L2' ? stripScenarioMeta(item.body) : item.body;
-    setEditing({ layer: layer as 'L1' | 'L2' | 'L3', id: item.id, title: item.title });
-    setEditContent(draft);
+    // L2/L3 revisions go through immutable candidates and review publication.
+    if (layer !== 'L1') return;
+    setEditing({ layer, id: item.id, title: item.title });
+    setEditContent(item.body);
   }
   async function saveEdit() {
     if (!editing || !onSaveLayerItem) return;
@@ -644,6 +654,15 @@ export function BlockDetail({
         {/* 右侧操作区：手动刷新 + 浏览/搜索模式切换横向排列。
             刷新对所有层可用，紧邻模式切换控件左侧；模式切换仅 L0 / L1 出现。 */}
         <div className="_memory-detail-header-actions">
+          {publicationScope && (
+            <PublicationReview
+              key={block.id}
+              teamId={publicationScope.teamId}
+              agentId={publicationScope.agentId}
+              assetId={block.id}
+              onPublished={onRefresh}
+            />
+          )}
           {/* 浏览 / 搜索 模式切换 + 模式对应控件（仅 L0 / L1）。
               浏览：时间范围筛选器；搜索：搜索框。二者互斥，消除「控件在但没用」的误导。 */}
           {searchable && (showTimeFilter || onSearchLayer) && (
@@ -1002,7 +1021,7 @@ export function BlockDetail({
               items={searchResults!}
               loadingItemId={layerItemLoadingId}
               timeFiltered={layer === 'L1' && showTimeFilter && !isSearching}
-              canEdit={canEdit && !!onSaveLayerItem}
+              canEdit={layer === 'L1' && canEdit && !!onSaveLayerItem}
               onEdit={openEdit}
             />
           )
@@ -1012,7 +1031,7 @@ export function BlockDetail({
             items={block.layers.L2}
             onLoadItem={onLayerItemLoad}
             loadingItemId={layerItemLoadingId}
-            canEdit={canEdit && !!onSaveLayerItem}
+            canEdit={false}
             onEdit={openEdit}
           />
         ) : (
@@ -1021,7 +1040,7 @@ export function BlockDetail({
             items={block.layers[layer]}
             loadingItemId={layerItemLoadingId}
             timeFiltered={layer === 'L1' && showTimeFilter && !isSearching}
-            canEdit={canEdit && !!onSaveLayerItem}
+            canEdit={layer === 'L1' && canEdit && !!onSaveLayerItem}
             onEdit={openEdit}
           />
         )}

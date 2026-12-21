@@ -8,6 +8,15 @@
 
 import type { ConversationMessage } from "../conversation/l0-recorder.js";
 
+const PROVENANCE_INSTRUCTIONS = `【证据归因约束】
+- 每条 memory 的 source_message_ids 必须是非空字符串数组，逐字引用下方实际消息 ID，不得造 ID、填数字或引用未提供的消息。
+- 可以同时引用背景消息以保留条件，但每条 memory 至少引用一条待提取的新消息；不得只从背景中生成记忆。
+- 每条 memory 另填顶级 claim_type，枚举为 user_requirement、observed_fact、execution_result、assistant_suggestion、unverified_judgment、mixed、unknown。type 仍按各模式原有分类填写，两者含义不同。
+- 依据角色归因。用户明确要求只适用于原有时间与范围；助手建议或自述完成不能改成用户批准或工具执行证据。只有工具回执可支持 execution_result，成功回执也不等于人类批准规则。
+- 所有生成候选的 confirmation_status 永远是 unconfirmed。不要生成 provenance、source_refs、证据认证、生成版本或已确认状态，程序会从合法输入构建这些字段。
+- 保留项目、任务、版本、适用条件、否定和例外；未知时间或范围明确未知。event_time 为事件时间，recorded_at 为采集时间，timestamp 可能只是游标，不能用采集时间或生成时间替代未知事件时间。
+- metadata 仅包含原有业务元数据；任何模型输出的归因均只是待核验提议，不能提升为团队政策。`;
+
 // ============================
 // System Prompt
 // ============================
@@ -372,7 +381,7 @@ metadata 字段说明：
 请严格按上述 JSON 数组格式输出，不要输出任何额外的 Markdown 代码块修饰符（如 \`\`\`json）或解释文本。`;
 
 export function getExtractMemoriesSystemPrompt(mode: MemoryPromptMode = "chat"): string {
-  return mode === "code" ? EXTRACT_WORK_MEMORIES_SYSTEM_PROMPT : EXTRACT_MEMORIES_SYSTEM_PROMPT;
+  return `${mode === "code" ? EXTRACT_WORK_MEMORIES_SYSTEM_PROMPT : EXTRACT_MEMORIES_SYSTEM_PROMPT}\n\n${PROVENANCE_INSTRUCTIONS}`;
 }
 
 // ============================
@@ -395,23 +404,34 @@ export function formatExtractionPrompt(params: {
 
   const bgText = backgroundMessages.length > 0
     ? backgroundMessages
-        .map((m) => `[${m.id}] [${m.role}] [${new Date(m.timestamp).toISOString()}]: ${m.content}`)
+        .map(formatMessage)
         .join("\n\n")
     : "无";
 
   const newText = newMessages
-    .map((m) => `[${m.id}] [${m.role}] [${new Date(m.timestamp).toISOString()}]: ${m.content}`)
+    .map(formatMessage)
     .join("\n\n");
 
   return `**输出语言**：根据下方"待提取的新消息"中 user 发言的主导语言书写 \`scene_name\` 和 memory \`content\`。
 
 【上一个情境】：${previousSceneName}
 
-【背景对话】（仅供理解上下文推断关系/时间，严禁从中提取记忆）：
+【背景对话】（仅供理解条件，可与新消息共同引用；严禁仅从背景中提取记忆）：
 ${bgText}
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-【待提取的新消息】（务必结合 timestamp 推算时间，只从这里提取记忆！）：
+【待提取的新消息】（只依据已知 event_time 理解时间；未知则保持未知，每条记忆至少引用一条这里的消息）：
 ${newText}`;
+}
+
+function formatMessage(message: ConversationMessage): string {
+  const toIso = (value: unknown): string | null => {
+    const ms = typeof value === "string" && value ? Date.parse(value) : value;
+    return typeof ms === "number" && Number.isFinite(ms) && ms > 0 && ms <= 8.64e15
+      ? new Date(ms).toISOString() : null;
+  };
+  const eventTime = message.event_time !== undefined ? toIso(message.event_time) : toIso(message.timestamp);
+  const recordedAt = toIso(message.recorded_at ?? message.recordedAt ?? message.recordedAtMs);
+  return `[${message.id}] [${message.role}] ${JSON.stringify({ event_time: eventTime, recorded_at: recordedAt })}: ${message.content}`;
 }

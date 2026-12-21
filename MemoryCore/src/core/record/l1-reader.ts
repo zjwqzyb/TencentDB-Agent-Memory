@@ -11,10 +11,12 @@
  *    `records/YYYY-MM-DD.jsonl` files. Used when VectorStore is unavailable or degraded.
  */
 
-import type { MemoryRecord, MemoryType, EpisodicMetadata } from "./l1-writer.js";
+import type { MemoryRecord, MemoryType } from "./l1-writer.js";
 import type { IMemoryStore, L1RecordRow, L1QueryFilter } from "../store/types.js";
 import type { StorageAdapter } from "../storage/adapter.js";
 import { StoragePaths } from "../storage/types.js";
+import { encodeMemoryMetadata, normalizeMemoryMetadata, sourceMessageIds } from "../provenance/contract.js";
+import { commitStorage, committedL1Records } from "./l1-commit-storage.js";
 
 // Re-export types that readers need
 export type { MemoryRecord, MemoryType, EpisodicMetadata } from "./l1-writer.js";
@@ -22,6 +24,11 @@ export type { L1QueryFilter } from "../store/types.js";
 import type { Logger } from "../types.js";
 
 const TAG = "[memory-tdai] [l1-reader]";
+
+export interface L1ReadOptions {
+  /** Mutation callers must distinguish an unreadable archive from an empty one. */
+  strict?: boolean;
+}
 
 // ============================
 // SQLite-based queries (preferred)
@@ -56,12 +63,8 @@ export async function queryMemoryRecords(
  * Convert a raw SQLite L1RecordRow to a MemoryRecord (same shape as JSONL records).
  */
 function rowToMemoryRecord(row: L1RecordRow): MemoryRecord {
-  let metadata: EpisodicMetadata | Record<string, never> = {};
-  try {
-    metadata = JSON.parse(row.metadata_json) as EpisodicMetadata | Record<string, never>;
-  } catch {
-    // malformed JSON — use empty object
-  }
+  const normalized = normalizeMemoryMetadata(row.metadata_json, row.content);
+  const metadata = encodeMemoryMetadata(normalized, sourceMessageIds(normalized));
 
   // Reconstruct timestamps array from timestamp_start / timestamp_end
   const timestamps: string[] = [];
@@ -77,7 +80,7 @@ function rowToMemoryRecord(row: L1RecordRow): MemoryRecord {
     type: row.type as MemoryType,
     priority: row.priority,
     scene_name: row.scene_name,
-    source_message_ids: [], // not stored in SQLite (vector search doesn't need them)
+    source_message_ids: sourceMessageIds(metadata),
     metadata,
     timestamps,
     createdAt: row.created_time,
@@ -107,76 +110,13 @@ export async function readMemoryRecords(
   baseDir: string,
   logger?: Logger,
   storage?: StorageAdapter,
+  options: L1ReadOptions = {},
 ): Promise<MemoryRecord[]> {
-  const dateFilePattern = /^\d{4}-\d{2}-\d{2}\.jsonl$/;
-
-  let entries: string[];
-  try {
-    if (storage) {
-      entries = await storage.readdirNames(StoragePaths.recordsDir, ".jsonl");
-    } else {
-      const fs = await import("node:fs/promises");
-      const path = await import("node:path");
-      const recordsDir = path.default.join(baseDir, "records");
-      const dirEntries = await fs.default.readdir(recordsDir, { withFileTypes: true });
-      entries = dirEntries
-        .filter((entry: import("node:fs").Dirent) => entry.isFile() && dateFilePattern.test(entry.name))
-        .map((entry: import("node:fs").Dirent) => entry.name);
-    }
-  } catch {
-    // Directory doesn't exist yet
-    return [];
-  }
-
-  const targetFiles = entries
-    .filter((name) => dateFilePattern.test(name))
-    .sort();
-
-  if (targetFiles.length === 0) {
-    return [];
-  }
-
-  const records: MemoryRecord[] = [];
-
-  for (const fileName of targetFiles) {
-    let raw: string | null;
-    try {
-      if (storage) {
-        raw = await storage.readFile(`${StoragePaths.recordsDir}${fileName}`);
-      } else {
-        const fs = await import("node:fs/promises");
-        const path = await import("node:path");
-        raw = await fs.default.readFile(path.default.join(baseDir, "records", fileName), "utf-8");
-      }
-    } catch {
-      logger?.warn?.(`${TAG} Failed to read L1 file: ${fileName}`);
-      continue;
-    }
-
-    if (!raw) continue;
-
-    const lines = raw.split("\n").filter((line) => line.trim());
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i];
-      try {
-        const parsed = JSON.parse(line) as Partial<MemoryRecord>;
-        if (parsed.sessionKey !== sessionKey) {
-          continue;
-        }
-        records.push(parsed as MemoryRecord);
-      } catch {
-        logger?.warn?.(`${TAG} Skipping malformed JSONL line in ${fileName}:${i + 1}`);
-      }
-    }
-  }
-
-  records.sort((a, b) => {
-    const ta = a.updatedAt || a.createdAt || "";
-    const tb = b.updatedAt || b.createdAt || "";
-    return ta.localeCompare(tb);
-  });
-
-  return records;
+  // A replacement may live in a different authorized session. Compute global
+  // visibility first so filtering cannot hide the receipt that retires this
+  // session's predecessor. Only the final result is returned to the caller.
+  const records = await readAllMemoryRecords(baseDir, logger, storage, options);
+  return records.filter((record) => record.sessionKey === sessionKey);
 }
 
 /**
@@ -186,9 +126,10 @@ export async function readAllMemoryRecords(
   baseDir: string,
   logger?: Logger,
   storage?: StorageAdapter,
+  options: L1ReadOptions = {},
 ): Promise<MemoryRecord[]> {
+  let files: string[];
   try {
-    let files: string[];
     if (storage) {
       files = await storage.readdirNames(StoragePaths.recordsDir, ".jsonl");
     } else {
@@ -197,50 +138,59 @@ export async function readAllMemoryRecords(
       const recordsDir = path.default.join(baseDir, "records");
       files = (await fs.default.readdir(recordsDir)).filter((f: string) => f.endsWith(".jsonl"));
     }
-
-    const allRecords: MemoryRecord[] = [];
-
-    for (const file of files) {
-      try {
-        let raw: string | null;
-        if (storage) {
-          raw = await storage.readFile(`${StoragePaths.recordsDir}${file}`);
-        } else {
-          const fs = await import("node:fs/promises");
-          const path = await import("node:path");
-          raw = await fs.default.readFile(path.default.join(baseDir, "records", file), "utf-8");
-        }
-        if (!raw) continue;
-        const lines = raw.split("\n").filter((line: string) => line.trim());
-        for (const line of lines) {
-          try {
-            allRecords.push(JSON.parse(line) as MemoryRecord);
-          } catch {
-            logger?.warn?.(`${TAG} Skipping malformed JSONL line in ${file}`);
-          }
-        }
-      } catch {
-        logger?.warn?.(`${TAG} Failed to read ${file}`);
-      }
-    }
-
-    allRecords.sort((a, b) => {
-      const ta = a.updatedAt || a.createdAt || "";
-      const tb = b.updatedAt || b.createdAt || "";
-      return ta.localeCompare(tb);
-    });
-
-    return allRecords;
-
-  } catch {
-    // records/ directory doesn't exist yet
+  } catch (err) {
+    if (options.strict && (err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
     return [];
   }
+
+  const allRecords: MemoryRecord[] = [];
+
+  for (const file of files.sort()) {
+    try {
+      let raw: string | null;
+      if (storage) {
+        raw = await storage.readFile(`${StoragePaths.recordsDir}${file}`);
+      } else {
+        const fs = await import("node:fs/promises");
+        const path = await import("node:path");
+        raw = await fs.default.readFile(path.default.join(baseDir, "records", file), "utf-8");
+      }
+      if (raw === null && options.strict) throw new Error(`L1 listed archive is missing: ${file}`);
+      if (!raw) continue;
+      const lines = raw.split("\n").filter((line: string) => line.trim());
+      for (const line of lines) {
+        try {
+          allRecords.push(normalizeRecord(JSON.parse(line) as MemoryRecord));
+        } catch {
+          logger?.warn?.(`${TAG} Skipping malformed JSONL line in ${file}`);
+        }
+      }
+    } catch (err) {
+      if (options.strict) throw err;
+      logger?.warn?.(`${TAG} Failed to read ${file}`);
+    }
+  }
+
+  allRecords.sort((a, b) => {
+    const ta = a.updatedAt || a.createdAt || "";
+    const tb = b.updatedAt || b.createdAt || "";
+    return ta.localeCompare(tb);
+  });
+
+  return committedL1Records(allRecords, commitStorage(baseDir, storage), options);
 }
 
 // ============================
 // Helpers
 // ============================
+
+function normalizeRecord(record: MemoryRecord): MemoryRecord {
+  const normalized = normalizeMemoryMetadata(
+    encodeMemoryMetadata(record.metadata, record.source_message_ids), record.content,
+  );
+  const metadata = encodeMemoryMetadata(normalized, sourceMessageIds(normalized));
+  return { ...record, metadata, source_message_ids: sourceMessageIds(metadata) };
+}
 
 function sanitizeFilename(name: string): string {
   return name.replace(/[<>:"/\\|?*\x00-\x1f]/g, "_");

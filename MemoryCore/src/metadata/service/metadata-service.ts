@@ -13,6 +13,8 @@
  */
 
 import { IssueService } from "../issue/issue-service.js";
+import { MemoryInjectionService } from "./memory-injection-service.js";
+import { assetMetadata, MEMORY_INJECTION_KEY } from "../../core/profile/injection-policy.js";
 import { taskMetadata, listTeamTasks } from "../issue/issue-model.js";
 import { DuplicateUserKeyError, type IMetadataStore } from "../store/interface.js";
 // UserSessionDefaultService (v3.3): 值 import, 用于 MetadataService.userSessionDefault
@@ -219,7 +221,7 @@ export interface ListWithDetailParams {
   limit?: number;
   offset?: number;
   /** 可选类型过滤：只返回列表中匹配的 asset_type；省略 / 空数组 = 不过滤。 */
-  asset_types?: Array<"skill" | "llm_wiki" | "code_graph" | "chat_memory">;
+  asset_types?: AssetType[];
 }
 
 export interface AgentFixedAssetDetailResult {
@@ -522,6 +524,11 @@ export class MetadataService {
   ) {
     this.quota = { ...DEFAULT_METADATA_QUOTA_LIMITS, ...quotaLimits };
     this.memorySystemUser = memorySystemUser;
+  }
+
+  private _memoryInjection?: import("./memory-injection-service.js").MemoryInjectionService;
+  get memoryInjection(): import("./memory-injection-service.js").MemoryInjectionService {
+    return this._memoryInjection ??= new MemoryInjectionService(this.store, this);
   }
 
   private _issues?: IssueService;
@@ -1446,6 +1453,9 @@ export class MetadataService {
   // ============================================================
   async createAsset(input: CreateAssetInput): Promise<AssetEntity> {
     await this.assertTeamExists(input.team_id);
+    if (input.metadata_json && MEMORY_INJECTION_KEY in assetMetadata(input.metadata_json)) {
+      throw new MetadataError("invalid_injection_policy", "Use memory-injection/update for review decisions");
+    }
     return this.store.createAsset(input);
   }
 
@@ -1454,7 +1464,20 @@ export class MetadataService {
   }
 
   async updateAsset(assetId: string, patch: Partial<AssetEntity>): Promise<AssetEntity> {
-    if (!(await this.getAssetById(assetId))) throw new MetadataError("asset_not_found", `asset not found: ${assetId}`);
+    const current = await this.getAssetById(assetId);
+    if (!current) throw new MetadataError("asset_not_found", `asset not found: ${assetId}`);
+    if (patch.metadata_json !== undefined) {
+      const next = assetMetadata(patch.metadata_json);
+      const previous = assetMetadata(current.metadata_json);
+      if (MEMORY_INJECTION_KEY in next && JSON.stringify(next[MEMORY_INJECTION_KEY]) !== JSON.stringify(previous[MEMORY_INJECTION_KEY])) {
+        throw new MetadataError("invalid_injection_policy", "Use memory-injection/update for review decisions");
+      }
+      // Never let a generic JSON replacement erase a quarantine or review audit.
+      if (MEMORY_INJECTION_KEY in previous) next[MEMORY_INJECTION_KEY] = previous[MEMORY_INJECTION_KEY];
+      const changed = await this.store.compareAndSwapAssetMetadata(current, JSON.stringify(next), patch);
+      if (!changed) throw new MetadataError("injection_conflict", "Asset metadata changed; reload before updating");
+      return changed;
+    }
     const updated = await this.store.updateAsset(assetId, patch);
     if (!updated) throw new MetadataError("asset_not_found", `asset not found: ${assetId}`);
     return updated;
@@ -1512,7 +1535,7 @@ export class MetadataService {
    * 权限过滤在分页前完成，保证 total 准确。
    */
   async listAssetsForCaller(
-    params: { team_id: string } & AssetFilter & PaginationParams,
+    params: { team_id: string } & AssetFilter & Partial<PaginationParams>,
     ctx: V3AuthContext,
   ): Promise<PaginatedResult<AssetEntity>> {
     const pagination = this.pag(params);
@@ -1967,7 +1990,6 @@ export class MetadataService {
       const read = await this.checkAssetPermission({ ...caller, action: "read" });
       return read.allowed ? read : this.checkAssetPermission({ ...caller, action: "write" });
     }
-
     // owner 短路，无需查成员/ACL
     if (asset.owner_user_id === userId) {
       return { allowed: true, reason: "owner" };

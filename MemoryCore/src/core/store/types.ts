@@ -98,6 +98,8 @@ export interface L1FtsResult {
 
 /** Filter options for querying L1 records. */
 export interface L1QueryFilter {
+  /** Mutation/reconciliation reads must propagate backend failures. */
+  strict?: boolean;
   /** Query by document primary keys (maps to VDB `documentIds`, max 20). */
   recordIds?: string[];
   sessionKey?: string;
@@ -132,6 +134,22 @@ export interface L1RecordRow {
   updated_time: string;
   metadata_json: string;
 }
+
+/**
+ * Atomic L1 replacement: an empty target list is create-only. Target IDs must
+ * be unique and distinct from record.id. The filter requires team/user/agent;
+ * every explicitly provided filter dimension applies to both record and targets.
+ */
+export type L1CommitRequest = {
+  record: MemoryRecord;
+  embedding?: Float32Array;
+  expectedTargets: Array<{ id: string; token: string }>;
+  filter: IsolationFilter;
+};
+export type L1CommitResult = {
+  status: "committed" | "already_committed" | "conflict";
+  reason?: string;
+};
 
 // ============================
 // L0 Types (Raw Conversations)
@@ -591,6 +609,13 @@ export interface AuditQueryFilter {
 }
 
 export interface IMemoryStore extends MemoryPromptStore, MemoryGenerationRefStore {
+  /** One authoritative JSON state per profile scope. Absence means no CAS capability.
+   * Revision 0 is create-only; writes must carry expectedRevision + 1.
+   * I/O, degraded stores and unknown outcomes THROW, never masquerade as missing. */
+  readProfilePublication?(scope: string): Promise<string | null>;
+  /** Internal discovery of authoritative publication keys; caller enforces scope permissions. */
+  listProfilePublicationScopes?(): Promise<string[]>;
+  compareAndSwapProfilePublication?(scope: string, expectedRevision: number, json: string): Promise<boolean>;
   // ── Capabilities ───────────────────────────────────────────
 
   /**
@@ -612,6 +637,14 @@ export interface IMemoryStore extends MemoryPromptStore, MemoryGenerationRefStor
   // ── L1 Write ─────────────────────────────────────────────
 
   upsertL1(record: MemoryRecord, embedding?: Float32Array): MaybePromise<boolean>;
+  /**
+   * Commit metadata/search indexes and removal of every expected target in one
+   * database transaction. Token/scope/id conflicts leave all records unchanged.
+   * Replaying the same committed operation is idempotent. Storage/transaction
+   * failures THROW (including unavailable transactions); never delete first or
+   * silently fall back to upsertL1 + deleteL1Batch. Absence means unsupported.
+   */
+  commitL1Replacement?(input: L1CommitRequest): MaybePromise<L1CommitResult>;
   deleteL1(recordId: string, filter?: IsolationFilter): MaybePromise<boolean>;
   deleteL1Batch(recordIds: string[], filter?: IsolationFilter): MaybePromise<boolean>;
   deleteL1Expired(cutoffIso: string): MaybePromise<number>;

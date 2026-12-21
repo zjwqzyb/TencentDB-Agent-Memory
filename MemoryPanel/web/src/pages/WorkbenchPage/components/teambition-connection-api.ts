@@ -1,0 +1,876 @@
+import { ApiError, request, unwrapEnvelope } from '@/lib/api/base';
+import type { MetaEnvelope } from '@/lib/api/types';
+import { getPanelSession } from '@/lib/panelSession';
+
+export interface TeambitionStatus {
+  configured: boolean;
+  connected: boolean;
+  default_project_id?: string;
+  write_reauthorization_required?: true;
+}
+
+export interface TeambitionDisconnectResult extends TeambitionStatus {
+  remote_revoked?: boolean;
+}
+
+export interface TeambitionProject {
+  id: string;
+  name: string;
+}
+
+export interface TeambitionTask {
+  id: string;
+  projectId: string;
+  content: string;
+  updated: string;
+  uniqueId?: string;
+}
+
+export interface TeambitionTaskPage {
+  items: TeambitionTask[];
+  nextPageToken: string | null;
+}
+
+export interface TeambitionBoundTask {
+  task_id: string;
+  team_id: string;
+  title: string;
+  description: string;
+  source_type: 'external';
+  external: {
+    provider: 'teambition';
+    project_id: string;
+    external_id: string;
+    updated: string;
+  };
+  agent_id: string;
+  bound_at?: string;
+  remote_changed: boolean;
+}
+
+export type TeambitionIssueStage =
+  'backlog' | 'todo' | 'in_progress' | 'in_review' | 'done' | 'cancelled';
+
+export interface TeambitionAcceptanceItem {
+  text: string;
+  done: boolean;
+}
+
+export interface TeambitionCommentFile {
+  id: string;
+  name?: string;
+  size?: number;
+  mime_type?: string;
+  download_url: string;
+}
+
+export interface TeambitionIssueComment {
+  id: string;
+  author_id: string;
+  body: string;
+  created_at: string;
+  kind: 'comment' | 'event';
+  files: TeambitionCommentFile[];
+}
+
+export interface TeambitionIssueView {
+  task_id: string;
+  team_id: string;
+  title: string;
+  description: string;
+  status: string;
+  source_type: 'external';
+  updated_at: string;
+  external: {
+    provider: 'teambition';
+    project_id: string;
+    external_id: string;
+    updated: string;
+    mapped_stage?: TeambitionIssueStage | null;
+    is_done: boolean;
+    is_archived: boolean;
+    url: string | null;
+    link_state: 'verified' | 'unverified';
+  };
+  work_item: {
+    kind: 'spec' | 'enhancement' | 'bug';
+    triage: string;
+    stage: TeambitionIssueStage;
+    acceptance: TeambitionAcceptanceItem[];
+    revision: number;
+  } | null;
+  issue: {
+    kind: 'spec' | 'enhancement' | 'bug';
+    stage: TeambitionIssueStage;
+    triage: string;
+    acceptance: TeambitionAcceptanceItem[];
+    evidence: string;
+    revision: number;
+    comments: TeambitionIssueComment[];
+  };
+  children: Array<{ task_id: string; title: string; stage: TeambitionIssueStage }>;
+  progress: { done: number; cancelled: number; total: number };
+  ready: boolean;
+  readiness: { ready: boolean; reasons: string[]; basis: 'status_map' | 'basic' };
+  claim: {
+    agent_id: string;
+    state: 'claimed';
+    claimed_at: string;
+    updated_at: string;
+  } | null;
+  acceptance: {
+    state: 'accepted';
+    submitted_at: string;
+    items: TeambitionAcceptanceItem[];
+    writeback: {
+      state: 'applied' | 'disabled' | 'failed' | 'indeterminate';
+      at: string;
+      detail?: string;
+    };
+  } | null;
+  trace: {
+    bound_at: string[];
+    sessions: Array<{ session_id: string; bound_at: string; last_seen_at: string }>;
+    claims: Array<{ agent_id: string; state: string; at: string }>;
+    acceptances: Array<{
+      agent_id: string;
+      at: string;
+      writeback: string;
+      evidence?: string;
+      items?: TeambitionAcceptanceItem[];
+    }>;
+    operations: Array<{ operation: string; state: string; at: string }>;
+  };
+  attachments: {
+    local: Array<{ id: string; name: string; size: number; url: string }>;
+    remote: Array<{
+      name: string;
+      state: 'applied' | 'disabled' | 'indeterminate';
+      attachment_id?: string;
+      comment_id?: string;
+      detail?: string;
+      reason?: string;
+    }>;
+  };
+  warnings: string[];
+  remote_changed: boolean;
+  write: { enabled: boolean; reason?: string };
+  trace_source?: 'local';
+  teambition_enabled?: boolean;
+}
+
+export interface TeambitionBindInput {
+  agent_id: string;
+  project_id: string;
+  external_id: string;
+  updated: string;
+}
+
+export interface TeambitionIssueSource {
+  project_id: string;
+  external_id: string;
+}
+
+interface TeambitionStartResult {
+  authorization_url: string;
+}
+
+const API_BASE = '/api/v1/teambition';
+const AUTHORIZATION_ORIGIN = 'https://account.teambition.com';
+const AUTHORIZATION_PATH = '/oauth2/mcp/authorize';
+const INTERNAL_TASK_ID = /^task-tb-[0-9a-f]{32}$/;
+
+export function isTeambitionInternalTaskId(value: unknown): value is string {
+  return typeof value === 'string' && INTERNAL_TASK_ID.test(value);
+}
+
+function panelIdentityHeaders(): Record<string, string> {
+  const session = getPanelSession();
+  if (!session) throw new ApiError(401, 'Unauthorized', 'no active panel session');
+  const headers: Record<string, string> = { 'X-Tdai-Service-Id': session.instanceId };
+  if (session.userKey) headers['X-Tdai-User-Key'] = session.userKey;
+  return headers;
+}
+
+async function post<T>(
+  action: string,
+  teamId: string,
+  body: object,
+  signal?: AbortSignal,
+): Promise<T> {
+  const envelope = await request<MetaEnvelope<T>>(
+    'POST',
+    `${API_BASE}/${action}`,
+    { ...body, team_id: teamId },
+    panelIdentityHeaders(),
+    { signal },
+  );
+  return unwrapEnvelope(envelope, 'empty Teambition response');
+}
+
+function objectValue(value: unknown, label: string): Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error(`Invalid Teambition ${label} response`);
+  }
+  return value as Record<string, unknown>;
+}
+
+function stringValue(value: unknown, label: string, allowEmpty = false): string {
+  if (typeof value !== 'string' || (!allowEmpty && !value)) {
+    throw new Error(`Invalid Teambition response field: ${label}`);
+  }
+  return value;
+}
+
+function booleanValue(value: unknown, label: string): boolean {
+  if (typeof value !== 'boolean') throw new Error(`Invalid Teambition response field: ${label}`);
+  return value;
+}
+
+function numberValue(value: unknown, label: string): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    throw new Error(`Invalid Teambition response field: ${label}`);
+  }
+  return value;
+}
+
+function stringArray(value: unknown, label: string): string[] {
+  if (!Array.isArray(value)) throw new Error(`Invalid Teambition response field: ${label}`);
+  return value.map((item, index) => stringValue(item, `${label}[${index}]`, true));
+}
+
+function objectArray(value: unknown, label: string): Record<string, unknown>[] {
+  if (!Array.isArray(value)) throw new Error(`Invalid Teambition response field: ${label}`);
+  return value.map((item, index) => objectValue(item, `${label}[${index}]`));
+}
+
+function parseAcceptanceItems(value: unknown, label: string): TeambitionAcceptanceItem[] {
+  if (!Array.isArray(value)) throw new Error(`Invalid Teambition response field: ${label}`);
+  return value.map((item, index) => {
+    const acceptance = objectValue(item, `${label}[${index}]`);
+    return {
+      text: stringValue(acceptance.text, `${label}[${index}].text`, true),
+      done: booleanValue(acceptance.done, `${label}[${index}].done`),
+    };
+  });
+}
+
+function parseIssueStage(value: unknown, label: string): TeambitionIssueStage {
+  const stage = stringValue(value, label);
+  if (!['backlog', 'todo', 'in_progress', 'in_review', 'done', 'cancelled'].includes(stage)) {
+    throw new Error(`Invalid Teambition response field: ${label}`);
+  }
+  return stage as TeambitionIssueStage;
+}
+
+function parseIssueKind(value: unknown, label: string): 'spec' | 'enhancement' | 'bug' {
+  const kind = stringValue(value, label);
+  if (!['spec', 'enhancement', 'bug'].includes(kind)) {
+    throw new Error(`Invalid Teambition response field: ${label}`);
+  }
+  return kind as 'spec' | 'enhancement' | 'bug';
+}
+
+export function safeTeambitionTaskUrl(value: unknown): string | null {
+  if (typeof value !== 'string' || !value.trim()) return null;
+  try {
+    const url = new URL(value);
+    if (url.protocol !== 'https:' || url.username || url.password) return null;
+    return url.href;
+  } catch {
+    return null;
+  }
+}
+
+export function safeTeambitionCommentAttachmentUrl(
+  value: unknown,
+  expected: { taskId: string; commentId: string; fileId: string },
+  origin: string,
+): string | null {
+  if (typeof value !== 'string' || !value.startsWith('/') || value.startsWith('//')) {
+    return null;
+  }
+  const expectedPath =
+    `/api/v1/task/${encodeURIComponent(expected.taskId)}` +
+    `/comment-attachments/${encodeURIComponent(expected.commentId)}` +
+    `/${encodeURIComponent(expected.fileId)}`;
+  try {
+    const base = new URL(origin);
+    const url = new URL(value, base);
+    if (
+      url.origin !== base.origin ||
+      url.pathname !== expectedPath ||
+      url.search ||
+      url.hash ||
+      url.username ||
+      url.password
+    ) {
+      return null;
+    }
+    return expectedPath;
+  } catch {
+    return null;
+  }
+}
+
+function parseCommentFiles(value: unknown, label: string): TeambitionCommentFile[] {
+  if (value === undefined) return [];
+  return objectArray(value, label).map((file, index) => {
+    const size = file.size;
+    if (
+      size !== undefined &&
+      (typeof size !== 'number' || !Number.isSafeInteger(size) || size < 0)
+    ) {
+      throw new Error(`Invalid Teambition response field: ${label}[${index}].size`);
+    }
+    return {
+      id: stringValue(file.id, `${label}[${index}].id`),
+      ...(file.name === undefined
+        ? {}
+        : { name: stringValue(file.name, `${label}[${index}].name`, true) }),
+      ...(size === undefined ? {} : { size }),
+      ...(file.mime_type === undefined
+        ? {}
+        : {
+            mime_type: stringValue(file.mime_type, `${label}[${index}].mime_type`, true),
+          }),
+      download_url: stringValue(file.download_url, `${label}[${index}].download_url`),
+    };
+  });
+}
+
+function parseIssueComments(value: unknown): TeambitionIssueComment[] {
+  return objectArray(value, 'issue.comments').map((comment, index) => {
+    const kind = stringValue(comment.kind, `issue.comments[${index}].kind`);
+    if (kind !== 'comment' && kind !== 'event') {
+      throw new Error(`Invalid Teambition response field: issue.comments[${index}].kind`);
+    }
+    return {
+      id: stringValue(comment.id, `issue.comments[${index}].id`),
+      author_id: stringValue(comment.author_id, `issue.comments[${index}].author_id`, true),
+      body: stringValue(comment.body, `issue.comments[${index}].body`, true),
+      created_at: stringValue(comment.created_at, `issue.comments[${index}].created_at`),
+      kind,
+      files: parseCommentFiles(comment.files, `issue.comments[${index}].files`),
+    };
+  });
+}
+
+function parseIssueView(value: unknown): TeambitionIssueView {
+  const task = objectValue(value, 'issue');
+  const external = objectValue(task.external, 'issue external');
+  const issue = objectValue(task.issue, 'issue fields');
+  const readiness = objectValue(task.readiness, 'issue readiness');
+  const trace = objectValue(task.trace, 'issue trace');
+  const attachments = objectValue(task.attachments, 'issue attachments');
+  const progress = objectValue(task.progress, 'issue progress');
+  const write = objectValue(task.write, 'issue write');
+  const taskId = stringValue(task.task_id, 'task_id');
+  if (!INTERNAL_TASK_ID.test(taskId)) throw new Error('Invalid Teambition internal task_id');
+  if (task.source_type !== 'external' || external.provider !== 'teambition') {
+    throw new Error('Invalid Teambition issue source');
+  }
+  const workItem = task.work_item === null ? null : objectValue(task.work_item, 'issue work_item');
+  const claim = task.claim === null ? null : objectValue(task.claim, 'issue claim');
+  const acceptance =
+    task.acceptance === null ? null : objectValue(task.acceptance, 'issue acceptance');
+  const writeback = acceptance ? objectValue(acceptance.writeback, 'acceptance writeback') : null;
+  const linkState = stringValue(external.link_state, 'external.link_state');
+  if (linkState !== 'verified' && linkState !== 'unverified') {
+    throw new Error('Invalid Teambition response field: external.link_state');
+  }
+  const basis = stringValue(readiness.basis, 'readiness.basis');
+  if (basis !== 'status_map' && basis !== 'basic') {
+    throw new Error('Invalid Teambition response field: readiness.basis');
+  }
+  const writebackState = writeback
+    ? stringValue(writeback.state, 'acceptance.writeback.state')
+    : null;
+  if (
+    writebackState !== null &&
+    !['applied', 'disabled', 'failed', 'indeterminate'].includes(writebackState)
+  ) {
+    throw new Error('Invalid Teambition response field: acceptance.writeback.state');
+  }
+  const externalUrl = external.url;
+  const mappedStage =
+    external.mapped_stage === undefined || external.mapped_stage === null
+      ? external.mapped_stage
+      : parseIssueStage(external.mapped_stage, 'external.mapped_stage');
+  if (externalUrl !== null && typeof externalUrl !== 'string') {
+    throw new Error('Invalid Teambition response field: external.url');
+  }
+  if (!Array.isArray(trace.bound_at) || !trace.bound_at.every((item) => typeof item === 'string')) {
+    throw new Error('Invalid Teambition response field: trace.bound_at');
+  }
+  const traceSessions = objectArray(trace.sessions, 'trace.sessions');
+  const traceClaims = objectArray(trace.claims, 'trace.claims');
+  const traceAcceptances = objectArray(trace.acceptances, 'trace.acceptances');
+  const traceOperations = objectArray(trace.operations, 'trace.operations');
+  const localAttachments = objectArray(attachments.local, 'attachments.local');
+  const remoteAttachments = objectArray(attachments.remote, 'attachments.remote');
+  const children = objectArray(task.children, 'children');
+  const traceSource = task.trace_source;
+  if (traceSource !== undefined && traceSource !== 'local') {
+    throw new Error('Invalid Teambition response field: trace_source');
+  }
+  return {
+    task_id: taskId,
+    team_id: stringValue(task.team_id, 'team_id'),
+    title: stringValue(task.title, 'title', true),
+    description: stringValue(task.description, 'description', true),
+    status: stringValue(task.status, 'status', true),
+    source_type: 'external',
+    updated_at: stringValue(task.updated_at, 'updated_at'),
+    external: {
+      provider: 'teambition',
+      project_id: stringValue(external.project_id, 'external.project_id'),
+      external_id: stringValue(external.external_id, 'external.external_id'),
+      updated: stringValue(external.updated, 'external.updated', true),
+      ...(mappedStage === undefined ? {} : { mapped_stage: mappedStage }),
+      is_done: booleanValue(external.is_done, 'external.is_done'),
+      is_archived: booleanValue(external.is_archived, 'external.is_archived'),
+      url: externalUrl,
+      link_state: linkState,
+    },
+    work_item: workItem
+      ? {
+          kind: parseIssueKind(workItem.kind, 'work_item.kind'),
+          triage: stringValue(workItem.triage, 'work_item.triage'),
+          stage: parseIssueStage(workItem.stage, 'work_item.stage'),
+          acceptance: parseAcceptanceItems(workItem.acceptance, 'work_item.acceptance'),
+          revision: numberValue(workItem.revision, 'work_item.revision'),
+        }
+      : null,
+    issue: {
+      kind: parseIssueKind(issue.kind, 'issue.kind'),
+      stage: parseIssueStage(issue.stage, 'issue.stage'),
+      triage: stringValue(issue.triage, 'issue.triage'),
+      acceptance: parseAcceptanceItems(issue.acceptance, 'issue.acceptance'),
+      evidence: stringValue(issue.evidence, 'issue.evidence', true),
+      revision: numberValue(issue.revision, 'issue.revision'),
+      comments: parseIssueComments(issue.comments),
+    },
+    children: children.map((child, index) => ({
+      task_id: stringValue(child.task_id, `children[${index}].task_id`),
+      title: stringValue(child.title, `children[${index}].title`, true),
+      stage: parseIssueStage(child.stage, `children[${index}].stage`),
+    })),
+    progress: {
+      done: numberValue(progress.done, 'progress.done'),
+      cancelled: numberValue(progress.cancelled, 'progress.cancelled'),
+      total: numberValue(progress.total, 'progress.total'),
+    },
+    ready: booleanValue(task.ready, 'ready'),
+    readiness: {
+      ready: booleanValue(readiness.ready, 'readiness.ready'),
+      reasons: stringArray(readiness.reasons, 'readiness.reasons'),
+      basis,
+    },
+    claim: claim
+      ? {
+          agent_id: stringValue(claim.agent_id, 'claim.agent_id'),
+          state: 'claimed',
+          claimed_at: stringValue(claim.claimed_at, 'claim.claimed_at'),
+          updated_at: stringValue(claim.updated_at, 'claim.updated_at'),
+        }
+      : null,
+    acceptance:
+      acceptance && writeback && writebackState
+        ? {
+            state: 'accepted',
+            submitted_at: stringValue(acceptance.submitted_at, 'acceptance.submitted_at'),
+            items: parseAcceptanceItems(acceptance.items, 'acceptance.items'),
+            writeback: {
+              state: writebackState as 'applied' | 'disabled' | 'failed' | 'indeterminate',
+              at: stringValue(writeback.at, 'acceptance.writeback.at'),
+              ...(writeback.detail === undefined
+                ? {}
+                : { detail: stringValue(writeback.detail, 'acceptance.writeback.detail', true) }),
+            },
+          }
+        : null,
+    trace: {
+      bound_at: trace.bound_at as string[],
+      sessions: traceSessions.map((session, index) => {
+        return {
+          session_id: stringValue(session.session_id, `trace.sessions[${index}].session_id`),
+          bound_at: stringValue(session.bound_at, `trace.sessions[${index}].bound_at`),
+          last_seen_at: stringValue(session.last_seen_at, `trace.sessions[${index}].last_seen_at`),
+        };
+      }),
+      claims: traceClaims.map((entry, index) => {
+        return {
+          agent_id: stringValue(entry.agent_id, `trace.claims[${index}].agent_id`),
+          state: stringValue(entry.state, `trace.claims[${index}].state`),
+          at: stringValue(entry.at, `trace.claims[${index}].at`),
+        };
+      }),
+      acceptances: traceAcceptances.map((entry, index) => {
+        return {
+          agent_id: stringValue(entry.agent_id, `trace.acceptances[${index}].agent_id`),
+          at: stringValue(entry.at, `trace.acceptances[${index}].at`),
+          writeback: stringValue(entry.writeback, `trace.acceptances[${index}].writeback`),
+          ...(entry.evidence === undefined
+            ? {}
+            : {
+                evidence: stringValue(entry.evidence, `trace.acceptances[${index}].evidence`, true),
+              }),
+          ...(entry.items === undefined
+            ? {}
+            : { items: parseAcceptanceItems(entry.items, `trace.acceptances[${index}].items`) }),
+        };
+      }),
+      operations: traceOperations.map((entry, index) => {
+        return {
+          operation: stringValue(entry.operation, `trace.operations[${index}].operation`),
+          state: stringValue(entry.state, `trace.operations[${index}].state`),
+          at: stringValue(entry.at, `trace.operations[${index}].at`),
+        };
+      }),
+    },
+    attachments: {
+      local: localAttachments.map((attachment, index) => {
+        return {
+          id: stringValue(attachment.id, `attachments.local[${index}].id`),
+          name: stringValue(attachment.name, `attachments.local[${index}].name`, true),
+          size: numberValue(attachment.size, `attachments.local[${index}].size`),
+          url: stringValue(attachment.url, `attachments.local[${index}].url`),
+        };
+      }),
+      remote: remoteAttachments.map((attachment, index) => {
+        const state = stringValue(attachment.state, `attachments.remote[${index}].state`);
+        if (!['applied', 'disabled', 'indeterminate'].includes(state)) {
+          throw new Error(`Invalid Teambition response field: attachments.remote[${index}].state`);
+        }
+        return {
+          name: stringValue(attachment.name, `attachments.remote[${index}].name`, true),
+          state: state as 'applied' | 'disabled' | 'indeterminate',
+          ...(attachment.attachment_id === undefined
+            ? {}
+            : {
+                attachment_id: stringValue(
+                  attachment.attachment_id,
+                  `attachments.remote[${index}].attachment_id`,
+                ),
+              }),
+          ...(attachment.comment_id === undefined
+            ? {}
+            : {
+                comment_id: stringValue(
+                  attachment.comment_id,
+                  `attachments.remote[${index}].comment_id`,
+                ),
+              }),
+          ...(attachment.detail === undefined
+            ? {}
+            : {
+                detail: stringValue(attachment.detail, `attachments.remote[${index}].detail`, true),
+              }),
+          ...(attachment.reason === undefined
+            ? {}
+            : {
+                reason: stringValue(attachment.reason, `attachments.remote[${index}].reason`, true),
+              }),
+        };
+      }),
+    },
+    warnings: stringArray(task.warnings, 'warnings'),
+    remote_changed: booleanValue(task.remote_changed, 'remote_changed'),
+    write: {
+      enabled: booleanValue(write.enabled, 'write.enabled'),
+      ...(write.reason === undefined
+        ? {}
+        : { reason: stringValue(write.reason, 'write.reason', true) }),
+    },
+    ...(traceSource === undefined ? {} : { trace_source: traceSource }),
+    ...(task.teambition_enabled === undefined
+      ? {}
+      : { teambition_enabled: booleanValue(task.teambition_enabled, 'teambition_enabled') }),
+  };
+}
+
+function verifyIssueScope(
+  issue: TeambitionIssueView,
+  expected: { teamId: string; taskId?: string; projectId?: string; externalId?: string },
+): TeambitionIssueView {
+  if (
+    issue.team_id !== expected.teamId ||
+    (expected.taskId !== undefined && issue.task_id !== expected.taskId) ||
+    (expected.projectId !== undefined && issue.external.project_id !== expected.projectId) ||
+    (expected.externalId !== undefined && issue.external.external_id !== expected.externalId)
+  ) {
+    throw new Error('Teambition issue response does not match the requested scope');
+  }
+  return issue;
+}
+
+function parseStatus(value: unknown): TeambitionStatus {
+  const status = value as Partial<TeambitionStatus> | null;
+  if (typeof status?.configured !== 'boolean' || typeof status?.connected !== 'boolean') {
+    throw new Error('Invalid Teambition status response');
+  }
+  if (status.default_project_id !== undefined && typeof status.default_project_id !== 'string') {
+    throw new Error('Invalid Teambition response field: default_project_id');
+  }
+  if (
+    status.write_reauthorization_required !== undefined &&
+    status.write_reauthorization_required !== true
+  ) {
+    throw new Error('Invalid Teambition response field: write_reauthorization_required');
+  }
+  return {
+    configured: status.configured,
+    connected: status.connected,
+    ...(status.default_project_id === undefined
+      ? {}
+      : { default_project_id: status.default_project_id }),
+    ...(status.write_reauthorization_required === undefined
+      ? {}
+      : { write_reauthorization_required: status.write_reauthorization_required }),
+  };
+}
+
+function parseDisconnectResult(value: unknown): TeambitionDisconnectResult {
+  const status = parseStatus(value);
+  const remoteRevoked = (value as { remote_revoked?: unknown }).remote_revoked;
+  if (remoteRevoked !== undefined && typeof remoteRevoked !== 'boolean') {
+    throw new Error('Invalid Teambition disconnect response');
+  }
+  return { ...status, remote_revoked: remoteRevoked };
+}
+
+function parseProjects(value: unknown): TeambitionProject[] {
+  const result = objectValue(value, 'projects');
+  if (!Array.isArray(result.items)) throw new Error('Invalid Teambition projects response');
+  return result.items.map((item) => {
+    const project = objectValue(item, 'project');
+    return {
+      id: stringValue(project.id, 'project.id'),
+      name: stringValue(project.name, 'project.name', true),
+    };
+  });
+}
+
+function parseTasks(value: unknown, projectId: string): TeambitionTaskPage {
+  const result = objectValue(value, 'tasks');
+  if (!Array.isArray(result.items)) throw new Error('Invalid Teambition tasks response');
+  const items = result.items.map((item) => {
+    const task = objectValue(item, 'task');
+    const taskProjectId = stringValue(task.projectId, 'task.projectId');
+    if (taskProjectId !== projectId) throw new Error('Teambition task page mixes projects');
+    const uniqueId = task.uniqueId;
+    if (uniqueId !== undefined && typeof uniqueId !== 'string') {
+      throw new Error('Invalid Teambition response field: task.uniqueId');
+    }
+    return {
+      id: stringValue(task.id, 'task.id'),
+      projectId: taskProjectId,
+      content: stringValue(task.content, 'task.content', true),
+      updated: stringValue(task.updated, 'task.updated'),
+      ...(uniqueId === undefined ? {} : { uniqueId }),
+    };
+  });
+  const token = result.nextPageToken;
+  if (token !== undefined && token !== null && typeof token !== 'string') {
+    throw new Error('Invalid Teambition response field: nextPageToken');
+  }
+  return { items, nextPageToken: token || null };
+}
+
+function parseBoundTask(value: unknown): TeambitionBoundTask {
+  const task = objectValue(value, 'binding');
+  const external = objectValue(task.external, 'binding external');
+  const taskId = stringValue(task.task_id, 'task_id');
+  if (!INTERNAL_TASK_ID.test(taskId)) throw new Error('Invalid Teambition internal task_id');
+  if (task.source_type !== 'external' || external.provider !== 'teambition') {
+    throw new Error('Invalid Teambition binding source');
+  }
+  if (typeof task.remote_changed !== 'boolean') {
+    throw new Error('Invalid Teambition response field: remote_changed');
+  }
+  const boundAt = task.bound_at;
+  if (boundAt !== undefined && typeof boundAt !== 'string') {
+    throw new Error('Invalid Teambition response field: bound_at');
+  }
+  return {
+    task_id: taskId,
+    team_id: stringValue(task.team_id, 'team_id'),
+    title: stringValue(task.title, 'title', true),
+    description: stringValue(task.description, 'description', true),
+    source_type: 'external',
+    external: {
+      provider: 'teambition',
+      project_id: stringValue(external.project_id, 'external.project_id'),
+      external_id: stringValue(external.external_id, 'external.external_id'),
+      updated: stringValue(external.updated, 'external.updated'),
+    },
+    agent_id: stringValue(task.agent_id, 'agent_id'),
+    ...(boundAt === undefined ? {} : { bound_at: boundAt }),
+    remote_changed: task.remote_changed,
+  };
+}
+
+function verifyBindingScope(
+  binding: TeambitionBoundTask,
+  expected: {
+    teamId: string;
+    agentId: string;
+    projectId: string;
+    externalId: string;
+    taskId?: string;
+    updated?: string;
+  },
+): TeambitionBoundTask {
+  if (
+    binding.team_id !== expected.teamId ||
+    binding.agent_id !== expected.agentId ||
+    binding.external.project_id !== expected.projectId ||
+    binding.external.external_id !== expected.externalId ||
+    (expected.taskId !== undefined && binding.task_id !== expected.taskId) ||
+    (expected.updated !== undefined && binding.external.updated !== expected.updated)
+  ) {
+    throw new Error('Teambition binding response does not match the requested scope');
+  }
+  return binding;
+}
+
+/** OAuth query parameters are allowed, but the endpoint itself is fixed. */
+export function validatedTeambitionAuthorizationUrl(value: unknown): string | null {
+  if (typeof value !== 'string' || !value.trim()) return null;
+  try {
+    const url = new URL(value);
+    if (
+      url.origin !== AUTHORIZATION_ORIGIN ||
+      url.pathname !== AUTHORIZATION_PATH ||
+      url.username ||
+      url.password ||
+      url.hash
+    ) {
+      return null;
+    }
+    return url.toString();
+  } catch {
+    return null;
+  }
+}
+
+/** The browser only receives booleans and a one-time authorization URL, never tokens. */
+export const teambitionConnectionApi = {
+  status: async (teamId: string, signal?: AbortSignal) =>
+    parseStatus(await post<unknown>('status', teamId, {}, signal)),
+
+  start: async (teamId: string, signal?: AbortSignal) => {
+    const result = await post<TeambitionStartResult>('start', teamId, {}, signal);
+    return validatedTeambitionAuthorizationUrl(result?.authorization_url);
+  },
+
+  disconnect: async (teamId: string, signal?: AbortSignal) =>
+    parseDisconnectResult(await post<unknown>('disconnect', teamId, {}, signal)),
+
+  projects: async (teamId: string, signal?: AbortSignal) =>
+    parseProjects(await post<unknown>('projects', teamId, {}, signal)),
+
+  tasks: async (
+    teamId: string,
+    input: { project_id: string; page_size?: number; page_token?: string },
+    signal?: AbortSignal,
+  ) => parseTasks(await post<unknown>('tasks', teamId, input, signal), input.project_id),
+
+  bind: async (teamId: string, input: TeambitionBindInput, signal?: AbortSignal) =>
+    verifyBindingScope(parseBoundTask(await post<unknown>('bind', teamId, input, signal)), {
+      teamId,
+      agentId: input.agent_id,
+      projectId: input.project_id,
+      externalId: input.external_id,
+      updated: input.updated,
+    }),
+
+  context: async (
+    teamId: string,
+    input: { agent_id: string; task_id: string },
+    expected: { project_id: string; external_id: string },
+    signal?: AbortSignal,
+  ) =>
+    verifyBindingScope(parseBoundTask(await post<unknown>('context', teamId, input, signal)), {
+      teamId,
+      agentId: input.agent_id,
+      projectId: expected.project_id,
+      externalId: expected.external_id,
+      taskId: input.task_id,
+    }),
+
+  listIssues: async (
+    teamId: string,
+    agentId: string,
+    input: { project_id: string; page_size?: number; page_token?: string },
+    signal?: AbortSignal,
+  ) => {
+    const value = await post<unknown>(
+      'issue',
+      teamId,
+      {
+        operation: 'list',
+        agent_id: agentId,
+        teambition: { project_id: input.project_id },
+        ...(input.page_size === undefined ? {} : { page_size: input.page_size }),
+        ...(input.page_token ? { page_token: input.page_token } : {}),
+      },
+      signal,
+    );
+    const result = objectValue(value, 'issue list');
+    if (!Array.isArray(result.items)) throw new Error('Invalid Teambition issue list response');
+    const token = result.nextPageToken;
+    if (token !== undefined && token !== null && typeof token !== 'string') {
+      throw new Error('Invalid Teambition response field: nextPageToken');
+    }
+    return {
+      items: result.items.map((item) =>
+        verifyIssueScope(parseIssueView(item), { teamId, projectId: input.project_id }),
+      ),
+      nextPageToken: token || null,
+    };
+  },
+
+  getIssue: async (
+    teamId: string,
+    agentId: string,
+    taskId: string,
+    signal?: AbortSignal,
+    source?: TeambitionIssueSource,
+  ) =>
+    verifyIssueScope(
+      parseIssueView(
+        await post<unknown>(
+          'issue',
+          teamId,
+          {
+            operation: 'get',
+            agent_id: agentId,
+            ...(source
+              ? { project_id: source.project_id, external_id: source.external_id }
+              : { task_id: taskId }),
+          },
+          signal,
+        ),
+      ),
+      {
+        teamId,
+        taskId,
+        ...(source ? { projectId: source.project_id, externalId: source.external_id } : {}),
+      },
+    ),
+
+  trace: async (teamId: string, agentId: string, taskId: string, signal?: AbortSignal) => {
+    const issue = verifyIssueScope(
+      parseIssueView(
+        await post<unknown>('trace', teamId, { agent_id: agentId, task_id: taskId }, signal),
+      ),
+      { teamId, taskId },
+    );
+    if (issue.trace_source !== 'local' || typeof issue.teambition_enabled !== 'boolean') {
+      throw new Error('Invalid Teambition local trace response');
+    }
+    return issue;
+  },
+};
