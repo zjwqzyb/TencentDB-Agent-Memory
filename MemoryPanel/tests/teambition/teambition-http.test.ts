@@ -50,10 +50,6 @@ function pythonAvailable(): string | null {
   return version.status === 0 ? null : `python3 is unavailable (${version.stderr?.trim() || version.error})`;
 }
 
-interface HarnessConnection {
-  users: Record<string, { config_path: string }>;
-}
-
 // The harness HTTP server runs in this process, so the probe must never block
 // the event loop (spawnSync would stall every Panel request it makes).
 function runProbe(
@@ -246,18 +242,8 @@ describe('Teambition historical task-* resolution over real HTTP with the Python
     });
     connectionFile = join(harness.directory, 'connection-legacy.json');
     await harness.startServer({ connectionFile, authorize: ['a'] });
-    // The adapter routes a team through Teambition only when its project configuration
-    // names the default project. The harness config writer leaves that out, so the
-    // test adds it for every profile before any probe starts.
-    const connection = JSON.parse(readFileSync(connectionFile, 'utf8')) as HarnessConnection;
-    for (const profile of Object.values(connection.users)) {
-      const config = JSON.parse(readFileSync(profile.config_path, 'utf8')) as Record<string, unknown>;
-      writeFileSync(
-        profile.config_path,
-        JSON.stringify({ ...config, teambition_project_id: PROJECT }, null, 2),
-        'utf8',
-      );
-    }
+    // The adapter reads the default project from Panel status. No local
+    // teambition_project_id is written into the installed client profiles.
   });
 
   afterAll(async () => {

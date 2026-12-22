@@ -50,6 +50,8 @@ class TaskOperationsTests(unittest.TestCase):
 
     def api(self, path, body):
         self.calls.append((path, copy.deepcopy(body)))
+        if path == "teambition/status":
+            return {"configured": False, "connected": False}
         if path == "meta/issue/get":
             return copy.deepcopy({**self.item, "task_id": body["task_id"]})
         if path == "meta/issue/list":

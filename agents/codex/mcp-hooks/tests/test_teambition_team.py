@@ -32,8 +32,13 @@ NATIVE_ROUTES = (
 class TeambitionTeamTests(TeambitionFakeMixin, unittest.TestCase):
     def setUp(self):
         super().setUp()
-        rt.C["teambition_project_id"] = PROJECT
+        rt.C.pop("teambition_project_id", None)
         self.addCleanup(rt.C.pop, "teambition_project_id", None)
+        self.tb_status = {
+            "configured": True,
+            "connected": True,
+            "default_project_id": PROJECT,
+        }
         self.routes = []
         # Historical Memhub identities and their Teambition (project, external) task.
         self.tb_legacy = {LEGACY: (PROJECT, "tb-1")}
@@ -91,21 +96,49 @@ class TeambitionTeamTests(TeambitionFakeMixin, unittest.TestCase):
     def bind_native_before_team_integration(self):
         """Simulate a binding that predates the team's Teambition configuration."""
         rt.C.pop("teambition_project_id", None)
+        self.tb_status = {"configured": False, "connected": False}
         self.select_stage()
         self.call("select_agent_task", agent_id="agent", task_id=LEGACY)
         rt.C["teambition_project_id"] = PROJECT
+        self.tb_status = {
+            "configured": True,
+            "connected": True,
+            "default_project_id": PROJECT,
+        }
         self.routes.clear()
         self.tb_calls.clear()
 
     # Configuration scope
-    def test_team_default_project_belongs_to_the_configured_team_only(self):
+    def test_choices_uses_the_panel_default_project_without_a_local_project_id(self):
+        rt.C.pop("teambition_project_id", None)
+        self.tb_status = {
+            "configured": True,
+            "connected": True,
+            "default_project_id": PROJECT,
+        }
+
+        result = self.call("choices")
+
+        self.assertEqual(result["task_source"], "teambition")
+        self.assertEqual(result["teambition_project_id"], PROJECT)
+        self.assertEqual(result["tasks"]["source"], "teambition")
+        self.assertEqual([item["id"] for item in result["tasks"]["items"]], ["tb-1", "tb-2"])
+        self.assertEqual(self.status_calls, [{"team_id": "team"}])
+        self.assertEqual(self.tb_routes(), ["teambition/tasks"])
+        self.assertEqual(self.native_routes(), [])
+
+    def test_panel_default_project_is_scoped_by_team_and_local_override_must_match(self):
         self.assertEqual(rt.team_teambition_project("team"), PROJECT)
+        self.tb_status_teams["other-team"] = {
+            "configured": False,
+            "connected": False,
+        }
         self.assertIsNone(rt.team_teambition_project("other-team"))
         self.assertTrue(rt.teambition_team({"team_id": "team"}))
         self.assertFalse(rt.teambition_team({"team_id": "other-team"}))
-        rt.C.pop("teambition_project_id")
-        self.assertFalse(rt.teambition_team({"team_id": "team"}))
-        self.assertIsNone(rt.team_teambition_project("team"))
+        rt.C.pop("teambition_project_id", None)
+        self.assertTrue(rt.teambition_team({"team_id": "team"}))
+        self.assertEqual(rt.team_teambition_project("team"), PROJECT)
 
     def test_config_rejects_empty_project_id_and_strips_whitespace(self):
         server = pathlib.Path(rt.__file__).parent
@@ -498,11 +531,69 @@ class TeambitionTeamTests(TeambitionFakeMixin, unittest.TestCase):
             "updated": "2026-12-17T10:00:00.000Z",
         }
         self.select_stage()
-        rt.C.pop("teambition_project_id", None)
+        self.tb_status = {
+            "configured": True,
+            "connected": True,
+            "default_project_id": "proj-b",
+        }
+        rt.C["teambition_project_id"] = "proj-b"
         self.call("select_agent_task", agent_id="agent", task_id=foreign)
         rt.C["teambition_project_id"] = PROJECT
+        self.tb_status = {
+            "configured": True,
+            "connected": True,
+            "default_project_id": PROJECT,
+        }
         with self.assertRaisesRegex(ValueError, "TB_CROSS_PROJECT"):
             rt.run({"action": "context", "session_id": "tb-test"})
+
+    def test_source_change_rejects_an_old_external_binding_before_the_old_project_read(self):
+        self.bind_tb()
+        self.tb_calls.clear()
+        self.status_calls.clear()
+        self.tb_status = {
+            "configured": True,
+            "connected": True,
+            "default_project_id": "proj-b",
+        }
+        rt.C["teambition_project_id"] = "proj-b"
+
+        with self.assertRaisesRegex(ValueError, "TB_CROSS_PROJECT"):
+            rt.run({"action": "context", "session_id": "tb-test"})
+
+        self.assertEqual(self.status_calls, [{"team_id": "team"}])
+        self.assertEqual(self.tb_routes(), [])
+        self.assertEqual(self.native_routes(), [])
+
+    def test_each_command_reads_one_source_snapshot_and_the_next_command_sees_a_change(self):
+        self.bind_tb()
+        self.tb_status_responses = [
+            {
+                "configured": True,
+                "connected": True,
+                "default_project_id": PROJECT,
+            },
+            {
+                "configured": True,
+                "connected": True,
+                "default_project_id": "proj-b",
+            },
+        ]
+        self.status_calls.clear()
+
+        first = rt.run({"action": "context", "session_id": "tb-test"})
+
+        self.assertEqual(first["teambition_project_id"], PROJECT)
+        self.assertEqual(len(self.status_calls), 1)
+        self.status_calls.clear()
+        self.tb_calls.clear()
+        second = rt.run({"action": "task", "operation": "list", "session_id": "tb-test"})
+        self.assertEqual(
+            [item["external"]["external_id"] for item in second["items"]],
+            ["tb-b1"],
+        )
+        self.assertEqual(self.issue_calls("list")[-1]["teambition"], {"project_id": "proj-b"})
+        self.assertEqual(len(self.status_calls), 1)
 
     # A binding that predates the team's Teambition configuration
     def test_pre_integration_binding_resolves_on_every_read(self):

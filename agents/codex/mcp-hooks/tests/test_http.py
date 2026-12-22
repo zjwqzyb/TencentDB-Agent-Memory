@@ -139,6 +139,7 @@ class FakeTeambition:
         self.legacy = {"task-legacy0001": ("proj-a", "tb-1")}
         self.configured = True
         self.revoked = False
+        self.status = {"configured": True, "connected": True}
         self.work = {}
         self.claims = {}
         self.acceptances = {}
@@ -637,6 +638,12 @@ class FakeTeambition:
         return "".join(chunks)
 
     def call(self, route, body):
+        if route == "teambition/status":
+            return 0, {
+                **self.status,
+                "configured": self.configured,
+                "connected": False if self.revoked else self.status.get("connected", True),
+            }
         if not self.configured:
             return 503, None
         if self.revoked:
@@ -790,7 +797,11 @@ class DirectHTTPTests(unittest.TestCase):
         return json.loads(result.stdout)
 
     def tb_routes(self):
-        return [route for route, _, _ in self.server.calls if "/teambition/" in route]
+        return [
+            route
+            for route, _, _ in self.server.calls
+            if "/teambition/" in route and not route.endswith("/teambition/status")
+        ]
 
     def tb_select_stage(self, sid):
         for request in (
@@ -911,8 +922,7 @@ class DirectHTTPTests(unittest.TestCase):
         self.assertEqual(self.tb_routes().count("/api/v1/teambition/bind"), 1)
 
     def test_teambition_team_routes_every_command_and_resolves_legacy_ids(self):
-        self.config["teambition_project_id"] = "proj-a"
-        self.config_file.write_text(json.dumps(self.config))
+        self.server.tb.status["default_project_id"] = "proj-a"
         sid = "tb-team-session"
         native = ("task/list-with-agents", "meta/task/get", "meta/issue/get", "meta/issue/list")
         # choices lists the team's project automatically; the native list is never read.
@@ -990,8 +1000,7 @@ class DirectHTTPTests(unittest.TestCase):
         self.assertIn("teambition_writeback.synced", injected)
 
     def test_raw_teambition_id_binds_through_the_installed_runtime_without_a_web_link(self):
-        self.config["teambition_project_id"] = "proj-a"
-        self.config_file.write_text(json.dumps(self.config))
+        self.server.tb.status["default_project_id"] = "proj-a"
         sid = "tb-raw-session"
         self.tb_select_stage(sid)
         # The user names a Teambition task by its raw ID: no web-side link and no

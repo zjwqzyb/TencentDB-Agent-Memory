@@ -1,6 +1,6 @@
 """Project-scoped native Panel adapter. No model proxy or login changes."""
 
-import concurrent.futures, hashlib, json, os, pathlib, re, sqlite3, time, uuid
+import concurrent.futures, contextvars, hashlib, json, os, pathlib, re, sqlite3, time, uuid
 from project_api import C, api
 
 DB = str(
@@ -13,6 +13,7 @@ TEAMBITION_PREFIX = "task-tb-"
 TEAMBITION_TASK_ID = re.compile(r"task-tb-[0-9a-f]{32}")
 TEAMBITION_SELECT_FIELDS = {"project_id", "external_id", "updated"}
 TEAMBITION_LIST_FIELDS = {"project_id", "page_token", "page_size"}
+TASK_SOURCE_CACHE = contextvars.ContextVar("teambition_task_source", default=None)
 
 
 def ident(v):
@@ -25,11 +26,63 @@ def is_teambition_task(task_id):
     return isinstance(task_id, str) and TEAMBITION_TASK_ID.fullmatch(task_id) is not None
 
 
+def team_task_source(team_id):
+    """Read the team's live Teambition availability and default project from Panel."""
+    cache = TASK_SOURCE_CACHE.get()
+    if cache is not None and team_id in cache:
+        return dict(cache[team_id])
+    try:
+        status = api("teambition/status", {"team_id": team_id})
+    except Exception:
+        raise RuntimeError(
+            "Teambition task source is unavailable: Panel status could not be "
+            "verified. No task was read or written and nothing fell back to the "
+            "native task source."
+        ) from None
+    if not isinstance(status, dict) or type(status.get("configured")) is not bool:
+        raise RuntimeError(
+            "Teambition task source is invalid: Panel status did not return the "
+            "configured contract. No task was read or written."
+        )
+    configured = status["configured"]
+    raw_project = status.get("default_project_id")
+    project = None
+    if configured:
+        if raw_project is None:
+            # A legacy deployment may keep Teambition as an explicit entry while
+            # native tasks remain the team default.
+            project = None
+        else:
+            try:
+                project = ident(raw_project)
+            except ValueError:
+                raise RuntimeError(
+                    "Teambition task source is invalid: Panel returned no valid "
+                    "default_project_id. No task was read or written."
+                ) from None
+    elif raw_project is not None:
+        raise RuntimeError(
+            "Teambition task source is invalid: an unconfigured team returned "
+            "default_project_id. No task was read or written."
+        )
+    local_project = C.get("teambition_project_id") if team_id == C["team_id"] else None
+    if local_project is not None and local_project != project:
+        raise TeambitionRejected(
+            "TB_CLIENT_CONFIG_CONFLICT: this client's teambition_project_id "
+            + str(local_project)
+            + " does not match the team's effective Panel task source "
+            + (project or "native tasks")
+            + ". Refresh or upgrade the client configuration; nothing was read or written."
+        )
+    source = {"configured": configured, "project": project}
+    if cache is not None:
+        cache[team_id] = dict(source)
+    return source
+
+
 def team_teambition_project(team_id):
-    """The configured default project belongs to the configured team only."""
-    if team_id != C["team_id"]:
-        return None
-    return C.get("teambition_project_id")
+    """The team's unique default project, or None for native tasks / explicit TB entry."""
+    return team_task_source(team_id)["project"]
 
 
 def teambition_team(binding):
@@ -562,11 +615,29 @@ def validate(b, task=None, session_id=None, verify_task=True):
         if not b.get("task_id") or task.get("task_id") != b["task_id"]:
             raise RuntimeError("Resolved task does not match the binding; nothing was saved")
     elif b.get("task_id") and verify_task:
+        source = team_task_source(b["team_id"])
+        project = source["project"]
         if external_task(b):
+            if not source["configured"]:
+                raise TeambitionRejected(
+                    "TB_TASK_SOURCE_CHANGED: this team now uses native tasks. The old "
+                    "Teambition binding is history only; reset or select a task from the "
+                    "current source before continuing. Nothing was read or written."
+                )
+            external = b.get("external") if isinstance(b.get("external"), dict) else {}
+            if project is not None and external.get("project_id") != project:
+                raise TeambitionRejected(
+                    "TB_CROSS_PROJECT: the bound task belongs to Teambition project "
+                    + str(external.get("project_id"))
+                    + ", but this team is now bound to project "
+                    + project
+                    + ". The old binding was not read. Reset or select a task from the "
+                    "current source."
+                )
             task = teambition_context(
                 b["team_id"], b["agent_id"], b["task_id"], session_id=session_id
             )
-        elif teambition_team(b):
+        elif project is not None:
             # A historical identity inside a Teambition team is resolved through
             # Panel; the native issue API is never consulted for it.
             mapping = teambition_resolve(b["team_id"], b["task_id"], b["agent_id"])
@@ -1371,7 +1442,7 @@ def save_child(r):
     )
 
 
-def run(r):
+def _run(r):
     action = r.get("action")
     sid = r.get("session_id")
     if action == "subagent_start":
@@ -1542,3 +1613,12 @@ def run(r):
         }
         return once(r["request_id"], payload, lambda: api("skill/extract", payload))
     raise ValueError("Unsupported action")
+
+
+def run(r):
+    """Keep one Panel task-source snapshot for the whole command, then discard it."""
+    token = TASK_SOURCE_CACHE.set({})
+    try:
+        return _run(r)
+    finally:
+        TASK_SOURCE_CACHE.reset(token)
