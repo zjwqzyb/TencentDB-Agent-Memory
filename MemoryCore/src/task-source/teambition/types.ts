@@ -127,6 +127,11 @@ export interface TbTaskDetail {
   /** Read-only Teambition schedule. Never sent back by a write. */
   startDate?: string | null;
   dueDate?: string | null;
+  /**
+   * Teambition system completion time, set by its own completion flow and
+   * empty until then. Read-only: no official tool accepts an actual time.
+   */
+  accomplishTime?: string | null;
   updated?: string;
   executorId?: string | null;
   isArchived?: boolean;

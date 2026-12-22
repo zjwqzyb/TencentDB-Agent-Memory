@@ -158,6 +158,13 @@ export interface TeambitionTaskDetail {
   /** Read-only Teambition schedule, passed through as returned. Never written. */
   startDate?: string | null;
   dueDate?: string | null;
+  /**
+   * Teambition system completion time. It is set only by Teambition's own
+   * completion flow and is empty until then. `undefined` means the detail
+   * did not carry the field (list rows, older Core); `null` means Teambition
+   * returned no value. Never written by Memhub.
+   */
+  accomplishTime?: string | null;
   updated?: string;
   /** Teambition executor (a TB person), never the Memhub Agent assignee. */
   executorId?: string | null;
@@ -339,6 +346,12 @@ export interface TeambitionIssueView {
     start_date: string | null;
     due_date: string | null;
     /**
+     * Teambition system completion time (`accomplishTime`) as last read.
+     * `null` when Teambition has not completed the task or the detail did
+     * not carry the field; `execution.teambition.actual_end` tells which.
+     */
+    accomplish_time: string | null;
+    /**
      * The Teambition stage this server can actually recognise from the live
      * task (status map, else the isDone/isArchived flags). `null` when the
      * status is unmapped or the view was built from local records only. It is
@@ -405,6 +418,12 @@ export interface TeambitionIssueView {
   } | null;
   acceptance: {
     state: 'accepted';
+    /**
+      * Agent's first valid claim time of this execution, kept after
+      * completion. `null` for a record written before it was kept when no
+      * claim of the same Agent matches.
+      */
+    started_at: string | null;
     submitted_at: string;
     items: TeambitionAcceptanceItem[];
     writeback: {
@@ -414,16 +433,32 @@ export interface TeambitionIssueView {
       detail?: string;
     };
   } | null;
+  /**
+   * Agent execution times kept by Memhub and what Teambition can hold for
+   * them. The Agent times are Memhub records in UTC; Teambition has no
+   * actual start field and only exposes a system completion time.
+   */
+  execution: TeambitionExecutionView;
   trace: {
     bound_at: string[];
     sessions: Array<{ session_id: string; bound_at: string; last_seen_at: string }>;
-    claims: Array<{ agent_id: string; state: string; at: string }>;
+    claims: Array<{
+      agent_id: string;
+      state: string;
+      /** First valid claim time of this execution. */
+      claimed_at: string;
+      /** Time of the latest claim state change. */
+      at: string;
+    }>;
     acceptances: Array<{
       agent_id: string;
+      started_at?: string;
       at: string;
       writeback: string;
       evidence?: string;
       items?: TeambitionAcceptanceItem[];
+      accomplish_time?: TeambitionAccomplishObservation;
+      summary_times?: TeambitionSummaryTimesState;
     }>;
     operations: Array<{ operation: string; state: string; at: string }>;
   };
@@ -455,6 +490,56 @@ export interface TeambitionIssueList {
   total: null;
 }
 
+/** One independent live read of Teambition's `accomplishTime`. */
+export interface TeambitionAccomplishObservation {
+  /**
+   * `observed`: a parseable value. `not_set`: Teambition returned no value.
+   * `invalid`: a value that is not an ISO 8601 timestamp with offset.
+   * `unknown`: the detail did not carry the field. `unavailable`: the
+   * read-back itself failed, so nothing is known about the remote value.
+   */
+  state: 'observed' | 'not_set' | 'invalid' | 'unknown' | 'unavailable';
+  /** Raw Teambition value, only when `state` is `observed`. */
+  value: string | null;
+  reason?: string;
+  checkedAt: string | null;
+}
+
+/**
+ * Whether the Agent start/end times embedded in the acceptance summary were
+ * read back from the Teambition comment. `applied` requires the comment's
+ * two time lines to match the local records exactly; a comment id or marker
+ * alone only proves the comment exists, never that the times were verified.
+ */
+export interface TeambitionSummaryTimesState {
+  state: 'applied' | 'disabled' | 'indeterminate' | 'unverified' | 'not_written';
+  detail?: string;
+  commentId?: string;
+}
+
+export interface TeambitionExecutionView {
+  /** First valid claim time of the current execution, UTC ISO 8601. */
+  agent_started_at: string | null;
+  /** Acceptance time, UTC ISO 8601. `null` until the task is completed. */
+  agent_completed_at: string | null;
+  timezone: 'UTC';
+  teambition: {
+    /** No official tool exposes or accepts an actual start time. */
+    actual_start: { state: 'unsupported'; reason: 'teambition_no_actual_start_field' };
+    actual_end: {
+      state: TeambitionAccomplishObservation['state'];
+      value: string | null;
+      reason?: string;
+      checked_at: string | null;
+    };
+    summary_times: {
+      state: TeambitionSummaryTimesState['state'];
+      detail?: string;
+      comment_id?: string;
+    };
+  };
+}
+
 export interface TeambitionClaimRecord {
   taskId: string;
   teamId: string;
@@ -472,6 +557,8 @@ export interface TeambitionAcceptanceRecord {
   agentId: string;
   userId: string;
   state: 'accepted';
+  /** Claim time embedded in the summary. Absent on records written before it was kept. */
+  startedAt?: string;
   submittedAt: string;
   items: TeambitionAcceptanceItem[];
   /** Raw evidence stays in Memhub and is never written to Teambition. */
@@ -486,6 +573,10 @@ export interface TeambitionAcceptanceRecord {
     commentId?: string;
     detail?: string;
   };
+  /** Last independent live read of Teambition's completion time. */
+  accomplishTime?: TeambitionAccomplishObservation;
+  /** Read-back result of the summary time lines. */
+  summaryTimes?: TeambitionSummaryTimesState;
 }
 
 export interface TeambitionWorkItemRecord {

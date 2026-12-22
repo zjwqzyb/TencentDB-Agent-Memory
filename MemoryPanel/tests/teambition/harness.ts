@@ -60,6 +60,11 @@ export interface TbTaskFixture {
   note: string | null;
   startDate: string | null;
   dueDate: string | null;
+  /**
+   * Teambition system completion time. The live API returns "" until the
+   * task is accomplished. Panel only reads it; no write may carry it.
+   */
+  accomplishTime?: string | null;
   updated: string;
   executorId: string | null;
   isArchived: boolean;
@@ -175,6 +180,7 @@ export function taskFixture(overrides: Partial<TbTaskFixture> = {}): TbTaskFixtu
     note: null,
     startDate: null,
     dueDate: null,
+    accomplishTime: '',
     updated: DEFAULT_UPDATED,
     executorId: null,
     isArchived: false,
@@ -316,7 +322,12 @@ export interface TeambitionHarness {
   dependencyPageSize: number;
   upsertTask(task: TbTaskFixture): void;
   removeTask(taskId: string): void;
-  setTaskStatus(taskId: string, status: { tfsId?: string | null; isDone?: boolean; isArchived?: boolean }): void;
+  setTaskStatus(taskId: string, status: {
+    tfsId?: string | null;
+    isDone?: boolean;
+    isArchived?: boolean;
+    accomplishTime?: string | null;
+  }): void;
   /** OAuth code -> Teambition user. Change it to simulate another TB account. */
   oauthAccount(code: HarnessUser, tbUserId: string): void;
   advance(milliseconds: number): void;
@@ -674,6 +685,7 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
             note: typeof args.note === 'string' ? args.note : null,
             startDate: null,
             dueDate: null,
+            accomplishTime: '',
             updated: nextVersion(),
             executorId: null,
             isArchived: false,
@@ -971,9 +983,19 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
     throw new Error(`unexpected outbound request: ${url}`);
   };
 
-  /** The Teambition schedule is read-only for Panel; any write attempt fails the test. */
+  /**
+   * The Teambition schedule and system completion time are read-only for
+   * Panel; any write attempt fails the test.
+   */
   function assertNoScheduleWrite(tool: string, args: Record<string, unknown>): void {
-    for (const key of ['startDate', 'dueDate', 'start_date', 'due_date']) {
+    for (const key of [
+      'startDate',
+      'dueDate',
+      'start_date',
+      'due_date',
+      'accomplishTime',
+      'accomplish_time',
+    ]) {
       if (args[key] !== undefined) throw new Error(`${tool} must not write the schedule: ${key}`);
     }
   }
@@ -1058,9 +1080,12 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
     }
     if (
       tool === 'teambition.task.update-status' &&
-      typeof args.taskflowstatusId !== 'string'
+      (typeof args.taskflowstatusId !== 'string' ||
+        Object.keys(args).some(
+          (key) => !['taskId', 'taskflowstatusId', 'tfsName', 'tfsUpdateNote'].includes(key),
+        ))
     ) {
-      throw new Error(`${tool} requires taskflowstatusId`);
+      throw new Error(`${tool} accepts only the official status arguments`);
     }
   }
 
@@ -1361,6 +1386,7 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
       if (status.tfsId !== undefined) task.tfsId = status.tfsId;
       if (status.isDone !== undefined) task.isDone = status.isDone;
       if (status.isArchived !== undefined) task.isArchived = status.isArchived;
+      if (status.accomplishTime !== undefined) task.accomplishTime = status.accomplishTime;
     },
     oauthAccount(code, tbUserId) { oauthAccounts.set(code, tbUserId); },
     advance(milliseconds) { clock.now += milliseconds; },
