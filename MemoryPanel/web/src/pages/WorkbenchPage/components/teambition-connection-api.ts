@@ -13,6 +13,63 @@ export interface TeambitionDisconnectResult extends TeambitionStatus {
   remote_revoked?: boolean;
 }
 
+const CANDIDATE_FAILURE_CODES = [
+  'ACCOUNT_INVALID',
+  'AUTHORIZATION_DENIED',
+  'AUTHORIZATION_CHANGED',
+  'ORGANIZATION_MISMATCH',
+  'PROJECT_NOT_FOUND',
+  'PROJECT_AMBIGUOUS',
+  'PROJECT_MISMATCH',
+  'PROJECT_UNAVAILABLE',
+  'PROJECT_ACCESS_DENIED',
+  'IDENTITY_UNAVAILABLE',
+  'REQUEST_FAILED',
+] as const;
+
+export type TeambitionCandidateFailureCode = (typeof CANDIDATE_FAILURE_CODES)[number];
+export type TeambitionCandidateStatus =
+  | 'authorization_pending'
+  | 'validated'
+  | 'confirmed'
+  | 'failed'
+  | 'cancelled';
+
+export interface TeambitionCandidate {
+  candidate_id: string;
+  version: number;
+  status: TeambitionCandidateStatus;
+  project: {
+    id: string;
+    organization_id: string;
+    name: string;
+    unique_id_prefix: string;
+  } | null;
+  requested_organization_id: string | null;
+  created_at: string;
+  expires_at: string;
+  validated_at: string | null;
+  failure: { code: TeambitionCandidateFailureCode; message: string } | null;
+}
+
+export interface TeambitionManagementStatus {
+  configured: boolean;
+  connected: boolean;
+  oauth_available: boolean;
+  can_manage: boolean;
+  management_source: 'deployment' | 'page' | 'none';
+  default_project_id: string | null;
+  candidate: TeambitionCandidate | null;
+}
+
+export interface TeambitionCandidateStart {
+  candidate_id: string;
+  version: number;
+  status: 'authorization_pending';
+  authorization_url: string;
+  expires_at: string;
+}
+
 export interface TeambitionProject {
   id: string;
   name: string;
@@ -646,6 +703,123 @@ function parseDisconnectResult(value: unknown): TeambitionDisconnectResult {
   return { ...status, remote_revoked: remoteRevoked };
 }
 
+function parseCandidate(value: unknown): TeambitionCandidate {
+  const candidate = objectValue(value, 'candidate');
+  const status = stringValue(candidate.status, 'candidate.status');
+  if (
+    !['authorization_pending', 'validated', 'confirmed', 'failed', 'cancelled'].includes(status)
+  ) {
+    throw new Error('Invalid Teambition response field: candidate.status');
+  }
+  const version = numberValue(candidate.version, 'candidate.version');
+  if (!Number.isSafeInteger(version) || version < 1) {
+    throw new Error('Invalid Teambition response field: candidate.version');
+  }
+  const projectValue = candidate.project;
+  const project =
+    projectValue === null
+      ? null
+      : (() => {
+          const value = objectValue(projectValue, 'candidate.project');
+          return {
+            id: stringValue(value.id, 'candidate.project.id'),
+            organization_id: stringValue(
+              value.organization_id,
+              'candidate.project.organization_id',
+            ),
+            name: stringValue(value.name, 'candidate.project.name', true),
+            unique_id_prefix: stringValue(
+              value.unique_id_prefix,
+              'candidate.project.unique_id_prefix',
+              true,
+            ),
+          };
+        })();
+  const requestedOrganizationId = candidate.requested_organization_id;
+  if (requestedOrganizationId !== null && typeof requestedOrganizationId !== 'string') {
+    throw new Error('Invalid Teambition response field: candidate.requested_organization_id');
+  }
+  const validatedAt = candidate.validated_at;
+  if (validatedAt !== null && typeof validatedAt !== 'string') {
+    throw new Error('Invalid Teambition response field: candidate.validated_at');
+  }
+  const failureValue = candidate.failure;
+  const failure =
+    failureValue === null
+      ? null
+      : (() => {
+          const value = objectValue(failureValue, 'candidate.failure');
+          const code = stringValue(value.code, 'candidate.failure.code');
+          if (!CANDIDATE_FAILURE_CODES.includes(code as TeambitionCandidateFailureCode)) {
+            throw new Error('Invalid Teambition response field: candidate.failure.code');
+          }
+          return {
+            code: code as TeambitionCandidateFailureCode,
+            message: stringValue(value.message, 'candidate.failure.message', true),
+          };
+        })();
+  return {
+    candidate_id: stringValue(candidate.candidate_id, 'candidate.candidate_id'),
+    version,
+    status: status as TeambitionCandidateStatus,
+    project,
+    requested_organization_id: requestedOrganizationId,
+    created_at: stringValue(candidate.created_at, 'candidate.created_at'),
+    expires_at: stringValue(candidate.expires_at, 'candidate.expires_at'),
+    validated_at: validatedAt,
+    failure,
+  };
+}
+
+function parseManagementStatus(value: unknown): TeambitionManagementStatus {
+  const status = objectValue(value, 'management status');
+  const configured = booleanValue(status.configured, 'configured');
+  const connected = booleanValue(status.connected, 'connected');
+  const managementSource = stringValue(status.management_source, 'management_source');
+  if (!['deployment', 'page', 'none'].includes(managementSource)) {
+    throw new Error('Invalid Teambition response field: management_source');
+  }
+  const defaultProjectId = status.default_project_id;
+  if (
+    defaultProjectId !== null &&
+    (typeof defaultProjectId !== 'string' || !defaultProjectId.trim())
+  ) {
+    throw new Error('Invalid Teambition response field: default_project_id');
+  }
+  if (!configured && (connected || defaultProjectId !== null)) {
+    throw new Error('Invalid Teambition management status scope');
+  }
+  return {
+    configured,
+    connected,
+    oauth_available: booleanValue(status.oauth_available, 'oauth_available'),
+    can_manage: booleanValue(status.can_manage, 'can_manage'),
+    management_source: managementSource as TeambitionManagementStatus['management_source'],
+    default_project_id: defaultProjectId,
+    candidate: status.candidate === null ? null : parseCandidate(status.candidate),
+  };
+}
+
+function parseCandidateStart(value: unknown): TeambitionCandidateStart {
+  const result = objectValue(value, 'candidate start');
+  if (result.status !== 'authorization_pending') {
+    throw new Error('Invalid Teambition response field: candidate.status');
+  }
+  const version = numberValue(result.version, 'candidate.version');
+  if (!Number.isSafeInteger(version) || version < 1) {
+    throw new Error('Invalid Teambition response field: candidate.version');
+  }
+  const authorizationUrl = validatedTeambitionAuthorizationUrl(result.authorization_url);
+  if (!authorizationUrl) throw new Error('Invalid Teambition candidate authorization URL');
+  return {
+    candidate_id: stringValue(result.candidate_id, 'candidate.candidate_id'),
+    version,
+    status: 'authorization_pending',
+    authorization_url: authorizationUrl,
+    expires_at: stringValue(result.expires_at, 'candidate.expires_at'),
+  };
+}
+
 function parseProjects(value: unknown): TeambitionProject[] {
   const result = objectValue(value, 'projects');
   if (!Array.isArray(result.items)) throw new Error('Invalid Teambition projects response');
@@ -760,6 +934,29 @@ export function validatedTeambitionAuthorizationUrl(value: unknown): string | nu
     return null;
   }
 }
+
+export const teambitionAdminApi = {
+  status: async (teamId: string, signal?: AbortSignal) =>
+    parseManagementStatus(await post<unknown>('admin/status', teamId, {}, signal)),
+
+  start: async (
+    teamId: string,
+    input: { project: string; organization_id?: string },
+    signal?: AbortSignal,
+  ) => parseCandidateStart(await post<unknown>('admin/candidates', teamId, input, signal)),
+
+  confirm: async (
+    teamId: string,
+    input: { candidate_id: string; version: number },
+    signal?: AbortSignal,
+  ) => parseCandidate(await post<unknown>('admin/candidates/confirm', teamId, input, signal)),
+
+  cancel: async (
+    teamId: string,
+    input: { candidate_id: string; version: number },
+    signal?: AbortSignal,
+  ) => parseCandidate(await post<unknown>('admin/candidates/cancel', teamId, input, signal)),
+};
 
 /** The browser only receives booleans and a one-time authorization URL, never tokens. */
 export const teambitionConnectionApi = {

@@ -53,6 +53,7 @@ import CreateTeamDialog from './CreateTeamDialog';
 import CreateAgentDialog from './CreateAgentDialog';
 import AgentEditDialog from './AgentEditDialog';
 import DefaultAgentTemplateSection from './DefaultAgentTemplateSection';
+import TeambitionTaskSourceSection from './TeambitionTaskSourceSection';
 
 function errMsg(e: unknown): string {
   return getErrorMessage(e);
@@ -73,12 +74,14 @@ export default function TeamManagementPanel({
    * 控制本面板渲染哪一块内容（拆 tab 用，功能完全不变）：
    *   - 'members'：仅成员管理
    *   - 'agents' ：仅 Agent 管理
+   *   - 'task-source'：仅任务来源管理
    *   - 'all'    ：两者都渲染（向后兼容旧的单页用法）
    */
-  section?: 'members' | 'agents' | 'all';
+  section?: 'members' | 'agents' | 'task-source' | 'all';
 }) {
   const showMembers = section === 'members' || section === 'all';
   const showAgents = section === 'agents' || section === 'all';
+  const showTaskSource = section === 'task-source' || section === 'all';
   const { activeTeamId, activeTeam, loading: teamsLoading } = useTeams();
   // 只取当前 team 的 agent — agent 严格归属 team，不会跨 team 显示
   const { agents: allAgents, loading: agentsLoading } = useAgents(activeTeamId);
@@ -278,6 +281,13 @@ export default function TeamManagementPanel({
         />
       ) : (
         <>
+          {showTaskSource && (
+            <TeambitionTaskSourceSection
+              key={activeTeam.team_id}
+              teamId={activeTeam.team_id}
+            />
+          )}
+
           {/* === Members === */}
           {showMembers && (
             <MemberSection

@@ -4,6 +4,7 @@ import { shouldShowNativeTaskWorkbench } from '../../web/src/pages/WorkbenchPage
 import {
   isTeambitionInternalTaskId,
   safeTeambitionTaskUrl,
+  teambitionAdminApi,
   teambitionConnectionApi,
 } from '../../web/src/pages/WorkbenchPage/components/teambition-connection-api.js';
 import {
@@ -29,7 +30,10 @@ afterEach(() => {
   for (const harness of harnesses.splice(0)) harness.dispose();
 });
 
-function usePanelFetch(harness: TeambitionHarness): Array<Record<string, unknown>> {
+function usePanelFetch(
+  harness: TeambitionHarness,
+  onResponse?: (response: Response) => void,
+): Array<Record<string, unknown>> {
   const requests: Array<Record<string, unknown>> = [];
   localStorage.setItem(
     'tdai-panel.session',
@@ -42,7 +46,11 @@ function usePanelFetch(harness: TeambitionHarness): Array<Record<string, unknown
       if (typeof init?.body === 'string') {
         requests.push(JSON.parse(init.body) as Record<string, unknown>);
       }
-      return harness.app.request(new Request(new URL(raw, 'http://panel.local'), init));
+      const response = await harness.app.request(
+        new Request(new URL(raw, 'http://panel.local'), init),
+      );
+      onResponse?.(response);
+      return response;
     },
   );
   return requests;
@@ -124,6 +132,104 @@ describe('Teambition workbench frontend contract', () => {
     expect(safeTeambitionTaskUrl('http://tb.example/task/1')).toBeNull();
     expect(safeTeambitionTaskUrl('https://user:secret@tb.example/task/1')).toBeNull();
     expect(safeTeambitionTaskUrl('/task/1')).toBeNull();
+  });
+
+  it('verifies, confirms and cancels a candidate without changing the active task source', async () => {
+    const harness = createTeambitionHarness({ scopes: [] });
+    harnesses.push(harness);
+    harness.projects.set(PROJECT, {
+      name: '业务设计工作台',
+      isArchived: false,
+      isSuspended: false,
+    });
+    let cookie = '';
+    const requests = usePanelFetch(harness, (response) => {
+      const setCookie = response.headers.get('set-cookie');
+      if (setCookie) cookie = setCookie.split(';')[0] ?? '';
+    });
+
+    await expect(teambitionAdminApi.status(TEAM)).resolves.toMatchObject({
+      configured: false,
+      connected: false,
+      oauth_available: true,
+      can_manage: true,
+      management_source: 'none',
+      default_project_id: null,
+      candidate: null,
+    });
+    const pending = await teambitionAdminApi.start(TEAM, {
+      project: `https://www.teambition.com/project/${PROJECT}`,
+      organization_id: ORG,
+    });
+    expect(pending).toMatchObject({
+      candidate_id: expect.any(String),
+      version: 1,
+      status: 'authorization_pending',
+      expires_at: expect.any(String),
+    });
+    expect(pending).not.toHaveProperty('browserToken');
+    const authorizationUrl = new URL(pending.authorization_url);
+    expect(authorizationUrl.origin).toBe('https://account.teambition.com');
+    expect(authorizationUrl.searchParams.get('scope')).not.toContain('task:write');
+
+    const callback = await harness.callback({
+      url: authorizationUrl,
+      cookie,
+      setCookie: cookie,
+      state: authorizationUrl.searchParams.get('state') ?? '',
+      code: 'a',
+      teamId: TEAM,
+      candidateId: pending.candidate_id,
+      version: pending.version,
+    });
+    expect(callback.headers.get('location')).toBe(
+      `/#/?teambition=candidate&candidate_id=${pending.candidate_id}&outcome=validated`,
+    );
+
+    const validated = await teambitionAdminApi.status(TEAM);
+    expect(validated).toMatchObject({
+      configured: false,
+      connected: false,
+      candidate: {
+        candidate_id: pending.candidate_id,
+        version: 1,
+        status: 'validated',
+        project: {
+          id: PROJECT,
+          organization_id: ORG,
+          name: '业务设计工作台',
+          unique_id_prefix: 'P',
+        },
+      },
+    });
+    const confirmed = await teambitionAdminApi.confirm(TEAM, {
+      candidate_id: pending.candidate_id,
+      version: pending.version,
+    });
+    expect(confirmed.status).toBe('confirmed');
+    expect(requests.at(-1)).toEqual({
+      team_id: TEAM,
+      candidate_id: pending.candidate_id,
+      version: pending.version,
+    });
+    await expect(teambitionConnectionApi.status(TEAM)).resolves.toEqual({
+      configured: false,
+      connected: false,
+    });
+
+    const cancelled = await teambitionAdminApi.cancel(TEAM, {
+      candidate_id: pending.candidate_id,
+      version: pending.version,
+    });
+    expect(cancelled).toMatchObject({ status: 'cancelled', project: null });
+    await expect(teambitionAdminApi.status(TEAM)).resolves.toMatchObject({
+      configured: false,
+      candidate: { status: 'cancelled' },
+    });
+    await expect(teambitionConnectionApi.status(TEAM)).resolves.toEqual({
+      configured: false,
+      connected: false,
+    });
   });
 
   it('reads list rows and execution details by external identity without creating bindings', async () => {
