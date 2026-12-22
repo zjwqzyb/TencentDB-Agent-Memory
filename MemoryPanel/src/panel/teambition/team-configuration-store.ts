@@ -81,6 +81,18 @@ export class FileTeambitionTeamConfigurationStore {
     );
   }
 
+  hasActiveTeams(): boolean {
+    this.refresh();
+    this.assertReadable();
+    return [...this.configurations.values()].some((record) => record.state === 'active');
+  }
+
+  isDegraded(): boolean {
+    this.refresh();
+    this.assertReadable();
+    return this.degraded;
+  }
+
   auditsFor(instanceId: string, teamId: string, requestId?: string): TeambitionConfigurationAuditRecord[] {
     const record = this.get(instanceId, teamId);
     void record;
@@ -108,6 +120,7 @@ export class FileTeambitionTeamConfigurationStore {
     userId: string;
     requestId: string;
     now: string;
+    beforeCommit?: () => Promise<void>;
   }): Promise<TeambitionTeamConfigurationRecord> {
     return withStoreFileLock(this.filePath, `${this.filePath}.lock`, async () => {
       this.refresh();
@@ -122,6 +135,7 @@ export class FileTeambitionTeamConfigurationStore {
           current_revision: currentRevision,
         });
       }
+      await input.beforeCommit?.();
       const record: TeambitionTeamConfigurationRecord = {
         instanceId: input.instanceId,
         teamId: input.teamId,

@@ -6,6 +6,7 @@ import {
 } from '../../../api/meta-actions.js';
 import type { PanelDeps } from '../../../panel-deps.js';
 import { isTeambitionTaskId } from '../../../teambition/binding-store.js';
+import { PanelTeambitionError } from '../../../teambition/contracts.js';
 import { validatePanelMetaHeaders } from '../../middleware/validate-panel-headers.js';
 import { respondControlError, respondEnvelope } from '../../envelope.js';
 import type { MetaCallContext } from '../../../kernel/types.js';
@@ -80,10 +81,18 @@ async function guardTeambitionTeamWrite(
   deps: PanelDeps,
 ): Promise<Response | null> {
   // Instances without any integrated team keep the plain pass-through: no extra kernel read.
-  if (!TEAMBITION_GUARDED_WRITE_ACTIONS.has(action) || !deps.teambition?.hasIntegratedTeams()) {
-    return null;
-  }
+  if (!TEAMBITION_GUARDED_WRITE_ACTIONS.has(action) || !deps.teambition) return null;
   const teambition = deps.teambition;
+  let hasIntegratedTeams = false;
+  try {
+    hasIntegratedTeams = teambition.hasIntegratedTeams();
+  } catch (err) {
+    if (err instanceof PanelTeambitionError) {
+      return respondControlError(c, err.status, err.code);
+    }
+    throw err;
+  }
+  if (!hasIntegratedTeams) return null;
   const rejected = (): Response => {
     deps.logger.warn('native task write rejected for a Teambition team', {
       action,
@@ -100,7 +109,15 @@ async function guardTeambitionTeamWrite(
   if (action === 'issue/create' || action === 'task/create') {
     // Nothing exists yet, so the only possible team is the one the create names.
     const teamId = typeof body.team_id === 'string' ? body.team_id : '';
-    return teamId && teambition.isIntegratedTeam(teamId) ? rejected() : null;
+    if (!teamId) return null;
+    try {
+      return teambition.isIntegratedTeam(teamId, ctx.instanceId) ? rejected() : null;
+    } catch (err) {
+      if (err instanceof PanelTeambitionError) {
+        return respondControlError(c, err.status, err.code);
+      }
+      throw err;
+    }
   }
   if (!taskId) return null;
   // Every other write targets an existing task. Its real team comes from a
@@ -119,7 +136,14 @@ async function guardTeambitionTeamWrite(
     });
     return respondControlError(c, 409, TEAMBITION_TEAM_UNVERIFIED);
   }
-  return teambition.isIntegratedTeam(task.team_id) ? rejected() : null;
+  try {
+    return teambition.isIntegratedTeam(task.team_id, ctx.instanceId) ? rejected() : null;
+  } catch (err) {
+    if (err instanceof PanelTeambitionError) {
+      return respondControlError(c, err.status, err.code);
+    }
+    throw err;
+  }
 }
 
 // ── 创建时重复名称检查 ──

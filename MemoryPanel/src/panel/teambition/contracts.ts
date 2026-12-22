@@ -303,6 +303,31 @@ export interface TeambitionActivationPreview {
   };
 }
 
+export interface TeambitionActivationResult {
+  configuration_revision: number;
+  management_source: 'page';
+  previous_revision: number;
+  project: Pick<TeambitionCandidateProject, 'id' | 'organization_id'>;
+  default_project_id: string;
+  allowed_project_ids: string[];
+  audit: TeambitionConfigurationAuditView;
+}
+
+export interface TeambitionConfigurationAuditView {
+  request_id: string;
+  instance_id: string;
+  team_id: string;
+  memhub_user_id: string;
+  action: 'activate';
+  organization_id: string;
+  project_id: string;
+  before_revision: number;
+  after_revision: number;
+  result: 'applied' | 'failed';
+  error_code?: string;
+  created_at: string;
+}
+
 export interface TeambitionBindInput {
   agentId: string;
   projectId: string;
