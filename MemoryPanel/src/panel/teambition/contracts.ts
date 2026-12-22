@@ -658,7 +658,7 @@ export interface TeambitionAuthorizedAccess {
   assertAgentOwned(agentId: string): Promise<void>;
   readTask(taskId: string, expected?: TeambitionTaskSnapshot): Promise<TeambitionTaskDetail>;
   binding(taskId: string): import('./binding-store.js').TeambitionBindingRecord | null;
-  upsertBinding(input: import('./binding-store.js').TeambitionBindingUpsert): import('./binding-store.js').TeambitionBindingRecord;
+  upsertBinding(input: import('./binding-store.js').TeambitionBindingUpsert): Promise<import('./binding-store.js').TeambitionBindingRecord>;
   projectAllowed(projectId: string): void;
   grantIdentity(): TeambitionAuthorizationIdentity;
   /**

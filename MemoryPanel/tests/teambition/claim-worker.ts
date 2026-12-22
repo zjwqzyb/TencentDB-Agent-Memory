@@ -1,4 +1,5 @@
 import {
+  DEFAULT_UPDATED,
   ORG,
   PROJECT,
   createTeambitionHarness,
@@ -17,6 +18,8 @@ interface StartMessage {
   externalId?: string;
   projectId?: string;
   instanceId?: string;
+  prepare?: boolean;
+  sharedExternalIds?: string[];
 }
 
 interface ClaimMessage {
@@ -24,15 +27,41 @@ interface ClaimMessage {
   requestId: string;
 }
 
-type WorkerMessage = StartMessage | ClaimMessage | { type: 'get' } | { type: 'stop' };
+interface CommentMessage {
+  type: 'comment';
+  requestId: string;
+  pauseBeforeWrite?: boolean;
+}
+
+interface BindMessage {
+  type: 'bind';
+  externalId: string;
+  pauseBeforeBind?: boolean;
+}
+
+type WorkerMessage =
+  | StartMessage
+  | ClaimMessage
+  | CommentMessage
+  | BindMessage
+  | { type: 'get' }
+  | { type: 'context' }
+  | { type: 'restart' }
+  | { type: 'resume' }
+  | { type: 'stop' };
 
 let harness: TeambitionHarness | undefined;
 let taskId = '';
 let agentId = '';
 let user: HarnessUser = 'a';
 let queue = Promise.resolve();
+let resumeRead: (() => void) | undefined;
 
 process.on('message', (message: WorkerMessage) => {
+  if (message.type === 'resume') {
+    resumeRead?.();
+    return;
+  }
   queue = queue
     .then(() => handle(message))
     .catch((error: unknown) => {
@@ -60,12 +89,18 @@ async function handle(message: WorkerMessage): Promise<void> {
         statusMap: { start: 'todo', done: 'done', cancelled: 'cancelled' },
       }],
       sharedStoreDirectory: message.sharedStoreDirectory,
-      sharedTasks: [taskFixture({ id: externalId, projectId, tfsId: 'start' })],
+      sharedTasks: (message.sharedExternalIds ?? [externalId]).map((id) =>
+        taskFixture({ id, projectId, tfsId: 'start' })
+      ),
     };
     harness = createTeambitionHarness(options);
     const connected = await harness.callback(await harness.start(user));
     if (connected.headers.get('location') !== '/#/?teambition=connected') {
       throw new Error('worker authorization failed');
+    }
+    if (message.prepare === false) {
+      process.send?.({ type: 'ready', taskId: '' });
+      return;
     }
     const prepared = await harness.post('issue', user, {
       operation: 'prepare',
@@ -87,6 +122,46 @@ async function handle(message: WorkerMessage): Promise<void> {
     return;
   }
   if (!harness) throw new Error('worker not started');
+  if (message.type === 'bind') {
+    if (message.pauseBeforeBind) {
+      harness.beforeTool.set('teambition.task.query', () => {
+        process.send?.({ type: 'paused' });
+        return new Promise<void>((resolve) => {
+          resumeRead = resolve;
+        });
+      });
+    }
+    const result = await harness.post('bind', user, {
+      agent_id: agentId,
+      project_id: PROJECT,
+      external_id: message.externalId,
+      updated: DEFAULT_UPDATED,
+    });
+    taskId = result.body.data?.task_id as string ?? taskId;
+    process.send?.({
+      type: 'bind-result',
+      status: result.response.status,
+      body: result.body,
+    });
+    return;
+  }
+  if (message.type === 'context') {
+    const result = await harness.post('context', user, {
+      agent_id: agentId,
+      task_id: taskId,
+    });
+    process.send?.({
+      type: 'context-result',
+      status: result.response.status,
+      body: result.body,
+    });
+    return;
+  }
+  if (message.type === 'restart') {
+    harness.restart();
+    process.send?.({ type: 'restarted' });
+    return;
+  }
   if (message.type === 'claim') {
     const result = await harness.post('issue', user, {
       operation: 'claim',
@@ -97,6 +172,30 @@ async function handle(message: WorkerMessage): Promise<void> {
     });
     process.send?.({
       type: 'claim-result',
+      status: result.response.status,
+      body: result.body,
+    });
+    return;
+  }
+  if (message.type === 'comment') {
+    if (message.pauseBeforeWrite) {
+      harness.beforeTool.set('teambition.task.comment', () => {
+        process.send?.({ type: 'paused' });
+        return new Promise<void>((resolve) => {
+          resumeRead = resolve;
+        });
+      });
+    }
+    const result = await harness.post('issue', user, {
+      operation: 'comment',
+      agent_id: agentId,
+      task_id: taskId,
+      body: 'progress from the second team',
+      expected_revision: 0,
+      request_id: message.requestId,
+    });
+    process.send?.({
+      type: 'comment-result',
       status: result.response.status,
       body: result.body,
     });

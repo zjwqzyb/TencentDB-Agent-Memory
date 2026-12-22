@@ -1,9 +1,11 @@
 import { fork, type ChildProcess } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
+import { INSTANCE, ORG, PROJECT } from './harness.js';
+import { teambitionClaimScopeKey } from '../../src/panel/teambition/collaboration-store.js';
 
 const WORKER = fileURLToPath(new URL('./claim-worker.ts', import.meta.url));
 const workers: ChildProcess[] = [];
@@ -54,6 +56,8 @@ async function startWorker(input: {
   agentId: string;
   user: 'a' | 'b';
   sharedStoreDirectory: string;
+  prepare?: boolean;
+  sharedExternalIds?: string[];
 }): Promise<{ child: ChildProcess; ready: ReadyMessage }> {
   const child = fork(WORKER, [], {
     execArgv: ['--import', 'tsx'],
@@ -153,6 +157,175 @@ describe('cross-process Teambition claims', () => {
       expect((result.body!.data!.claim as { agent_id: string }).agent_id).toBe(
         winner.body!.data!.claim!.agent_id,
       );
+    }
+  }, 30_000);
+
+  it('keeps a claim when another process commits an ordinary write from its old snapshot', async () => {
+    const sharedStoreDirectory = mkdtempSync(join(tmpdir(), 'tb64-cross-process-write-'));
+    directories.push(sharedStoreDirectory);
+    const first = await startWorker({
+      teamId: 'team-a',
+      agentId: 'agent-a',
+      user: 'a',
+      sharedStoreDirectory,
+    });
+    const second = await startWorker({
+      teamId: 'team-b',
+      agentId: 'agent-b',
+      user: 'b',
+      sharedStoreDirectory,
+    });
+
+    const paused = nextMessage(second.child, 'paused');
+    const commentResult = nextMessage<WorkerResponse & { type: 'comment-result' }>(
+      second.child,
+      'comment-result',
+    );
+    second.child.send({
+      type: 'comment',
+      requestId: 'comment-from-old-snapshot',
+      pauseBeforeWrite: true,
+    });
+    await paused;
+
+    const firstClaim = nextMessage<WorkerResponse & { type: 'claim-result' }>(
+      first.child,
+      'claim-result',
+    );
+    first.child.send({ type: 'claim', requestId: 'claim-before-comment-commit' });
+    expect((await firstClaim).status).toBe(200);
+
+    second.child.send({ type: 'resume' });
+    const commented = await commentResult;
+    expect(commented.status).toBe(200);
+
+    const observed = nextMessage<WorkerResponse & { type: 'get-result' }>(
+      second.child,
+      'get-result',
+    );
+    second.child.send({ type: 'get' });
+    const getResult = await observed;
+    expect(getResult.body!.data!.claim).toMatchObject({ agent_id: 'agent-a' });
+
+    const secondClaim = nextMessage<WorkerResponse & { type: 'claim-result' }>(
+      second.child,
+      'claim-result',
+    );
+    second.child.send({ type: 'claim', requestId: 'claim-after-comment-commit' });
+    const claimResult = await secondClaim;
+    expect(claimResult.status).toBe(409);
+    expect(claimResult.body!.message).toBe('TB_ALREADY_CLAIMED');
+  }, 30_000);
+
+  it('preserves two task bindings committed from stale snapshots in different Panel processes', async () => {
+    const sharedStoreDirectory = mkdtempSync(join(tmpdir(), 'tb64-binding-process-'));
+    directories.push(sharedStoreDirectory);
+    const options = {
+      sharedStoreDirectory,
+      prepare: false,
+      sharedExternalIds: ['binding-first', 'binding-second'],
+    } as const;
+    const first = await startWorker({
+      ...options,
+      teamId: 'team-a',
+      agentId: 'agent-a',
+      user: 'a',
+    });
+    const second = await startWorker({
+      ...options,
+      teamId: 'team-b',
+      agentId: 'agent-b',
+      user: 'b',
+    });
+
+    const firstPaused = nextMessage(first.child, 'paused');
+    const secondPaused = nextMessage(second.child, 'paused');
+    const firstBound = nextMessage<WorkerResponse & { type: 'bind-result' }>(
+      first.child,
+      'bind-result',
+    );
+    const secondBound = nextMessage<WorkerResponse & { type: 'bind-result' }>(
+      second.child,
+      'bind-result',
+    );
+    first.child.send({ type: 'bind', externalId: 'binding-first', pauseBeforeBind: true });
+    second.child.send({ type: 'bind', externalId: 'binding-second', pauseBeforeBind: true });
+    await Promise.all([firstPaused, secondPaused]);
+
+    first.child.send({ type: 'resume' });
+    expect((await firstBound).status).toBe(200);
+    second.child.send({ type: 'resume' });
+    expect((await secondBound).status).toBe(200);
+
+    const firstRestarted = nextMessage(first.child, 'restarted');
+    const secondRestarted = nextMessage(second.child, 'restarted');
+    first.child.send({ type: 'restart' });
+    second.child.send({ type: 'restart' });
+    await Promise.all([firstRestarted, secondRestarted]);
+
+    for (const worker of [first, second]) {
+      const contextResult = nextMessage<WorkerResponse & { type: 'context-result' }>(
+        worker.child,
+        'context-result',
+      );
+      worker.child.send({ type: 'context' });
+      const result = await contextResult;
+      expect(result.status).toBe(200);
+      expect(result.body!.data!.external).toMatchObject({
+        project_id: PROJECT,
+        external_id: worker === first ? 'binding-first' : 'binding-second',
+      });
+    }
+  }, 30_000);
+
+  it('recovers a dead process lock without allowing two claimants to enter', async () => {
+    for (let round = 0; round < 12; round += 1) {
+      const sharedStoreDirectory = mkdtempSync(join(tmpdir(), 'tb64-stale-lock-'));
+      directories.push(sharedStoreDirectory);
+      const first = await startWorker({
+        teamId: 'team-a',
+        agentId: 'agent-a',
+        user: 'a',
+        sharedStoreDirectory,
+      });
+      const second = await startWorker({
+        teamId: 'team-b',
+        agentId: 'agent-b',
+        user: 'b',
+        sharedStoreDirectory,
+      });
+      const scopeKey = teambitionClaimScopeKey({
+        instanceId: INSTANCE,
+        organizationId: ORG,
+        projectId: PROJECT,
+        externalId: 'task-cross-team-process',
+      });
+      const lockPath = join(
+        sharedStoreDirectory,
+        'collaboration.json.claim-locks',
+        `${scopeKey}.lock`,
+      );
+      mkdirSync(lockPath, { recursive: true });
+      writeFileSync(join(lockPath, 'owner.json'), JSON.stringify({
+        pid: 2_147_483_600,
+        host: hostname(),
+        createdAt: new Date(Date.now() - 60_000).toISOString(),
+      }));
+
+      const firstClaim = nextMessage<WorkerResponse & { type: 'claim-result' }>(
+        first.child,
+        'claim-result',
+      );
+      const secondClaim = nextMessage<WorkerResponse & { type: 'claim-result' }>(
+        second.child,
+        'claim-result',
+      );
+      first.child.send({ type: 'claim', requestId: `stale-first-${round}` });
+      second.child.send({ type: 'claim', requestId: `stale-second-${round}` });
+      const results = await Promise.all([firstClaim, secondClaim]);
+      expect(results.map((result) => result.status).sort()).toEqual([200, 409]);
+      expect(results.find((result) => result.status === 409)!.body!.message).toBe('TB_ALREADY_CLAIMED');
+      await stopWorkers();
     }
   }, 30_000);
 });

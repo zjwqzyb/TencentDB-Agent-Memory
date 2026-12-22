@@ -494,7 +494,7 @@ export class PanelTeambitionCollaborationService {
     const acceptance = mergeAcceptance(existing?.acceptance ?? [], issue.acceptance ?? []);
     const record = target.link
       ? target.record
-      : access.upsertBinding({
+      : await access.upsertBinding({
           instanceId: access.caller.instanceId,
           teamId: access.caller.teamId,
           organizationId: access.scope.organizationId,
@@ -526,7 +526,7 @@ export class PanelTeambitionCollaborationService {
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,
     };
-    this.store.saveWorkItem(workItem);
+    await this.store.saveWorkItem(workItem);
     access.assertGrantUnchanged();
     return this.buildView({
       access,
@@ -674,7 +674,7 @@ export class PanelTeambitionCollaborationService {
     }
     access.assertGrantUnchanged();
     const now = new Date(this.now()).toISOString();
-    const record = access.upsertBinding({
+    const record = await access.upsertBinding({
       instanceId: access.caller.instanceId,
       teamId: access.caller.teamId,
       organizationId: access.scope.organizationId,
@@ -891,7 +891,7 @@ export class PanelTeambitionCollaborationService {
     }
     access.assertGrantUnchanged();
     const now = new Date(this.now()).toISOString();
-    const record = access.upsertBinding({
+    const record = await access.upsertBinding({
       instanceId: access.caller.instanceId,
       teamId: access.caller.teamId,
       organizationId: access.scope.organizationId,
@@ -905,7 +905,7 @@ export class PanelTeambitionCollaborationService {
       now,
     });
     if (workItem && request.issue?.stage) {
-      this.store.saveWorkItem({
+      await this.store.saveWorkItem({
         ...workItem,
         stage: request.issue.stage,
         revision: workItem.revision + 1,
@@ -992,22 +992,22 @@ export class PanelTeambitionCollaborationService {
       marker,
       ...(fileTokens.length ? { fileTokens } : {}),
       ...(request.updated ? { expectedUpdated: request.updated } : {}),
-      beforeWrite: () => {
+      beforeWrite: async () => {
         access.assertGrantUnchanged();
         if (fileTokens.length) {
-          this.markAttachmentRecords(target.record.taskId, local, {
+          await this.markAttachmentRecords(target.record.taskId, local, {
             state: 'indeterminate',
             reason: ATTACHMENT_INDETERMINATE,
           });
         }
         writeStarted();
       },
-      onRejected: (code) => {
+      onRejected: async (code) => {
         if (!fileTokens.length) return;
         // A refusal is definite: the comment, and with it the files, was not
         // created. The local copies stay and the images are reported as not
         // applied.
-        this.markAttachmentRecords(target.record.taskId, local, {
+        await this.markAttachmentRecords(target.record.taskId, local, {
           state: 'disabled',
           reason: code === 'TB_ATTACHMENT_WRITE_UNSUPPORTED' ? code : ATTACHMENT_NOT_APPLIED,
         });
@@ -1019,7 +1019,7 @@ export class PanelTeambitionCollaborationService {
       refused: () => new PanelTeambitionError('TB_WRITE_NOT_APPLIED', 409),
     });
     if (fileTokens.length) {
-      this.settleAttachmentRecords(
+      await this.settleAttachmentRecords(
         target.record,
         receipt,
         await this.commentWithFiles(write, found),
@@ -1126,14 +1126,14 @@ export class PanelTeambitionCollaborationService {
     const workItem = this.store.getWorkItem(target.record.taskId);
     const now = new Date(this.now()).toISOString();
     if (workItem) {
-      this.store.saveWorkItem({
+      await this.store.saveWorkItem({
         ...workItem,
         blockedBy: [...new Set([...workItem.blockedBy, ...blockers])],
         revision: workItem.revision + 1,
         updatedAt: now,
       });
     }
-    const record = access.upsertBinding({
+    const record = await access.upsertBinding({
       instanceId: access.caller.instanceId,
       teamId: access.caller.teamId,
       organizationId: access.scope.organizationId,
@@ -1208,7 +1208,7 @@ export class PanelTeambitionCollaborationService {
     // Claiming is the second way a user/Agent link is established.
     const record = target.link
       ? target.record
-      : access.upsertBinding({
+      : await access.upsertBinding({
           instanceId: access.caller.instanceId,
           teamId: access.caller.teamId,
           organizationId: access.scope.organizationId,
@@ -1223,7 +1223,7 @@ export class PanelTeambitionCollaborationService {
         });
     const link = this.linkFor(record, access, request.agentId, true);
     try {
-      await this.store.withClaimLock(scopeKey, () => {
+      await this.store.withClaimLock(scopeKey, async () => {
         access.assertGrantUnchanged();
         const currentActive = this.activeClaimFor(target.record);
         if (currentActive) {
@@ -1261,7 +1261,7 @@ export class PanelTeambitionCollaborationService {
           claimedAt: now,
           updatedAt: now,
         };
-        this.store.saveClaimWithWorkItem(
+        await this.store.saveClaimWithWorkItem(
           target.record.taskId,
           [...this.store.getClaims(target.record.taskId), claim],
           {
@@ -1307,7 +1307,7 @@ export class PanelTeambitionCollaborationService {
     }
     const now = new Date(this.now()).toISOString();
     try {
-      await this.store.withClaimLock(this.claimScopeKey(target.record), () => {
+      await this.store.withClaimLock(this.claimScopeKey(target.record), async () => {
         access.assertGrantUnchanged();
         const currentActive = this.activeClaimFor(target.record, request.agentId);
         if (!currentActive) throw new PanelTeambitionError('TB_NOT_CLAIMED', 409);
@@ -1327,7 +1327,7 @@ export class PanelTeambitionCollaborationService {
         );
         if (index < 0) throw new PanelTeambitionError('TB_NOT_CLAIMED', 409);
         claims[index] = { ...claims[index]!, state: 'released', updatedAt: now };
-        this.store.saveClaimWithWorkItem(
+        await this.store.saveClaimWithWorkItem(
           target.record.taskId,
           claims,
           workItem.assigneeAgentId === request.agentId
@@ -1510,7 +1510,7 @@ export class PanelTeambitionCollaborationService {
       writeback,
     };
     try {
-      await this.store.withClaimLock(this.claimScopeKey(target.record), () => {
+      await this.store.withClaimLock(this.claimScopeKey(target.record), async () => {
         access.assertGrantUnchanged();
         const currentClaims = this.effectiveClaims(target.record);
         const currentClaim = currentClaims.find(
@@ -1540,7 +1540,7 @@ export class PanelTeambitionCollaborationService {
           state: 'accepted',
           updatedAt: now,
         };
-        this.store.saveCompletion(
+        await this.store.saveCompletion(
           target.record.taskId,
           [
             ...this.store
@@ -1673,7 +1673,7 @@ export class PanelTeambitionCollaborationService {
       updatedAt: now,
       startedAt: now,
     };
-    this.store.saveOperation(receipt);
+    await this.store.saveOperation(receipt);
     try {
       const view = await write(receipt, () => {
         upstreamWriteStarted = true;
@@ -1687,7 +1687,7 @@ export class PanelTeambitionCollaborationService {
           state: 'indeterminate',
           updatedAt: new Date(this.now()).toISOString(),
         };
-        this.store.saveOperation(unconfirmed);
+        await this.store.saveOperation(unconfirmed);
         try {
           return await this.reconcile(access, request, unconfirmed);
         } catch (error) {
@@ -1700,7 +1700,7 @@ export class PanelTeambitionCollaborationService {
           throw error;
         }
       }
-      this.store.saveOperation({
+      await this.store.saveOperation({
         ...receipt,
         state: 'applied',
         updatedAt: new Date(this.now()).toISOString(),
@@ -1714,7 +1714,7 @@ export class PanelTeambitionCollaborationService {
       const indeterminate = upstreamWriteStarted
         ? !UPSTREAM_REJECTED.has(code)
         : SPECIFIC_INDETERMINATE.has(code) || TRANSPORT_FAILURE.has(code);
-      this.store.saveOperation({
+      await this.store.saveOperation({
         ...receipt,
         state: indeterminate ? 'indeterminate' : 'failed',
         errorCode: code,
@@ -1858,7 +1858,7 @@ export class PanelTeambitionCollaborationService {
       const detail = await access.readTask(matches[0]!.id);
       access.assertGrantUnchanged();
       const now = new Date(this.now()).toISOString();
-      const record = access.upsertBinding({
+      const record = await access.upsertBinding({
         instanceId: access.caller.instanceId,
         teamId: access.caller.teamId,
         organizationId: access.scope.organizationId,
@@ -1895,7 +1895,7 @@ export class PanelTeambitionCollaborationService {
         pending.push('attachments');
       }
       if (pending.length) {
-        this.store.saveOperation({
+        await this.store.saveOperation({
           ...receipt,
           taskId: record.taskId,
           reconciliation: 'partial',
@@ -1909,7 +1909,7 @@ export class PanelTeambitionCollaborationService {
         });
       }
       this.assertAttachmentsSettled(record.taskId, receipt, records);
-      this.store.saveOperation({
+      await this.store.saveOperation({
         ...receipt,
         state: 'applied',
         taskId: record.taskId,
@@ -1957,14 +1957,14 @@ export class PanelTeambitionCollaborationService {
       // path; a confirmed retry must leave the same local state behind.
       const workItem = this.store.getWorkItem(record.taskId);
       if (workItem && request.issue?.stage && workItem.stage !== request.issue.stage) {
-        this.store.saveWorkItem({
+        await this.store.saveWorkItem({
           ...workItem,
           stage: request.issue.stage,
           revision: workItem.revision + 1,
           updatedAt: new Date(this.now()).toISOString(),
         });
       }
-      this.store.saveOperation({
+      await this.store.saveOperation({
         ...receipt,
         state: 'applied',
         taskId: record.taskId,
@@ -2018,7 +2018,7 @@ export class PanelTeambitionCollaborationService {
       if (request.operation === 'comment' && receipt.intent?.attachments?.length) {
         // The comment exists; its files must confirm every image before the
         // retry can be reported as applied.
-        this.settleAttachmentRecords(
+        await this.settleAttachmentRecords(
           record,
           receipt,
           await this.commentWithFiles(write, found),
@@ -2046,10 +2046,10 @@ export class PanelTeambitionCollaborationService {
               commentId: found.id,
             },
           };
-          this.store.saveAcceptances(record.taskId, acceptances);
+          await this.store.saveAcceptances(record.taskId, acceptances);
         }
       }
-      this.store.saveOperation({
+      await this.store.saveOperation({
         ...receipt,
         state: 'applied',
         taskId: record.taskId,
@@ -2103,7 +2103,7 @@ export class PanelTeambitionCollaborationService {
         reconciliation: 'not_found',
       });
     }
-    this.store.saveOperation({
+    await this.store.saveOperation({
       ...receipt,
       state: 'applied',
       taskId: record.taskId,
@@ -2229,13 +2229,13 @@ export class PanelTeambitionCollaborationService {
   }
 
   /** Called by bind/context when the Python adapter supplies a session id. */
-  recordSession(input: {
+  async recordSession(input: {
     taskId: string;
     teamId: string;
     userId: string;
     agentId: string;
     sessionId: string;
-  }): void {
+  }): Promise<void> {
     if (!TASK_ID.test(input.taskId) || !input.sessionId) return;
     const key = createHash('sha256')
       .update(
@@ -2260,7 +2260,7 @@ export class PanelTeambitionCollaborationService {
       boundAt: existing?.boundAt ?? now,
       lastSeenAt: now,
     };
-    this.store.saveSession(record);
+    await this.store.saveSession(record);
   }
 
   private async listIssues(
@@ -3318,7 +3318,7 @@ export class PanelTeambitionCollaborationService {
   ): Promise<{ saved: TeambitionAttachmentRecord[]; fileIds: string[] }> {
     const { saved, fileIds } = await this.saveLocalImageFiles(access, record, request, operationKey);
     const existing = this.store.getAttachments(record.taskId);
-    this.store.saveAttachments(record.taskId, [...existing, ...saved]);
+    await this.store.saveAttachments(record.taskId, [...existing, ...saved]);
     return { saved, fileIds };
   }
 
@@ -3373,7 +3373,7 @@ export class PanelTeambitionCollaborationService {
     baseDescription?: string,
   ): Promise<{ description: string; attachments: TeambitionAttachmentRecord[] }> {
     const { saved, fileIds } = await this.saveLocalImageFiles(access, record, request, operationKey);
-    this.store.saveAttachments(record.taskId, [
+    await this.store.saveAttachments(record.taskId, [
       ...this.store.getAttachments(record.taskId),
       ...saved,
     ]);
@@ -3396,7 +3396,7 @@ export class PanelTeambitionCollaborationService {
       ].join('\n\n');
     }
     const now = new Date(this.now()).toISOString();
-    this.store.saveLocalDescription({
+    await this.store.saveLocalDescription({
       taskId: record.taskId,
       teamId: record.teamId,
       description,
@@ -3465,16 +3465,16 @@ export class PanelTeambitionCollaborationService {
       content,
       marker,
       fileTokens,
-      beforeWrite: () => {
+      beforeWrite: async () => {
         access.assertGrantUnchanged();
-        this.markAttachmentRecords(record.taskId, local.attachments, {
+        await this.markAttachmentRecords(record.taskId, local.attachments, {
           state: 'indeterminate',
           reason: ATTACHMENT_INDETERMINATE,
         });
         writeStarted();
       },
-      onRejected: (code) => {
-        this.markAttachmentRecords(record.taskId, local.attachments, {
+      onRejected: async (code) => {
+        await this.markAttachmentRecords(record.taskId, local.attachments, {
           state: 'disabled',
           reason: code === 'TB_ATTACHMENT_WRITE_UNSUPPORTED' ? code : ATTACHMENT_NOT_APPLIED,
         });
@@ -3488,7 +3488,7 @@ export class PanelTeambitionCollaborationService {
           reason: 'comment_not_found_after_write',
         }),
     });
-    this.settleAttachmentRecords(
+    await this.settleAttachmentRecords(
       record,
       receipt,
       await this.commentWithFiles(write, found),
@@ -3559,7 +3559,7 @@ export class PanelTeambitionCollaborationService {
       } catch (error) {
         // Stopped before any further credential or comment: nothing of this
         // batch can still be attached.
-        this.markAttachmentRecords(record.taskId, local, {
+        await this.markAttachmentRecords(record.taskId, local, {
           state: 'disabled',
           reason: ATTACHMENT_NOT_APPLIED,
         });
@@ -3587,7 +3587,7 @@ export class PanelTeambitionCollaborationService {
       const code = failure.code;
       const indeterminate = UPLOAD_INDETERMINATE.has(code);
       const detail = safeDiagnostic(failure);
-      this.markAttachmentRecords(record.taskId, local, {
+      await this.markAttachmentRecords(record.taskId, local, {
         state: indeterminate ? 'indeterminate' : 'disabled',
         reason: indeterminate
           ? ATTACHMENT_INDETERMINATE
@@ -3624,14 +3624,14 @@ export class PanelTeambitionCollaborationService {
   }
 
   /** Applies a state patch to the given attachment records in the store. */
-  private markAttachmentRecords(
+  private async markAttachmentRecords(
     taskId: string,
     records: TeambitionAttachmentRecord[],
     patch: { state: TeambitionAttachmentRecord['state']; reason: string; detail?: string },
-  ): void {
+  ): Promise<void> {
     const ids = new Set(records.map((item) => item.localFileId));
     const now = new Date(this.now()).toISOString();
-    this.store.saveAttachments(
+    await this.store.saveAttachments(
       taskId,
       this.store
         .getAttachments(taskId)
@@ -3656,15 +3656,15 @@ export class PanelTeambitionCollaborationService {
       marker: string;
       fileTokens?: string[];
       expectedUpdated?: string;
-      beforeWrite: () => void;
-      onRejected?: (code: string) => void;
+      beforeWrite: () => void | Promise<void>;
+      onRejected?: (code: string) => void | Promise<void>;
       unconfirmed: () => PanelTeambitionError;
       refused: () => PanelTeambitionError;
     },
   ): Promise<TeambitionCommentView> {
     let commentId: string | undefined;
     try {
-      input.beforeWrite();
+      await input.beforeWrite();
       const result = await write.commentTask({
         taskId: input.taskId,
         content: input.content,
@@ -3679,7 +3679,9 @@ export class PanelTeambitionCollaborationService {
         if (!found) throw input.unconfirmed();
         return found;
       }
-      input.onRejected?.(error instanceof PanelTeambitionError ? error.code : 'TB_WRITE_FAILED');
+      await input.onRejected?.(
+        error instanceof PanelTeambitionError ? error.code : 'TB_WRITE_FAILED',
+      );
       throw error;
     }
     const comments = await this.readCommentsOrFail(write, input.taskId);
@@ -3726,12 +3728,12 @@ export class PanelTeambitionCollaborationService {
    * "not applied": those images stay indeterminate and can be reconciled
    * again. Each match keeps the reliable file id.
    */
-  private settleAttachmentRecords(
+  private async settleAttachmentRecords(
     record: TeambitionBindingRecord,
     receipt: TeambitionOperationReceipt,
     found: TeambitionCommentView,
     records: TeambitionAttachmentRecord[],
-  ): void {
+  ): Promise<void> {
     const files = found.files;
     const usedIndexes = new Set<number>();
     const usedIds = new Set<string>();
@@ -3777,7 +3779,7 @@ export class PanelTeambitionCollaborationService {
         updatedAt: now,
       });
     }
-    this.store.saveAttachments(
+    await this.store.saveAttachments(
       record.taskId,
       this.store
         .getAttachments(record.taskId)
@@ -3817,14 +3819,14 @@ export class PanelTeambitionCollaborationService {
     const marker = receipt.marker ?? this.markerFor(receipt);
     const found = comments.find((comment) => comment.content.includes(marker));
     if (!found) {
-      this.markAttachmentRecords(
+      await this.markAttachmentRecords(
         record.taskId,
         pending.filter((item) => item.reason === ATTACHMENT_PENDING),
         { state: 'disabled', reason: ATTACHMENT_NOT_APPLIED },
       );
       return;
     }
-    this.settleAttachmentRecords(
+    await this.settleAttachmentRecords(
       record,
       receipt,
       await this.commentWithFiles(write, found),
