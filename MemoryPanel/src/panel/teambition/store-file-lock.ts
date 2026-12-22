@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import {
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
@@ -9,10 +10,11 @@ import {
   rmdirSync,
   statSync,
   type Stats,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { hostname } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 const LOCK_STALE_MS = 30_000;
 const LOCK_TIMEOUT_MS = 10_000;
@@ -53,9 +55,10 @@ export class TeambitionStoreLockError extends Error {
  * Calls nested in the same asynchronous context reuse the held lock.
  *
  * A lock is a directory published by one atomic rename. Its owner record is named after
- * the owner's random token, so a stale recovery can only move the record it observed.
- * A lock that another process published after a late stale read carries a different
- * record name and is never touched.
+ * the owner's random token, so recovery and release can only remove the record of the
+ * owner they read. A lock that another process published after a late stale read
+ * carries a different record name and is never touched. A directory whose owner
+ * cannot be read is never cleared.
  */
 export async function withStoreFileLock<T>(
   filePath: string,
@@ -122,51 +125,55 @@ function recoverStaleLock(lockPath: string): boolean {
   if (!observed) return removeUnownedLockPath(lockPath);
   if (!lockIsStale(lockPath, observed.owner)) return false;
 
-  const retiredPath = `${lockPath}.${randomUUID()}.stale`;
-  mkdirSync(retiredPath, { mode: 0o700 });
   try {
-    try {
-      renameSync(observed.recordPath, join(retiredPath, basename(observed.recordPath)));
-    } catch (error) {
-      // The record is gone, so the lock changed hands after the stale read. Leave it alone.
-      if (isGone(error as NodeJS.ErrnoException)) return true;
-      throw error;
-    }
-    // Only the recovery that moved the record gets here. Nothing was published into
-    // the directory while it still held the record, so removing the empty leftover is
-    // safe. ENOTEMPTY means another process published a fresh lock in the meantime.
-    try {
-      rmdirSync(lockPath);
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code !== 'ENOENT' && code !== 'ENOTEMPTY' && code !== 'EEXIST') throw error;
-    }
-    return true;
-  } finally {
-    rmSync(retiredPath, { recursive: true, force: true });
+    // The record is named after the owner we observed, so this can only remove that
+    // owner's record. ENOENT means the lock changed hands after the stale read.
+    unlinkSync(observed.recordPath);
+  } catch (error) {
+    if (isGone(error as NodeJS.ErrnoException)) return true;
+    throw error;
+  }
+  // Only the recovery that removed the record gets here. Nothing can be published
+  // into the directory while it still holds the record, so what remains is the stale
+  // owner's empty directory. ENOTEMPTY means a fresh lock was published in the meantime.
+  removeEmptyLockDirectory(lockPath);
+  return true;
+}
+
+function removeEmptyLockDirectory(lockPath: string): void {
+  try {
+    rmdirSync(lockPath);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== 'ENOENT' && code !== 'ENOTEMPTY' && code !== 'EEXIST') throw error;
   }
 }
 
 function removeUnownedLockPath(lockPath: string): boolean {
   let stats: Stats;
   try {
-    stats = statSync(lockPath);
+    stats = lstatSync(lockPath);
   } catch (error) {
     if (isGone(error as NodeJS.ErrnoException)) return true;
     throw error;
   }
   if (stats.isDirectory()) {
-    // Left empty by a recovery that already moved the record out.
+    // An empty directory is a leftover whose record another recovery already removed.
+    // A non-empty directory without a readable record cannot be proven unowned: a
+    // failed read or a concurrent change of owner would otherwise let an old mtime
+    // justify moving a live lock. It stays untouched and the lock stays busy.
     try {
       rmdirSync(lockPath);
       return true;
     } catch (error) {
       if (isGone(error as NodeJS.ErrnoException)) return true;
-      if (!isNotEmpty(error as NodeJS.ErrnoException)) throw error;
+      if (isNotEmpty(error as NodeJS.ErrnoException)) return false;
+      throw error;
     }
   }
+  // Locks are only ever published as directories, so a file or symlink is not a lock.
+  // Leave recent entries alone in case another tool is still writing them.
   if (Date.now() - stats.mtimeMs <= LOCK_STALE_MS) return false;
-  // Without a record this cannot be a live lock, so clear it once it has aged out.
   const retiredPath = `${lockPath}.${randomUUID()}.stale`;
   try {
     renameSync(lockPath, retiredPath);
@@ -179,20 +186,18 @@ function removeUnownedLockPath(lockPath: string): boolean {
 }
 
 function releaseLock(lockPath: string, token: string): void {
-  const retiredPath = `${lockPath}.${token}.released`;
+  // Remove only this owner's record. When it is no longer there the visible lock
+  // belongs to someone else and must not be moved.
   try {
-    renameSync(lockPath, retiredPath);
+    unlinkSync(join(lockPath, `${token}${RECORD_SUFFIX}`));
   } catch {
     return;
   }
-  if (readLockOwner(retiredPath)?.token === token) {
-    rmSync(retiredPath, { recursive: true, force: true });
-    return;
-  }
   try {
-    renameSync(retiredPath, lockPath);
+    rmdirSync(lockPath);
   } catch {
-    // Another writer already owns the visible path. Never delete its replacement.
+    // ENOTEMPTY: a new lock was published into the emptied directory.
+    // ENOENT: the directory was already removed.
   }
 }
 

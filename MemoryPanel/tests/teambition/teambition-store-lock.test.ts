@@ -1,6 +1,16 @@
 import { fork, type ChildProcess } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  renameSync,
+  rmSync,
+  rmdirSync,
+  unlinkSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
+import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { expect, it } from 'vitest';
@@ -9,7 +19,7 @@ const WORKER = fileURLToPath(new URL('./store-lock-worker.ts', import.meta.url))
 const workerStderr = new Map<ChildProcess, string>();
 
 interface WorkerMessage {
-  type: 'ready' | 'paused' | 'paused-after-move' | 'entered' | 'finished' | 'error';
+  type: 'ready' | 'paused' | 'resumed-after-removal' | 'entered' | 'finished' | 'error';
   message?: string;
 }
 
@@ -56,6 +66,50 @@ function startWorker(message: Record<string, unknown>): ChildProcess {
   return child;
 }
 
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** Records which workers entered the lock and lets the test release each one. */
+function trackEntries(
+  child: ChildProcess,
+  role: string,
+  directory: string,
+  entries: string[],
+  releaseOnEntry: boolean,
+): void {
+  child.on('message', (message: WorkerMessage) => {
+    if (message.type !== 'entered') return;
+    entries.push(role);
+    if (releaseOnEntry) writeFileSync(join(directory, `${role}.release`), '');
+  });
+  child.on('exit', () => {
+    if (child.exitCode !== 0) entries.push(`${role}-exited-${child.exitCode}`);
+  });
+}
+
+/** Publishes a lock owned by this test process the same way the implementation does. */
+function publishLiveLock(lockPath: string, token: string): void {
+  const pendingPath = `${lockPath}.${token}.pending`;
+  mkdirSync(pendingPath, { mode: 0o700 });
+  writeFileSync(
+    join(pendingPath, `${token}.json`),
+    JSON.stringify({ token, pid: process.pid, host: hostname(), createdAt: new Date().toISOString() }),
+  );
+  renameSync(pendingPath, lockPath);
+}
+
+function removeLiveLock(lockPath: string, token: string): void {
+  unlinkSync(join(lockPath, `${token}.json`));
+  rmdirSync(lockPath);
+}
+
+function killChildren(children: ChildProcess[]): void {
+  for (const child of children) {
+    if (child.exitCode === null) child.kill('SIGKILL');
+  }
+}
+
 const STALE_TOKEN = '0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0';
 
 function writeStaleLock(lockPath: string, record: 'legacy owner.json' | 'token record'): void {
@@ -85,28 +139,19 @@ it.each(['legacy owner.json', 'token record'] as const)(
     try {
       writeStaleLock(lockPath, record);
       const entries: string[] = [];
-      const track = (child: ChildProcess, role: string, releaseOnEntry: boolean) => {
-        child.on('message', (message: WorkerMessage) => {
-          if (message.type !== 'entered') return;
-          entries.push(role);
-          if (releaseOnEntry) writeFileSync(join(directory, `${role}.release`), '');
-        });
-        child.on('exit', () => {
-          if (child.exitCode !== 0) entries.push(`${role}-exited-${child.exitCode}`);
-        });
-      };
 
       const late = startWorker({
         type: 'start',
         role: 'late',
+        pause: 'before',
         filePath,
         lockPath,
         resumePath: join(directory, 'late.resume'),
-        afterResumePath: join(directory, 'late.after-move.resume'),
+        afterResumePath: join(directory, 'late.after-removal.resume'),
         releasePath: join(directory, 'late.release'),
       });
       children.push(late);
-      track(late, 'late', true);
+      trackEntries(late, 'late', directory, entries, true);
       await nextMessage(late, 'paused');
 
       const first = startWorker({
@@ -117,7 +162,7 @@ it.each(['legacy owner.json', 'token record'] as const)(
         releasePath: join(directory, 'first.release'),
       });
       children.push(first);
-      track(first, 'first', false);
+      trackEntries(first, 'first', directory, entries, false);
       await nextMessage(first, 'entered');
 
       const third = startWorker({
@@ -128,22 +173,22 @@ it.each(['legacy owner.json', 'token record'] as const)(
         releasePath: join(directory, 'third.release'),
       });
       children.push(third);
-      track(third, 'third', true);
+      trackEntries(third, 'third', directory, entries, true);
       await nextMessage(third, 'ready');
       const lateFinished = nextMessage(late, 'finished');
       const thirdFinished = nextMessage(third, 'finished');
       void lateFinished.catch(() => undefined);
       void thirdFinished.catch(() => undefined);
-      await new Promise((resolve) => setTimeout(resolve, 150));
+      await sleep(150);
       expect(entries).toEqual(['first']);
 
       writeFileSync(join(directory, 'late.resume'), '');
-      await nextMessage(late, 'paused-after-move');
-      await new Promise((resolve) => setTimeout(resolve, 500));
+      await nextMessage(late, 'resumed-after-removal');
+      await sleep(500);
       expect(entries).toEqual(['first']);
 
-      writeFileSync(join(directory, 'late.after-move.resume'), '');
-      await new Promise((resolve) => setTimeout(resolve, 150));
+      writeFileSync(join(directory, 'late.after-removal.resume'), '');
+      await sleep(150);
       expect(entries).toEqual(['first']);
 
       writeFileSync(join(directory, 'first.release'), '');
@@ -151,11 +196,108 @@ it.each(['legacy owner.json', 'token record'] as const)(
       expect(entries).toHaveLength(3);
       expect(new Set(entries)).toEqual(new Set(['first', 'late', 'third']));
     } finally {
-      for (const child of children) {
-        if (child.exitCode === null) child.kill('SIGKILL');
-      }
+      killChildren(children);
       rmSync(directory, { recursive: true, force: true });
     }
   },
   30_000,
 );
+
+it('leaves a non-empty directory without a readable owner in place', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'tb64-lock-unowned-'));
+  const filePath = join(directory, 'collaboration.json');
+  const lockPath = join(directory, 'collaboration.json.lock');
+  const liveToken = '11111111-2222-3333-4444-555555555555';
+  const children: ChildProcess[] = [];
+  try {
+    // Older than the recovery window, but nothing proves it is not another owner's lock.
+    mkdirSync(lockPath);
+    writeFileSync(join(lockPath, 'notes.txt'), 'unrelated');
+    const past = new Date(Date.now() - 60_000);
+    utimesSync(lockPath, past, past);
+
+    const entries: string[] = [];
+    const contender = startWorker({
+      type: 'start',
+      role: 'contender',
+      filePath,
+      lockPath,
+      releasePath: join(directory, 'contender.release'),
+    });
+    children.push(contender);
+    trackEntries(contender, 'contender', directory, entries, true);
+    await nextMessage(contender, 'ready');
+    await sleep(300);
+    expect(existsSync(join(lockPath, 'notes.txt'))).toBe(true);
+    expect(entries).toEqual([]);
+
+    // The path changes hands to a live lock while the contender keeps polling.
+    rmSync(lockPath, { recursive: true, force: true });
+    publishLiveLock(lockPath, liveToken);
+    await sleep(300);
+    expect(existsSync(join(lockPath, `${liveToken}.json`))).toBe(true);
+    expect(entries).toEqual([]);
+
+    removeLiveLock(lockPath, liveToken);
+    await nextMessage(contender, 'finished');
+    expect(entries).toEqual(['contender']);
+  } finally {
+    killChildren(children);
+    rmSync(directory, { recursive: true, force: true });
+  }
+}, 30_000);
+
+it('leaves a lock published by another owner in place when the holder releases', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'tb64-lock-release-'));
+  const filePath = join(directory, 'collaboration.json');
+  const lockPath = join(directory, 'collaboration.json.lock');
+  const secondToken = '66666666-7777-8888-9999-000000000000';
+  const children: ChildProcess[] = [];
+  try {
+    const entries: string[] = [];
+    const first = startWorker({
+      type: 'start',
+      role: 'holder',
+      pause: 'after',
+      filePath,
+      lockPath,
+      releasePath: join(directory, 'first.release'),
+      afterResumePath: join(directory, 'first.after-removal.resume'),
+    });
+    children.push(first);
+    trackEntries(first, 'first', directory, entries, false);
+    await nextMessage(first, 'entered');
+
+    // Simulate the visible path changing hands while first still believes it holds the lock.
+    renameSync(lockPath, `${lockPath}.orphaned`);
+    publishLiveLock(lockPath, secondToken);
+
+    const third = startWorker({
+      type: 'start',
+      role: 'third',
+      filePath,
+      lockPath,
+      releasePath: join(directory, 'third.release'),
+    });
+    children.push(third);
+    trackEntries(third, 'third', directory, entries, true);
+    await nextMessage(third, 'ready');
+
+    const firstFinished = nextMessage(first, 'finished');
+    void firstFinished.catch(() => undefined);
+    writeFileSync(join(directory, 'first.release'), '');
+    await nextMessage(first, 'resumed-after-removal');
+    await sleep(300);
+    expect(existsSync(join(lockPath, `${secondToken}.json`))).toBe(true);
+    expect(entries).toEqual(['first']);
+
+    writeFileSync(join(directory, 'first.after-removal.resume'), '');
+    await firstFinished;
+    removeLiveLock(lockPath, secondToken);
+    await nextMessage(third, 'finished');
+    expect(entries).toEqual(['first', 'third']);
+  } finally {
+    killChildren(children);
+    rmSync(directory, { recursive: true, force: true });
+  }
+}, 30_000);

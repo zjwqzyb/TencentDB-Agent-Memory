@@ -5,6 +5,8 @@ import { syncBuiltinESMExports } from 'node:module';
 interface StartMessage {
   type: 'start';
   role: string;
+  /** Pauses the first change to the visible lock before or after that change. */
+  pause?: 'before' | 'after';
   filePath: string;
   lockPath: string;
   resumePath?: string;
@@ -14,31 +16,39 @@ interface StartMessage {
 
 process.once('message', async (message: StartMessage) => {
   try {
-    if (message.role === 'late') {
+    if (message.pause) {
       const originalRename = fs.renameSync;
+      const originalUnlink = fs.unlinkSync;
       const fileSystem: typeof fs = fs;
       let pauseCount = 0;
-      fileSystem.renameSync = ((source: fs.PathLike, target: fs.PathLike) => {
+      // Pause the first attempt to change the visible lock or anything inside it.
+      const pauseAround = (action: () => void, source: fs.PathLike) => {
         const sourcePath = String(source);
-        if (
-          pauseCount === 0 &&
-          (sourcePath === message.lockPath || sourcePath.startsWith(`${message.lockPath}/`))
-        ) {
+        const touchesLock =
+          sourcePath === message.lockPath || sourcePath.startsWith(`${message.lockPath}/`);
+        if (pauseCount === 0 && touchesLock) {
           pauseCount = 1;
-          process.send?.({ type: 'paused' });
-          waitForFile(message.resumePath!);
-          let result: void;
+          if (message.pause === 'before') {
+            process.send?.({ type: 'paused' });
+            waitForFile(message.resumePath!);
+          }
           try {
-            result = originalRename(source, target);
+            action();
           } finally {
             // Report the attempt even when the lock no longer belongs to the observed owner.
-            process.send?.({ type: 'paused-after-move' });
+            process.send?.({ type: 'resumed-after-removal' });
           }
           waitForFile(message.afterResumePath!);
-          return result;
+          return;
         }
-        return originalRename(source, target);
+        action();
+      };
+      fileSystem.renameSync = ((source: fs.PathLike, target: fs.PathLike) => {
+        pauseAround(() => originalRename(source, target), source);
       }) as typeof fs.renameSync;
+      fileSystem.unlinkSync = ((path: fs.PathLike) => {
+        pauseAround(() => originalUnlink(path), path);
+      }) as typeof fs.unlinkSync;
       syncBuiltinESMExports();
     }
 
