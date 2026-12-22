@@ -22,9 +22,12 @@ import {
   type TeambitionAuthorizationIdentity,
   type TeambitionBindInput,
   type TeambitionBoundTaskView,
+  type TeambitionCandidateStatus,
+  type TeambitionCandidateView,
   type TeambitionContextInput,
   type TeambitionConnectionView,
   type TeambitionDiagnostic,
+  type TeambitionManagementStatus,
   type TeambitionQueryGrant,
   type TeambitionQueryScope,
   type TeambitionQueryService,
@@ -265,6 +268,39 @@ export class PanelTeambitionService {
         ? {}
         : { write_reauthorization_required: true as const }),
     };
+  }
+
+  /** Team-management view. Candidate verification never changes this connection state. */
+  async managementStatus(caller: TeambitionCaller): Promise<TeambitionManagementStatus> {
+    if (!this.resolvedConfig || !this.config.enabled) {
+      return {
+        configured: false,
+        connected: false,
+        oauth_available: false,
+        can_manage: false,
+        management_source: 'none',
+        default_project_id: null,
+        candidate: null,
+      };
+    }
+    const memhubUserId = await this.authenticateTeamMember(caller);
+    const management = await this.readTeamManagement(caller, memhubUserId);
+    const scope = this.teamScope(caller.teamId, memhubUserId, caller.instanceId);
+    const configured = !!scope;
+    return {
+      configured,
+      connected: configured ? this.memberConnected(scope!) : false,
+      oauth_available: true,
+      can_manage: management.canManage,
+      management_source: configured ? 'deployment' : 'none',
+      default_project_id: scope?.defaultProjectId ?? null,
+      candidate: null,
+    };
+  }
+
+  private memberConnected(scope: PanelTeambitionScope): boolean {
+    const loaded = this.readStoredGrant(scope);
+    return !!loaded && (loaded.secret.expiresAt > this.now() || !!loaded.secret.refreshToken);
   }
 
   /**
@@ -1246,6 +1282,13 @@ export class PanelTeambitionService {
   }
 
   private async authenticateTeamMember(caller: TeambitionCaller, expectedUserId?: string): Promise<string> {
+    return (await this.authenticateTeamMemberRecord(caller, expectedUserId)).userId;
+  }
+
+  private async authenticateTeamMemberRecord(
+    caller: TeambitionCaller,
+    expectedUserId?: string,
+  ): Promise<{ userId: string; role: string }> {
     if (!caller.userKey) throw new PanelTeambitionError('INVALID_USER_KEY', 401);
     const entryContext = this.callContext(caller);
     const verified = await this.metaKernel.invoke('auth/verify', { user_key: caller.userKey }, entryContext);
@@ -1278,7 +1321,40 @@ export class PanelTeambitionService {
     ) {
       throw new PanelTeambitionError('NOT_TEAM_MEMBER', 403);
     }
-    return userId;
+    return {
+      userId,
+      role: typeof member.role === 'string' ? member.role : 'member',
+    };
+  }
+
+  /** Re-reads the live team and membership so a stale role cannot authorize a candidate. */
+  private async readTeamManagement(
+    caller: TeambitionCaller,
+    memhubUserId: string,
+  ): Promise<{ canManage: boolean; role: 'owner' | 'admin' | 'member' }> {
+    const entryContext = this.callContext(caller);
+    const teamResult = await this.metaKernel.invoke(
+      'team/get',
+      { team_id: caller.teamId },
+      entryContext,
+    );
+    const team = teamResult.code === 0 && teamResult.data && typeof teamResult.data === 'object'
+      ? teamResult.data as Record<string, unknown>
+      : null;
+    if (
+      !team ||
+      team.team_id !== caller.teamId ||
+      team.status !== 'active' ||
+      typeof team.owner_user_id !== 'string'
+    ) {
+      throw new PanelTeambitionError('TB_MANAGEMENT_FORBIDDEN', 403);
+    }
+    const membership = await this.authenticateTeamMemberRecord(caller, memhubUserId);
+    if (team.owner_user_id === memhubUserId) {
+      return { canManage: true, role: 'owner' };
+    }
+    const canManage = membership.role === 'admin';
+    return { canManage, role: canManage ? 'admin' : 'member' };
   }
 
   private callContext(caller: TeambitionCaller): MetaCallContext {
@@ -1437,7 +1513,6 @@ function resolveConfig(config: PanelTeambitionConfig): ResolvedTeambitionConfig 
   const revocationUrl = validateUrl(config.revocationUrl, false);
   const mcpUrl = validateUrl(config.mcpUrl, false);
   const callbackUrl = validateUrl(config.callbackUrl, true);
-  if (!config.teamScopes.length) throw new Error('Teambition team scopes are missing');
   const teamScopes = new Map<string, PanelTeambitionTeamScope>();
   for (const scope of config.teamScopes) {
     if (

@@ -101,6 +101,11 @@ export function registerTeambitionRoutes(api: Hono, deps: PanelDeps): void {
     return run(c, deps, async () => deps.teambition!.status(callerFrom(c, body)));
   });
 
+  api.post('/teambition/admin/status', auth, async (c) => {
+    const body = await readBody(c);
+    return run(c, deps, async () => deps.teambition!.managementStatus(callerFrom(c, body)));
+  });
+
   api.post('/teambition/start', auth, async (c) => {
     const body = await readBody(c);
     const result = await run(c, deps, async () => {
