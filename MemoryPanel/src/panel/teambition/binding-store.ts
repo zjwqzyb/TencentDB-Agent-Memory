@@ -1,6 +1,18 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  closeSync,
+  existsSync,
+  fstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { dirname } from 'node:path';
+import { withStoreFileLock } from './store-file-lock.js';
 
 export const TEAMBITION_PROVIDER = 'teambition';
 const TASK_ID_PATTERN = /^task-tb-[0-9a-f]{32}$/;
@@ -63,7 +75,7 @@ export interface TeambitionBindingStore {
   get(taskId: string): TeambitionBindingRecord | null;
   list(): TeambitionBindingRecord[];
   /** Inserts the mapping or merges this user/Agent link into the existing one. */
-  upsert(input: TeambitionBindingUpsert): TeambitionBindingRecord;
+  upsert(input: TeambitionBindingUpsert): Promise<TeambitionBindingRecord>;
 }
 
 /** True for the stable internal identity of a Teambition task (never a native or historical task-* id). */
@@ -94,28 +106,31 @@ interface BindingFile {
 }
 
 /**
- * Single-process mapping store, separate from the encrypted grant store.
- * Records hold identifiers and the verified `updated` snapshot only.
- * Memory changes become visible only after the atomic file replacement succeeds.
+ * Single-host mapping store, separate from the encrypted grant store.
+ * Records hold identifiers and the verified `updated` snapshot only. Writers
+ * reload and merge under an interprocess lock; memory changes become visible
+ * only after the atomic file replacement succeeds.
  */
 export class FileTeambitionBindingStore implements TeambitionBindingStore {
   private records = new Map<string, TeambitionBindingRecord>();
+  private fileState = 'missing';
 
   constructor(private readonly filePath: string) {
     this.load();
   }
 
   get(taskId: string): TeambitionBindingRecord | null {
+    this.refresh();
     return this.records.get(taskId) ?? null;
   }
 
   list(): TeambitionBindingRecord[] {
+    this.refresh();
     return [...this.records.values()];
   }
 
-  upsert(input: TeambitionBindingUpsert): TeambitionBindingRecord {
+  async upsert(input: TeambitionBindingUpsert): Promise<TeambitionBindingRecord> {
     const taskId = teambitionTaskId(input);
-    const existing = this.records.get(taskId);
     const link: TeambitionAgentLink = {
       userId: input.userId,
       agentId: input.agentId,
@@ -123,51 +138,78 @@ export class FileTeambitionBindingStore implements TeambitionBindingStore {
       updated: input.updated,
       boundAt: input.now,
     };
-    const record: TeambitionBindingRecord = existing
-      ? {
-          ...existing,
-          ...(input.legacyTaskId && !existing.legacyTaskIds?.includes(input.legacyTaskId)
-            ? { legacyTaskIds: [...(existing.legacyTaskIds ?? []), input.legacyTaskId] }
-            : {}),
-          parentExternalId:
-            input.parentExternalId !== undefined
-              ? input.parentExternalId
-              : existing.parentExternalId ?? null,
-          links: mergeLinks(existing.links, link),
-          updatedAt: input.now,
-        }
-      : {
-          version: 1,
-          provider: TEAMBITION_PROVIDER,
-          taskId,
-          instanceId: input.instanceId,
-          teamId: input.teamId,
-          organizationId: input.organizationId,
-          projectId: input.projectId,
-          externalId: input.externalId,
-          ...(input.legacyTaskId ? { legacyTaskIds: [input.legacyTaskId] } : {}),
-          parentExternalId: input.parentExternalId ?? null,
-          links: [link],
-          createdAt: input.now,
-          updatedAt: input.now,
-        };
-    // Refuse to persist anything the restart loader would reject, and never
-    // evict existing links: the history of who bound the task stays traceable.
-    if (!isBindingRecord(record)) {
-      throw new Error('Teambition binding record does not satisfy the stored record contract');
+    return withStoreFileLock(this.filePath, `${this.filePath}.lock`, async () => {
+      this.refresh();
+      const existing = this.records.get(taskId);
+      const record: TeambitionBindingRecord = existing
+        ? {
+            ...existing,
+            ...(input.legacyTaskId && !existing.legacyTaskIds?.includes(input.legacyTaskId)
+              ? { legacyTaskIds: [...(existing.legacyTaskIds ?? []), input.legacyTaskId] }
+              : {}),
+            parentExternalId:
+              input.parentExternalId !== undefined
+                ? input.parentExternalId
+                : existing.parentExternalId ?? null,
+            links: mergeLinks(existing.links, link),
+            updatedAt: input.now,
+          }
+        : {
+            version: 1,
+            provider: TEAMBITION_PROVIDER,
+            taskId,
+            instanceId: input.instanceId,
+            teamId: input.teamId,
+            organizationId: input.organizationId,
+            projectId: input.projectId,
+            externalId: input.externalId,
+            ...(input.legacyTaskId ? { legacyTaskIds: [input.legacyTaskId] } : {}),
+            parentExternalId: input.parentExternalId ?? null,
+            links: [link],
+            createdAt: input.now,
+            updatedAt: input.now,
+          };
+      // Refuse to persist anything the restart loader would reject, and never
+      // evict existing links: the history of who bound the task stays traceable.
+      if (!isBindingRecord(record)) {
+        throw new Error('Teambition binding record does not satisfy the stored record contract');
+      }
+      const updated = new Map(this.records);
+      updated.set(taskId, record);
+      this.flush(updated.values());
+      this.load();
+      return record;
+    });
+  }
+
+  private refresh(): void {
+    let state: string;
+    try {
+      const stats = statSync(this.filePath, { bigint: true });
+      state = `${stats.ino}:${stats.size}:${stats.mtimeNs}`;
+    } catch {
+      state = 'missing';
     }
-    const updated = new Map(this.records);
-    updated.set(taskId, record);
-    this.flush(updated.values());
-    this.records = updated;
-    return record;
+    if (state !== this.fileState) this.load();
   }
 
   private load(): void {
-    if (!existsSync(this.filePath)) return;
+    this.records.clear();
+    if (!existsSync(this.filePath)) {
+      this.fileState = 'missing';
+      return;
+    }
     let parsed: Partial<BindingFile>;
+    let nextState: string;
     try {
-      parsed = JSON.parse(readFileSync(this.filePath, 'utf8')) as Partial<BindingFile>;
+      const descriptor = openSync(this.filePath, 'r');
+      try {
+        const stats = fstatSync(descriptor, { bigint: true });
+        nextState = `${stats.ino}:${stats.size}:${stats.mtimeNs}`;
+        parsed = JSON.parse(readFileSync(descriptor, 'utf8')) as Partial<BindingFile>;
+      } finally {
+        closeSync(descriptor);
+      }
     } catch {
       throw new Error(`invalid Teambition binding store: ${this.filePath}`);
     }
@@ -187,6 +229,7 @@ export class FileTeambitionBindingStore implements TeambitionBindingStore {
         }),
       );
     }
+    this.fileState = nextState!;
   }
 
   private flush(records: Iterable<TeambitionBindingRecord>): void {
