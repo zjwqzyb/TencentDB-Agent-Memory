@@ -78,14 +78,25 @@ function trackEntries(
   entries: string[],
   releaseOnEntry: boolean,
 ): void {
-  child.on('message', (message: WorkerMessage) => {
+  const onMessage = (message: WorkerMessage) => {
     if (message.type !== 'entered') return;
     entries.push(role);
-    if (releaseOnEntry) writeFileSync(join(directory, `${role}.release`), '');
-  });
-  child.on('exit', () => {
-    if (child.exitCode !== 0) entries.push(`${role}-exited-${child.exitCode}`);
-  });
+    if (!releaseOnEntry) return;
+    try {
+      writeFileSync(join(directory, `${role}.release`), '');
+    } catch (error) {
+      // A queued message can arrive after the test cleaned up its directory.
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+  };
+  const onExit = () => {
+    if (child.exitCode !== null && child.exitCode !== 0) {
+      entries.push(`${role}-exited-${child.exitCode}`);
+    }
+    child.off('message', onMessage);
+  };
+  child.on('message', onMessage);
+  child.on('exit', onExit);
 }
 
 /** Publishes a lock owned by this test process the same way the implementation does. */
@@ -99,15 +110,40 @@ function publishLiveLock(lockPath: string, token: string): void {
   renameSync(pendingPath, lockPath);
 }
 
-function removeLiveLock(lockPath: string, token: string): void {
-  unlinkSync(join(lockPath, `${token}.json`));
-  rmdirSync(lockPath);
+/**
+ * Hands the visible lock directory to a live owner in place. Removing and republishing
+ * it would leave an unowned gap in which a polling contender may legitimately acquire
+ * the lock, which is not the change of hands this test is about.
+ */
+function handLiveLockInPlace(lockPath: string, token: string): void {
+  writeFileSync(
+    join(lockPath, `${token}.json`),
+    JSON.stringify({ token, pid: process.pid, host: hostname(), createdAt: new Date().toISOString() }),
+  );
 }
 
-function killChildren(children: ChildProcess[]): void {
-  for (const child of children) {
-    if (child.exitCode === null) child.kill('SIGKILL');
+function removeLiveLock(lockPath: string, token: string): void {
+  unlinkSync(join(lockPath, `${token}.json`));
+  try {
+    rmdirSync(lockPath);
+  } catch (error) {
+    // Like releaseLock(): a poller may publish into the emptied directory first.
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== 'ENOENT' && code !== 'ENOTEMPTY' && code !== 'EEXIST') throw error;
   }
+}
+
+/** Stops workers and waits for their exit so no process outlives the test directory. */
+async function killChildren(children: ChildProcess[]): Promise<void> {
+  const exits = children.map(
+    (child) =>
+      new Promise<void>((resolve) => {
+        if (child.exitCode !== null || child.signalCode !== null) return resolve();
+        child.once('exit', () => resolve());
+        child.kill('SIGKILL');
+      }),
+  );
+  await Promise.race([Promise.all(exits), sleep(5_000)]);
 }
 
 const STALE_TOKEN = '0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0';
@@ -196,7 +232,7 @@ it.each(['legacy owner.json', 'token record'] as const)(
       expect(entries).toHaveLength(3);
       expect(new Set(entries)).toEqual(new Set(['first', 'late', 'third']));
     } finally {
-      killChildren(children);
+      await killChildren(children);
       rmSync(directory, { recursive: true, force: true });
     }
   },
@@ -232,8 +268,8 @@ it('leaves a non-empty directory without a readable owner in place', async () =>
     expect(entries).toEqual([]);
 
     // The path changes hands to a live lock while the contender keeps polling.
-    rmSync(lockPath, { recursive: true, force: true });
-    publishLiveLock(lockPath, liveToken);
+    handLiveLockInPlace(lockPath, liveToken);
+    unlinkSync(join(lockPath, 'notes.txt'));
     await sleep(300);
     expect(existsSync(join(lockPath, `${liveToken}.json`))).toBe(true);
     expect(entries).toEqual([]);
@@ -242,7 +278,7 @@ it('leaves a non-empty directory without a readable owner in place', async () =>
     await nextMessage(contender, 'finished');
     expect(entries).toEqual(['contender']);
   } finally {
-    killChildren(children);
+    await killChildren(children);
     rmSync(directory, { recursive: true, force: true });
   }
 }, 30_000);
@@ -297,7 +333,7 @@ it('leaves a lock published by another owner in place when the holder releases',
     await nextMessage(third, 'finished');
     expect(entries).toEqual(['first', 'third']);
   } finally {
-    killChildren(children);
+    await killChildren(children);
     rmSync(directory, { recursive: true, force: true });
   }
 }, 30_000);
