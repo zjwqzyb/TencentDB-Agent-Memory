@@ -100,6 +100,9 @@ export const TEAMBITION_READ_ONLY_TOOLS = new Set([
   'teambition.task.activity',
   'teambition.task.dependency-query',
   'teambition.task.file-query',
+  // Statuses Teambition currently allows a task to move to. A read, but it
+  // serves the completion transition and is called under the write grant.
+  'teambition.task.tfs-available',
 ]);
 
 /**
@@ -432,6 +435,8 @@ export interface TeambitionIssueView {
       comment_id?: string;
       detail?: string;
     };
+    /** Teambition business completion, reported apart from the summary. */
+    transition: TeambitionTransitionView;
   } | null;
   /**
    * Agent execution times kept by Memhub and what Teambition can hold for
@@ -459,6 +464,7 @@ export interface TeambitionIssueView {
       items?: TeambitionAcceptanceItem[];
       accomplish_time?: TeambitionAccomplishObservation;
       summary_times?: TeambitionSummaryTimesState;
+      transition?: TeambitionTransitionView;
     }>;
     operations: Array<{ operation: string; state: string; at: string }>;
   };
@@ -515,6 +521,31 @@ export interface TeambitionSummaryTimesState {
   state: 'applied' | 'disabled' | 'indeterminate' | 'unverified' | 'not_written';
   detail?: string;
   commentId?: string;
+}
+
+export type TeambitionTransitionState =
+  | 'applied'
+  | 'skipped'
+  | 'unavailable'
+  | 'failed'
+  | 'indeterminate';
+
+/**
+ * Outcome of moving the Teambition task to its completion status after the
+ * acceptance summary was confirmed. `applied` requires an independent
+ * read-back of the target status. `skipped` means no transition was sent;
+ * `unavailable` and `failed` are definite outcomes where nothing was
+ * applied; `indeterminate` means the call went out and must be reconciled.
+ */
+export interface TeambitionTransitionView {
+  state: TeambitionTransitionState;
+  at: string;
+  /** The completion taskflow status that was selected, or `null`. */
+  status_id: string | null;
+  /** Error code when a Teambition or transport error decided the outcome. */
+  code?: string;
+  /** Fixed snake_case cause, e.g. `status_changed` or `summary_indeterminate`. */
+  detail?: string;
 }
 
 export interface TeambitionExecutionView {
@@ -577,6 +608,8 @@ export interface TeambitionAcceptanceRecord {
   accomplishTime?: TeambitionAccomplishObservation;
   /** Read-back result of the summary time lines. */
   summaryTimes?: TeambitionSummaryTimesState;
+  /** Business completion transition of this acceptance, absent on records written before it existed. */
+  transition?: TeambitionTransitionView;
 }
 
 export interface TeambitionWorkItemRecord {

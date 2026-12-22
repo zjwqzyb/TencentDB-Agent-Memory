@@ -81,6 +81,12 @@ export interface TbProjectFixture {
   isSuspended: boolean;
 }
 
+export interface TbTaskflowStatusFixture {
+  id: string;
+  kind: 'start' | 'normal' | 'end';
+  name: string;
+}
+
 export interface TbAgentFixture {
   agent_id: string;
   team_id: string;
@@ -308,6 +314,8 @@ export interface TeambitionHarness {
     commentQuery: boolean;
     dependencyQuery: boolean;
     attachmentUpload: boolean;
+    /** `teambition.task.tfs-available`, which lists statuses the task may enter. */
+    statusQuery: boolean;
     /** `teambition.task.file-query`, which resolves comment file metadata. */
     fileQuery: boolean;
   };
@@ -328,6 +336,8 @@ export interface TeambitionHarness {
     isArchived?: boolean;
     accomplishTime?: string | null;
   }): void;
+  /** Per-task overrides for the statuses returned by `tfs-available`. */
+  readonly availableTaskStatuses: Map<string, TbTaskflowStatusFixture[]>;
   /** OAuth code -> Teambition user. Change it to simulate another TB account. */
   oauthAccount(code: HarnessUser, tbUserId: string): void;
   advance(milliseconds: number): void;
@@ -399,8 +409,15 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
   const comments = new Map<string, TbCommentFixture[]>();
   const activities = new Map<string, TbActivityFixture[]>();
   const dependencies = new Map<string, Set<string>>();
+  const availableTaskStatuses = new Map<string, TbTaskflowStatusFixture[]>();
   const failNext = new Map<string, 'timeout' | 'lost' | 'error'>();
-  const capabilities = { commentQuery: true, dependencyQuery: true, attachmentUpload: true, fileQuery: true };
+  const capabilities = {
+    commentQuery: true,
+    dependencyQuery: true,
+    attachmentUpload: true,
+    statusQuery: true,
+    fileQuery: true,
+  };
   const taskQuery = { mode: 'normal' as 'normal' | 'repeat-token' | 'empty-with-token' };
   const activityQuery = {
     mode: 'normal' as 'normal' | 'repeat-token' | 'empty-with-token',
@@ -440,6 +457,24 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
       if (found) return found;
     }
     return undefined;
+  }
+
+  function statusMapFor(task: TbTaskFixture): Record<string, string> {
+    const scope = config.teamScopes.find(
+      (item) =>
+        item.teamId === TEAM &&
+        item.organizationId === ORG &&
+        item.projectIds.includes(task.projectId),
+    );
+    return scope?.statusMap ?? {};
+  }
+
+  function defaultTaskStatuses(task: TbTaskFixture): TbTaskflowStatusFixture[] {
+    return Object.entries(statusMapFor(task)).map(([id, stage]) => ({
+      id,
+      kind: stage === 'todo' ? 'start' : stage === 'done' || stage === 'cancelled' ? 'end' : 'normal',
+      name: id,
+    }));
   }
 
   function upsertTask(task: TbTaskFixture): void {
@@ -738,6 +773,19 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
             task.updated = nextVersion();
             structuredContent = { taskId: task.id, parentTaskId: parent.id };
           }
+        } else if (tool === 'teambition.task.tfs-available') {
+          assertOfficialWriteArgs(tool, args);
+          const task = findTask(String(args.taskId));
+          if (!capabilities.statusQuery) structuredContent = { error: 'unsupported' };
+          else if (!task) structuredContent = { error: 'not_found' };
+          else {
+            const result = availableTaskStatuses.get(task.id) ?? defaultTaskStatuses(task);
+            const current = result.find((status) => status.id === task.tfsId);
+            structuredContent = {
+              currentStatus: current ?? { id: task.tfsId, kind: 'normal', name: task.tfsId ?? '' },
+              result,
+            };
+          }
         } else if (tool === 'teambition.task.update-status') {
           assertOfficialWriteArgs(tool, args);
           const task = findTask(String(args.taskId));
@@ -745,6 +793,9 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
           else {
             task.tfsId = String(args.taskflowstatusId);
             task.updated = nextVersion();
+            const accomplished = statusMapFor(task)[task.tfsId] === 'done';
+            task.isDone = accomplished;
+            task.accomplishTime = accomplished ? new Date(clock.now).toISOString() : '';
             structuredContent = {
               taskId: task.id,
               updatedFields: ['status'],
@@ -826,6 +877,11 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
               }),
               message: '',
             });
+            // An acceptance summary advances the task's remote version. The
+            // later status transition must read that value for itself.
+            if (String(args.content ?? '').startsWith('Memhub Agent 验收通过')) {
+              task.updated = nextVersion();
+            }
             structuredContent = {
               id: comment.id,
               creatorId: comment.authorId,
@@ -1332,6 +1388,7 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
     comments,
     activities,
     dependencies,
+    availableTaskStatuses,
     failNext,
     uploads,
     putCalls,

@@ -19,9 +19,8 @@ import {
 } from './harness.js';
 
 /**
- * Regression coverage for the Agent start/end times that claim and complete
- * record, and for the only Teambition native time that exists at all:
- * accomplishTime, which Panel reads but never writes.
+ * Regression coverage for Agent start/end times, the separately reported
+ * Teambition completion transition and the native accomplishTime read-back.
  */
 
 const harnesses: TeambitionHarness[] = [];
@@ -41,9 +40,13 @@ const EXTERNAL_ID = 'task-tb-a';
 
 type IssueResponse = Awaited<ReturnType<TeambitionHarness['post']>>;
 
-async function connected(options: HarnessOptions = {}): Promise<TeambitionHarness> {
+async function connected(
+  options: HarnessOptions = {},
+  beforeConnect?: (harness: TeambitionHarness) => void,
+): Promise<TeambitionHarness> {
   const h = createTeambitionHarness({ writeEnabled: true, scopes: [STATUS_SCOPE], ...options });
   harnesses.push(h);
+  beforeConnect?.(h);
   for (const user of ['a', 'b'] as HarnessUser[]) {
     const response = await h.callback(await h.start(user));
     expect(response.headers.get('location')).toBe('/#/?teambition=connected');
@@ -73,6 +76,18 @@ function view(result: IssueResponse): TeambitionIssueView {
 
 function calls(h: TeambitionHarness, tool: string) {
   return h.mcpCalls.filter((call) => call.tool === tool);
+}
+
+/** Changes the native time immediately before the post-transition detail read. */
+function overrideAccomplishmentOnDoneRead(h: TeambitionHarness, value: string): void {
+  const hook = () => {
+    if (fixture(h).tfsId === 'done') {
+      h.setTaskStatus(EXTERNAL_ID, { accomplishTime: value });
+      return;
+    }
+    h.beforeTool.set('teambition.task.query', hook);
+  };
+  h.beforeTool.set('teambition.task.query', hook);
 }
 
 /** The comment the simulated Teambition actually stored for the task. */
@@ -156,7 +171,6 @@ function expectPlanUntouched(h: TeambitionHarness, current: TeambitionIssueView)
   expect(current.external).toMatchObject({ start_date: START, due_date: DUE });
   expect(fixture(h)).toMatchObject({ startDate: START, dueDate: DUE });
   expect(calls(h, 'teambition.task.update')).toHaveLength(0);
-  expect(calls(h, 'teambition.task.update-status')).toHaveLength(0);
 }
 
 afterEach(() => {
@@ -194,6 +208,8 @@ describe('Teambition Agent execution times on claim and complete', () => {
     ]);
     // A claim never reaches Teambition.
     expect(calls(h, 'teambition.task.comment')).toHaveLength(0);
+    expect(calls(h, 'teambition.task.tfs-available')).toHaveLength(0);
+    expect(calls(h, 'teambition.task.update-status')).toHaveLength(0);
     expectPlanUntouched(h, claimedView);
 
     const listed = view(
@@ -207,11 +223,22 @@ describe('Teambition Agent execution times on claim and complete', () => {
     expect(row.external).toMatchObject({ start_date: START, due_date: DUE, accomplish_time: null });
   });
 
-  it('keeps the start, records the end in UTC, writes both into the summary and reads accomplishTime separately', async () => {
+  it('keeps the Agent times, transitions once after the summary version change and reads native completion separately', async () => {
     const h = await connected();
+    h.upsertTask(taskFixture({ id: 'parent-remote', content: 'Parent stays open', tfsId: 'start' }));
+    h.upsertTask({
+      ...fixture(h),
+      parentTaskId: 'parent-remote',
+      ancestorIds: ['parent-remote'],
+    });
     const { taskId, startedAt } = await claimed(h);
     h.advance(5 * MINUTE);
-    const completed = view(await h.post('issue', 'a', completeBody(taskId, 1)));
+    const versionBeforeSummary = fixture(h).updated;
+    const body = {
+      ...completeBody(taskId, 1),
+      teambition: { updated: versionBeforeSummary },
+    };
+    const completed = view(await h.post('issue', 'a', body));
     const completedAt = at(5 * MINUTE);
     const summaryActivity = lastCommentActivity(h);
 
@@ -220,13 +247,22 @@ describe('Teambition Agent execution times on claim and complete', () => {
       agent_completed_at: completedAt,
       timezone: 'UTC',
       teambition: {
-        actual_end: { state: 'not_set', value: null, reason: 'teambition_not_accomplished' },
+        actual_end: { state: 'observed', value: completedAt },
         summary_times: { state: 'applied', comment_id: summaryActivity.id },
       },
     });
     expect(Date.parse(completedAt)).toBeGreaterThanOrEqual(Date.parse(startedAt));
     expect(completed.claim).toBeNull();
     expect(completed.work_item).toMatchObject({ stage: 'done', revision: 2 });
+    expect(completed.acceptance!.transition).toMatchObject({
+      state: 'applied',
+      at: completedAt,
+      status_id: 'done',
+    });
+    expect(completed.trace.acceptances[0]!.transition).toMatchObject({
+      state: 'applied',
+      status_id: 'done',
+    });
     expect(completed.trace.claims).toEqual([
       { agent_id: 'agent-a', state: 'accepted', at: completedAt, claimed_at: startedAt },
     ]);
@@ -243,39 +279,66 @@ describe('Teambition Agent execution times on claim and complete', () => {
     expect(lines.at(-1)).toMatch(/^memhub:op:/);
     expect(calls(h, 'teambition.task.comment')).toHaveLength(1);
     expect(completed.warnings).not.toContain('TB_SUMMARY_TIMES_UNVERIFIED');
-    // No status transition: Teambition keeps its own business state.
-    expect(completed.external).toMatchObject({ accomplish_time: null, mapped_stage: 'todo' });
-    expect(fixture(h)).toMatchObject({ tfsId: 'start', isDone: false, accomplishTime: '' });
+    expect(completed.warnings).not.toContain('TB_ACCOMPLISH_TIME_NOT_SET');
+    expect(completed.external).toMatchObject({
+      accomplish_time: completedAt,
+      mapped_stage: 'done',
+      is_done: true,
+      tfs_id: 'done',
+    });
+    expect(fixture(h)).toMatchObject({
+      tfsId: 'done',
+      isDone: true,
+      accomplishTime: completedAt,
+    });
+    expect(fixture(h).updated).not.toBe(versionBeforeSummary);
+    expect(h.tasks.get('tb-a')!.find((task) => task.id === 'parent-remote')).toMatchObject({
+      tfsId: 'start',
+      isDone: false,
+    });
+    expect(calls(h, 'teambition.task.tfs-available')).toHaveLength(1);
+    expect(calls(h, 'teambition.task.update-status')).toEqual([
+      {
+        token: expect.any(String),
+        tool: 'teambition.task.update-status',
+        args: { taskId: EXTERNAL_ID, taskflowstatusId: 'done' },
+      },
+    ]);
     expectPlanUntouched(h, completed);
 
-    // Teambition closes the task later; get reads accomplishTime live.
+    // A later independent get keeps both Agent times and the native time.
     h.advance(5 * MINUTE);
-    h.setTaskStatus(EXTERNAL_ID, { tfsId: 'done', isDone: true, accomplishTime: at(10 * MINUTE) });
     const closed = await getTask(h, taskId);
-    expect(closed.external).toMatchObject({ accomplish_time: at(10 * MINUTE), mapped_stage: 'done' });
+    expect(closed.external).toMatchObject({ accomplish_time: completedAt, mapped_stage: 'done' });
     expect(closed.execution).toMatchObject({
       agent_started_at: startedAt,
       agent_completed_at: completedAt,
       teambition: {
-        actual_end: { state: 'observed', value: at(10 * MINUTE) },
+        actual_end: { state: 'observed', value: completedAt },
         summary_times: { state: 'applied' },
       },
     });
     expect(closed.execution.teambition.actual_end.checked_at).toMatch(UTC_ISO);
     expect(calls(h, 'teambition.task.comment')).toHaveLength(1);
+    expect(calls(h, 'teambition.task.update-status')).toHaveLength(1);
   });
 
-  it('reports an unreadable or unparseable accomplishTime without touching the summary writeback', async () => {
+  it('does not transition when the post-summary task read fails and reports native time separately', async () => {
     const h = await connected();
     const { taskId, startedAt } = await claimed(h);
     h.advance(5 * MINUTE);
-    // The next task read after the comment is the accomplishTime read-back.
+    // The next task read after the comment is the pre-transition check.
     h.beforeTool.set('teambition.task.comment', () => {
       h.failNext.set('teambition.task.query', 'timeout');
     });
     const completed = view(await h.post('issue', 'a', completeBody(taskId, 1)));
     expect(completed.acceptance!.writeback.state).toBe('applied');
     expect(completed.execution.teambition.summary_times.state).toBe('applied');
+    expect(completed.acceptance!.transition).toMatchObject({
+      state: 'unavailable',
+      status_id: null,
+    });
+    expect(calls(h, 'teambition.task.update-status')).toHaveLength(0);
     expect(completed.execution.teambition.actual_end).toMatchObject({
       state: 'unavailable',
       value: null,
@@ -360,7 +423,14 @@ describe('Teambition Agent execution times on claim and complete', () => {
         summary_times: { state: 'disabled' },
       },
     });
+    expect(completed.acceptance!.transition).toMatchObject({
+      state: 'skipped',
+      detail: 'write_disabled',
+      status_id: null,
+    });
     expect(calls(h, 'teambition.task.comment')).toHaveLength(0);
+    expect(calls(h, 'teambition.task.tfs-available')).toHaveLength(0);
+    expect(calls(h, 'teambition.task.update-status')).toHaveLength(0);
     expectPlanUntouched(h, completed);
   });
 
@@ -374,7 +444,12 @@ describe('Teambition Agent execution times on claim and complete', () => {
     const first = view(await h.post('issue', 'a', body));
     expect(first.acceptance!.writeback.state).toBe('indeterminate');
     expect(first.execution.teambition.summary_times.state).toBe('indeterminate');
+    expect(first.acceptance!.transition).toMatchObject({
+      state: 'skipped',
+      detail: 'summary_indeterminate',
+    });
     expect(first.execution.agent_completed_at).toBe(at(5 * MINUTE));
+    expect(calls(h, 'teambition.task.update-status')).toHaveLength(0);
     // The immediate view still shows the receipt as it was before the write;
     // a later read sees the recorded outcome.
     const pending = await getTask(h, taskId);
@@ -401,6 +476,254 @@ describe('Teambition Agent execution times on claim and complete', () => {
       expect.objectContaining({ operation: 'complete', state: 'applied' }),
     );
     expect(calls(h, 'teambition.task.comment')).toHaveLength(1);
+  });
+
+  it.each([
+    {
+      name: 'no status mapped to done',
+      statusMap: { start: 'todo', cancelled: 'cancelled' },
+      detail: 'no_done_status_mapped',
+    },
+    {
+      name: 'two statuses mapped to done',
+      statusMap: { start: 'todo', first: 'done', second: 'done' },
+      detail: 'ambiguous_done_status',
+    },
+  ])('leaves the task open when there is $name', async ({ statusMap, detail }) => {
+    const h = await connected({ scopes: [{ ...STATUS_SCOPE, statusMap }] });
+    const { taskId, startedAt } = await claimed(h);
+    h.advance(5 * MINUTE);
+    const completed = view(await h.post('issue', 'a', completeBody(taskId, 1)));
+
+    expect(completed.acceptance!.writeback.state).toBe('applied');
+    expect(completed.acceptance!.transition).toMatchObject({
+      state: 'unavailable',
+      status_id: null,
+      detail,
+    });
+    expect(completed.execution).toMatchObject({
+      agent_started_at: startedAt,
+      agent_completed_at: at(5 * MINUTE),
+      teambition: {
+        actual_end: { state: 'not_set', value: null },
+        summary_times: { state: 'applied' },
+      },
+    });
+    expect(completed.warnings).toContain('TB_COMPLETION_TRANSITION_UNAVAILABLE');
+    expect(calls(h, 'teambition.task.update-status')).toHaveLength(0);
+    expect(fixture(h)).toMatchObject({ tfsId: 'start', isDone: false, accomplishTime: '' });
+  });
+
+  it('does not infer completion from another end status when done is unavailable', async () => {
+    const h = await connected();
+    h.availableTaskStatuses.set(EXTERNAL_ID, [
+      { id: 'start', kind: 'start', name: 'start' },
+      { id: 'archived', kind: 'end', name: 'archived' },
+    ]);
+    const { taskId } = await claimed(h);
+    h.advance(5 * MINUTE);
+    const completed = view(await h.post('issue', 'a', completeBody(taskId, 1)));
+
+    expect(completed.acceptance!.transition).toMatchObject({
+      state: 'unavailable',
+      status_id: null,
+      detail: 'no_done_status_available',
+    });
+    expect(calls(h, 'teambition.task.tfs-available')).toHaveLength(1);
+    expect(calls(h, 'teambition.task.update-status')).toHaveLength(0);
+    expect(fixture(h)).toMatchObject({ tfsId: 'start', isDone: false, accomplishTime: '' });
+  });
+
+  it('rejects a stale teambition.updated before any comment or transition despite a valid local revision', async () => {
+    const h = await connected();
+    const { taskId, startedAt } = await claimed(h);
+    h.advance(5 * MINUTE);
+    h.upsertTask({ ...fixture(h), updated: '2099-01-01T00:00:00.000Z' });
+    const body = {
+      ...completeBody(taskId, 1, 'complete-stale-remote-version'),
+      teambition: { updated: DEFAULT_UPDATED },
+    };
+
+    const refused = await h.post('issue', 'a', body);
+
+    expect(refused.response.status).toBe(409);
+    expect(refused.body.message).toBe('TB_REMOTE_CHANGED');
+    expect(calls(h, 'teambition.task.comment')).toHaveLength(0);
+    expect(calls(h, 'teambition.task.update-status')).toHaveLength(0);
+    const after = await getTask(h, taskId);
+    expect(after.acceptance).toBeNull();
+    expect(after.execution.agent_started_at).toBe(startedAt);
+    expect(after.execution.agent_completed_at).toBeNull();
+  });
+
+  it('refuses a read-only personal grant before the comment or transition', async () => {
+    const h = await connected({ writeEnabled: true, scopes: [STATUS_SCOPE] }, (harness) => {
+      harness.setTokenScopes(['user:read', 'project:read', 'task:read']);
+    });
+    const { taskId, startedAt } = await claimed(h);
+    h.advance(5 * MINUTE);
+    const refused = await h.post('issue', 'a', completeBody(taskId, 1));
+
+    expect(refused.response.status).toBe(403);
+    expect(refused.body.message).toBe('TB_WRITE_REAUTH_REQUIRED');
+    const after = await getTask(h, taskId);
+    expect(after.acceptance).toBeNull();
+    expect(after.execution.agent_started_at).toBe(startedAt);
+    expect(after.trace.operations).toContainEqual(
+      expect.objectContaining({ operation: 'complete', state: 'failed' }),
+    );
+    expect(calls(h, 'teambition.task.comment')).toHaveLength(0);
+    expect(calls(h, 'teambition.task.tfs-available')).toHaveLength(0);
+    expect(calls(h, 'teambition.task.update-status')).toHaveLength(0);
+  });
+
+  it('does not transition when the status changed after the summary comment', async () => {
+    const h = await connected();
+    const { taskId } = await claimed(h);
+    h.beforeTool.set('teambition.task.activity', () => {
+      h.setTaskStatus(EXTERNAL_ID, { tfsId: 'remote-hold' });
+    });
+    h.advance(5 * MINUTE);
+    const completed = view(await h.post('issue', 'a', completeBody(taskId, 1)));
+
+    expect(completed.acceptance!.writeback.state).toBe('applied');
+    expect(completed.acceptance!.transition).toMatchObject({
+      state: 'failed',
+      status_id: null,
+      code: 'TB_REMOTE_CHANGED',
+      detail: 'status_changed',
+    });
+    expect(completed.warnings).toContain('TB_COMPLETION_TRANSITION_FAILED');
+    expect(calls(h, 'teambition.task.update-status')).toHaveLength(0);
+  });
+
+  it('does not transition when available statuses cannot be read', async () => {
+    const h = await connected();
+    const { taskId } = await claimed(h);
+    h.advance(5 * MINUTE);
+    h.failNext.set('teambition.task.tfs-available', 'error');
+    const completed = view(await h.post('issue', 'a', completeBody(taskId, 1)));
+
+    expect(completed.acceptance!.writeback.state).toBe('applied');
+    expect(completed.acceptance!.transition).toMatchObject({
+      state: 'unavailable',
+      status_id: null,
+      code: 'TB_WRITE_FAILED',
+    });
+    expect(calls(h, 'teambition.task.update-status')).toHaveLength(0);
+  });
+
+  it('keeps a definite status rejection separate from the applied summary without retrying it', async () => {
+    const h = await connected();
+    const { taskId } = await claimed(h);
+    h.advance(5 * MINUTE);
+    h.failNext.set('teambition.task.update-status', 'error');
+    const body = completeBody(taskId, 1, 'complete-status-rejected');
+    const completed = view(await h.post('issue', 'a', body));
+
+    expect(completed.acceptance!.writeback.state).toBe('applied');
+    expect(completed.acceptance!.transition).toMatchObject({
+      state: 'failed',
+      status_id: 'done',
+      code: 'TB_WRITE_FAILED',
+    });
+    expect(completed.warnings).toContain('TB_COMPLETION_TRANSITION_FAILED');
+    expect(fixture(h)).toMatchObject({ tfsId: 'start', isDone: false, accomplishTime: '' });
+
+    const replayed = view(await h.post('issue', 'a', body));
+    expect(replayed.acceptance!.transition.state).toBe('failed');
+    expect(calls(h, 'teambition.task.comment')).toHaveLength(1);
+    expect(calls(h, 'teambition.task.update-status')).toHaveLength(1);
+  });
+
+  it('reconciles a lost status response without repeating either write', async () => {
+    const h = await connected();
+    const { taskId, startedAt } = await claimed(h);
+    h.advance(5 * MINUTE);
+    h.failNext.set('teambition.task.update-status', 'lost');
+    const body = completeBody(taskId, 1, 'complete-status-lost');
+    const first = view(await h.post('issue', 'a', body));
+
+    expect(first.acceptance!.writeback.state).toBe('applied');
+    expect(first.acceptance!.transition).toMatchObject({ status_id: 'done' });
+    expect(['applied', 'indeterminate']).toContain(first.acceptance!.transition!.state);
+    expect(calls(h, 'teambition.task.comment')).toHaveLength(1);
+    expect(calls(h, 'teambition.task.update-status')).toHaveLength(1);
+
+    h.advance(MINUTE);
+    const replayed = view(await h.post('issue', 'a', body));
+    expect(replayed.acceptance!.transition).toMatchObject({ state: 'applied', status_id: 'done' });
+    expect(replayed.execution).toMatchObject({
+      agent_started_at: startedAt,
+      agent_completed_at: at(5 * MINUTE),
+      teambition: {
+        actual_end: { state: 'observed', value: at(5 * MINUTE) },
+        summary_times: { state: 'applied' },
+      },
+    });
+    expect((await getTask(h, taskId)).trace.operations).toContainEqual(
+      expect.objectContaining({ operation: 'complete', state: 'applied' }),
+    );
+    expect(calls(h, 'teambition.task.comment')).toHaveLength(1);
+    expect(calls(h, 'teambition.task.update-status')).toHaveLength(1);
+  });
+
+  it('does not report applied when the target tfsId matches but isDone is false', async () => {
+    const h = await connected();
+    const { taskId } = await claimed(h);
+    h.advance(5 * MINUTE);
+    const hook = () => {
+      if (fixture(h).tfsId === 'done') {
+        h.setTaskStatus(EXTERNAL_ID, { isDone: false });
+        return;
+      }
+      h.beforeTool.set('teambition.task.query', hook);
+    };
+    h.beforeTool.set('teambition.task.query', hook);
+
+    const completed = view(await h.post('issue', 'a', completeBody(taskId, 1)));
+
+    expect(completed.acceptance!.writeback.state).toBe('applied');
+    expect(completed.acceptance!.transition).toMatchObject({
+      state: 'indeterminate',
+      status_id: 'done',
+      detail: 'status_isdone_conflict',
+    });
+    expect(completed.external).toMatchObject({ tfs_id: 'done', is_done: false });
+    expect(calls(h, 'teambition.task.comment')).toHaveLength(1);
+    expect(calls(h, 'teambition.task.update-status')).toHaveLength(1);
+  });
+
+  it.each([
+    {
+      name: 'empty',
+      value: '',
+      state: 'not_set',
+      reason: 'teambition_not_accomplished',
+      warning: 'TB_ACCOMPLISH_TIME_NOT_SET',
+    },
+    {
+      name: 'before the Agent start',
+      value: at(-MINUTE),
+      state: 'observed',
+      reason: 'before_agent_start',
+      warning: 'TB_ACCOMPLISH_TIME_BEFORE_START',
+    },
+  ])('reports an accomplishTime that is $name after an applied transition', async (row) => {
+    const h = await connected();
+    const { taskId } = await claimed(h);
+    h.advance(5 * MINUTE);
+    overrideAccomplishmentOnDoneRead(h, row.value);
+    const completed = view(await h.post('issue', 'a', completeBody(taskId, 1)));
+
+    expect(completed.acceptance!.transition.state).toBe('applied');
+    expect(completed.execution.teambition.actual_end).toMatchObject({
+      state: row.state,
+      value: row.state === 'observed' ? row.value : null,
+      reason: row.reason,
+    });
+    expect(completed.external.accomplish_time).toBe(row.state === 'observed' ? row.value : null);
+    expect(completed.warnings).toContain(row.warning);
   });
 
   it('never resets the Agent times on a repeated claim, a replayed completion or a refused second completion', async () => {
@@ -434,6 +757,7 @@ describe('Teambition Agent execution times on claim and complete', () => {
       agent_completed_at: completedAt,
     });
     expect(calls(h, 'teambition.task.comment')).toHaveLength(1);
+    expect(calls(h, 'teambition.task.update-status')).toHaveLength(1);
     expectPlanUntouched(h, after);
   });
 
@@ -445,6 +769,7 @@ describe('Teambition Agent execution times on claim and complete', () => {
     expect(refused.response.status).toBe(409);
     expect(refused.body.message).toBe('TB_CLOCK_SKEW');
     expect(calls(h, 'teambition.task.comment')).toHaveLength(0);
+    expect(calls(h, 'teambition.task.update-status')).toHaveLength(0);
 
     const unchanged = await getTask(h, taskId);
     expect(unchanged.acceptance).toBeNull();
@@ -488,6 +813,7 @@ describe('Teambition Agent execution times on claim and complete', () => {
     expect(refused.execution.agent_started_at).toBeNull();
     expect(refused.trace.claims).toEqual([]);
     expect(calls(h, 'teambition.task.comment')).toHaveLength(0);
+    expect(calls(h, 'teambition.task.update-status')).toHaveLength(0);
     expectPlanUntouched(h, refused);
   });
 
