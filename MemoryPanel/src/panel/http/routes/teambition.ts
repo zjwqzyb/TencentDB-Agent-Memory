@@ -60,6 +60,22 @@ function requiredId(body: Record<string, unknown>, key: string): string {
   return value;
 }
 
+function requiredProject(body: Record<string, unknown>): string {
+  const value = body.project;
+  if (typeof value !== 'string' || !value.trim() || value.length > 2048) {
+    throw new PanelTeambitionError('INVALID_PROJECT', 400);
+  }
+  return value;
+}
+
+function requiredVersion(body: Record<string, unknown>): number {
+  const value = body.version;
+  if (!Number.isInteger(value) || (value as number) < 1) {
+    throw new PanelTeambitionError('INVALID_VERSION', 400);
+  }
+  return value as number;
+}
+
 function failure(c: Context, err: unknown): Response {
   if (err instanceof PanelTeambitionError) {
     if (err.details) {
@@ -99,6 +115,61 @@ export function registerTeambitionRoutes(api: Hono, deps: PanelDeps): void {
   api.post('/teambition/status', auth, async (c) => {
     const body = await readBody(c);
     return run(c, deps, async () => deps.teambition!.status(callerFrom(c, body)));
+  });
+
+  api.post('/teambition/admin/status', auth, async (c) => {
+    const body = await readBody(c);
+    return run(c, deps, async () => deps.teambition!.managementStatus(callerFrom(c, body)));
+  });
+
+  api.post('/teambition/admin/candidates', auth, async (c) => {
+    const body = await readBody(c);
+    const result = await run(c, deps, async () => {
+      const started = await deps.teambition!.startCandidate(callerFrom(c, body), {
+        project: requiredProject(body),
+        ...(body.organization_id === undefined
+          ? {}
+          : { organizationId: optionalId(body, 'organization_id') }),
+      });
+      c.header(
+        'Set-Cookie',
+        teambitionBrowserCookie(
+          started.browserToken,
+          deps.config.auth.sessionSecure,
+          deps.config.teambition.stateTtlSeconds,
+        ),
+      );
+      return {
+        candidate_id: started.candidate_id,
+        version: started.version,
+        status: started.status,
+        expires_at: started.expires_at,
+        authorization_url: started.authorization_url,
+      };
+    });
+    c.header('Cache-Control', 'no-store');
+    return result;
+  });
+
+  api.post('/teambition/admin/candidates/current', auth, async (c) => {
+    const body = await readBody(c);
+    return run(c, deps, async () => deps.teambition!.currentCandidate(callerFrom(c, body)));
+  });
+
+  api.post('/teambition/admin/candidates/confirm', auth, async (c) => {
+    const body = await readBody(c);
+    return run(c, deps, async () => deps.teambition!.confirmCandidate(callerFrom(c, body), {
+      candidateId: requiredId(body, 'candidate_id'),
+      version: requiredVersion(body),
+    }));
+  });
+
+  api.post('/teambition/admin/candidates/cancel', auth, async (c) => {
+    const body = await readBody(c);
+    return run(c, deps, async () => deps.teambition!.cancelCandidate(callerFrom(c, body), {
+      candidateId: requiredId(body, 'candidate_id'),
+      version: requiredVersion(body),
+    }));
   });
 
   api.post('/teambition/start', auth, async (c) => {
