@@ -757,7 +757,10 @@ export interface TeambitionTraceView extends TeambitionIssueView {
 export interface TeambitionAuthorizedAccess {
   caller: TeambitionCaller;
   memhubUserId: string;
-  scope: TeambitionQueryScope & { instanceId: string };
+  scope: TeambitionQueryScope & {
+    instanceId: string;
+    statusMap?: Record<string, string>;
+  };
   query: TeambitionQueryService;
   authorization: TeambitionAuthorizationIdentity;
   /** False when Panel writes are disabled or the personal grant lacks `task:write`. */

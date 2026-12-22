@@ -210,7 +210,6 @@ export class PanelTeambitionService {
   private grantStoreInstance: TeambitionGrantStore | undefined;
   private bindingStoreInstance: TeambitionBindingStore | undefined;
   private statusDefaultsStoreInstance: FileTeambitionStatusDefaultsStore | undefined;
-  private migrationStoreInstance: TeambitionMigrationStore | undefined;
   private configurationStoreInstance: FileTeambitionTeamConfigurationStore | undefined;
   private readonly resolvedConfig: ResolvedTeambitionConfig | null;
   private readonly pending = new Map<string, PendingAuthorization>();
@@ -245,23 +244,12 @@ export class PanelTeambitionService {
       this.logger.warn('Teambition personal authorization is closed because configuration is invalid');
       this.resolvedConfig = null;
     }
-    // Enabled: load both stores now so a damaged file fails closed at startup and
-    // is never overwritten. Disabled: the files are not read at all, so an old
-    // damaged mapping cannot stop the rest of Panel from starting.
+    // Enabled: grant and binding stores are loaded now so damaged files fail
+    // closed. Migration mapping is loaded per resolve against the effective
+    // team configuration, because page-managed scopes change without restart.
     if (this.config.enabled) {
       void this.grantStore;
       void this.bindingStore;
-      try {
-        this.loadMigrationStore();
-      } catch (err) {
-        // A bad mapping closes historical resolution only; the reason is safe
-        // to log because it names an entry and a rule, never a tenant id.
-        if (!(err instanceof TeambitionMigrationError)) throw err;
-        this.logger.warn(
-          'Teambition migration mapping is invalid; historical task resolution is closed',
-          { reason: err.message },
-        );
-      }
     }
   }
 
@@ -290,18 +278,12 @@ export class PanelTeambitionService {
    * read once and validated against the team scopes; an invalid file closes
    * historical resolution instead of serving a partial or contradictory map.
    */
-  private loadMigrationStore(): TeambitionMigrationStore | null {
+  private loadMigrationStore(instanceId: string): TeambitionMigrationStore | null {
     if (!this.config.migrationPath || !this.resolvedConfig) return null;
-    if (this.migrationStoreInstance) return this.migrationStoreInstance;
-    this.migrationStoreInstance = loadTeambitionMigrationStore(
+    return loadTeambitionMigrationStore(
       this.config.migrationPath,
-      this.resolvedConfig.teamScopes,
+      this.effectiveTeamScopes(instanceId),
     );
-    this.logger.info(
-      'Teambition migration mapping loaded',
-      { links: this.migrationStoreInstance.size },
-    );
-    return this.migrationStoreInstance;
   }
 
   /** Collaboration facade for the unified issue endpoint and trace. */
@@ -474,7 +456,29 @@ export class PanelTeambitionService {
       requestId: string;
     },
   ): Promise<TeambitionActivationResult> {
-    const memhubUserId = await this.requireTeamManager(caller);
+    const memhubUserId = await this.authenticateTeamMember(caller);
+    try {
+      return await this.activateInternal(caller, input, memhubUserId);
+    } catch (err) {
+      if (err instanceof PanelTeambitionError) {
+        if (err.details) err.details.request_id = input.requestId;
+        this.appendActivationFailure(caller, input, memhubUserId, err.code);
+      }
+      throw err;
+    }
+  }
+
+  private async activateInternal(
+    caller: TeambitionCaller,
+    input: {
+      candidateId: string;
+      version: number;
+      expectedRevision: number;
+      requestId: string;
+    },
+    expectedUserId: string,
+  ): Promise<TeambitionActivationResult> {
+    const memhubUserId = await this.requireTeamManager(caller, expectedUserId);
     let candidate = this.verifiedCandidate(caller, memhubUserId, input);
     const identity = await this.verifyTeambitionUser(
       candidate.tokenSet!.accessToken,
@@ -559,6 +563,42 @@ export class PanelTeambitionService {
       ...(audit.errorCode ? { error_code: audit.errorCode } : {}),
       created_at: audit.createdAt,
     };
+  }
+
+  private appendActivationFailure(
+    caller: TeambitionCaller,
+    input: { candidateId: string; requestId: string },
+    memhubUserId: string,
+    errorCode: string,
+  ): void {
+    const candidate = this.candidates.get(input.candidateId);
+    const candidateForThisRequest =
+      candidate &&
+      candidate.instanceId === caller.instanceId &&
+      candidate.teamId === caller.teamId &&
+      candidate.memhubUserId === memhubUserId
+        ? candidate
+        : null;
+    let beforeRevision = 0;
+    try {
+      beforeRevision = this.configurationStore.get(caller.instanceId, caller.teamId)?.revision ?? 0;
+    } catch {
+      beforeRevision = 0;
+    }
+    this.configurationStore.appendFailure({
+      instanceId: caller.instanceId,
+      teamId: caller.teamId,
+      memhubUserId,
+      organizationId: candidateForThisRequest?.project?.organization_id ??
+        candidateForThisRequest?.requestedOrganizationId ??
+        '',
+      projectId: candidateForThisRequest?.projectId ?? '',
+      beforeRevision,
+      afterRevision: beforeRevision,
+      errorCode,
+      requestId: input.requestId,
+      now: new Date(this.now()).toISOString(),
+    });
   }
 
   /**
@@ -1657,7 +1697,7 @@ export class PanelTeambitionService {
     const query = await this.authorizedQuery(caller);
     let migration: TeambitionMigrationStore | null;
     try {
-      migration = this.loadMigrationStore();
+      migration = this.loadMigrationStore(caller.instanceId);
     } catch (err) {
       if (!(err instanceof TeambitionMigrationError)) throw err;
       throw new PanelTeambitionError('TB_MIGRATION_INVALID', 503, 'request_failed', {
@@ -2393,6 +2433,24 @@ export class PanelTeambitionService {
       ...(configured.defaultProjectId ? { defaultProjectId: configured.defaultProjectId } : {}),
       ...(configured.statusMap ? { statusMap: { ...configured.statusMap } } : {}),
     };
+  }
+
+  private effectiveTeamScopes(instanceId: string): Map<string, PanelTeambitionTeamScope> {
+    const scopes = new Map(this.resolvedConfig?.teamScopes ?? []);
+    for (const record of this.configurationStore.list(instanceId)) {
+      if (record.state !== 'active') {
+        scopes.delete(record.teamId);
+        continue;
+      }
+      scopes.set(record.teamId, {
+        teamId: record.teamId,
+        organizationId: record.organizationId,
+        projectIds: [record.projectId],
+        defaultProjectId: record.projectId,
+        statusMap: { ...record.statusMap },
+      });
+    }
+    return scopes;
   }
 
   private assertConfiguredScope(scope: PanelTeambitionScope): void {

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import {
+  appendFileSync,
   chmodSync,
   closeSync,
   existsSync,
@@ -57,13 +58,17 @@ export class FileTeambitionTeamConfigurationStore {
   private configurations = new Map<string, TeambitionTeamConfigurationRecord>();
   private audits: TeambitionConfigurationAuditRecord[] = [];
   private fileState = 'missing';
+  private failureAudits: TeambitionConfigurationAuditRecord[] = [];
   private unavailable = false;
   private degraded = false;
   private readonly backupPath: string;
+  private readonly failurePath: string;
 
   constructor(private readonly filePath: string) {
     this.backupPath = `${filePath}.last-good.json`;
+    this.failurePath = `${filePath}.failures.jsonl`;
     this.reload();
+    this.reloadFailureAudits();
   }
 
   get(instanceId: string, teamId: string): TeambitionTeamConfigurationRecord | null {
@@ -71,6 +76,14 @@ export class FileTeambitionTeamConfigurationStore {
     this.assertReadable();
     const record = this.configurations.get(key(instanceId, teamId));
     return record ? { ...record, statusMap: { ...record.statusMap } } : null;
+  }
+
+  list(instanceId: string): TeambitionTeamConfigurationRecord[] {
+    this.refresh();
+    this.assertReadable();
+    return [...this.configurations.values()]
+      .filter((record) => record.instanceId === instanceId)
+      .map((record) => ({ ...record, statusMap: { ...record.statusMap } }));
   }
 
   hasActiveTeam(teamId: string): boolean {
@@ -96,7 +109,8 @@ export class FileTeambitionTeamConfigurationStore {
   auditsFor(instanceId: string, teamId: string, requestId?: string): TeambitionConfigurationAuditRecord[] {
     const record = this.get(instanceId, teamId);
     void record;
-    return this.audits
+    this.reloadFailureAudits();
+    return [...this.audits, ...this.failureAudits]
       .filter((audit) => (
         audit.instanceId === instanceId &&
         audit.teamId === teamId &&
@@ -104,6 +118,44 @@ export class FileTeambitionTeamConfigurationStore {
       ))
       .sort((left, right) => right.createdAt.localeCompare(left.createdAt))
       .map((audit) => ({ ...audit }));
+  }
+
+  appendFailure(input: {
+    instanceId: string;
+    teamId: string;
+    memhubUserId: string;
+    organizationId: string;
+    projectId: string;
+    beforeRevision: number;
+    afterRevision: number;
+    errorCode: string;
+    requestId: string;
+    now: string;
+  }): void {
+    const audit: TeambitionConfigurationAuditRecord = {
+      requestId: input.requestId,
+      instanceId: input.instanceId,
+      teamId: input.teamId,
+      memhubUserId: input.memhubUserId,
+      action: 'activate',
+      organizationId: input.organizationId,
+      projectId: input.projectId,
+      beforeRevision: input.beforeRevision,
+      afterRevision: input.afterRevision,
+      result: 'failed',
+      errorCode: input.errorCode,
+      createdAt: input.now,
+    };
+    try {
+      mkdirSync(dirname(this.failurePath), { recursive: true, mode: 0o700 });
+      appendFileSync(this.failurePath, `${JSON.stringify(audit)}\n`, {
+        encoding: 'utf8',
+        mode: 0o600,
+      });
+      this.failureAudits.push(audit);
+    } catch {
+      // Failure audits are best-effort and never replace the original rejection.
+    }
   }
 
   async activate(input: {
@@ -250,6 +302,25 @@ export class FileTeambitionTeamConfigurationStore {
     if (!loaded) this.unavailable = true;
   }
 
+  private reloadFailureAudits(): void {
+    this.failureAudits = [];
+    let content: string;
+    try {
+      content = readFileSync(this.failurePath, 'utf8');
+    } catch {
+      return;
+    }
+    for (const line of content.split('\n')) {
+      if (!line) continue;
+      try {
+        const audit = JSON.parse(line) as TeambitionConfigurationAuditRecord;
+        if (validateAudit(audit)) this.failureAudits.push(audit);
+      } catch {
+        // Invalid best-effort audit lines are skipped, not treated as configuration damage.
+      }
+    }
+  }
+
   private loadFile(path: string, fromBackup: boolean): void {
     const descriptor = openSync(path, 'r');
     let parsed: ConfigurationFile;
@@ -298,6 +369,26 @@ function validateFile(file: ConfigurationFile): void {
       throw new Error('invalid Teambition team configuration record');
     }
   }
+}
+
+function validateAudit(audit: TeambitionConfigurationAuditRecord): boolean {
+  return (
+    !!audit &&
+    typeof audit.requestId === 'string' &&
+    typeof audit.instanceId === 'string' &&
+    typeof audit.teamId === 'string' &&
+    typeof audit.memhubUserId === 'string' &&
+    audit.action === 'activate' &&
+    typeof audit.organizationId === 'string' &&
+    typeof audit.projectId === 'string' &&
+    Number.isInteger(audit.beforeRevision) &&
+    audit.beforeRevision >= 0 &&
+    Number.isInteger(audit.afterRevision) &&
+    audit.afterRevision >= 0 &&
+    audit.result === 'failed' &&
+    typeof audit.errorCode === 'string' &&
+    typeof audit.createdAt === 'string'
+  );
 }
 
 function requireUnlink(path: string): void {

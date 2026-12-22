@@ -406,7 +406,12 @@ export interface TeambitionHarness {
     instanceId?: string,
   ): Promise<{
     response: Response;
-    body: { data?: Record<string, unknown>; code?: number; message?: string };
+    body: {
+      data?: Record<string, unknown>;
+      code?: number;
+      message?: string;
+      request_id?: string;
+    };
   }>;
   startServer(options?: { connectionFile?: string; authorize?: HarnessUser[] }): Promise<HarnessServer>;
   closeServer(): Promise<void>;
@@ -1661,7 +1666,15 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
         body: JSON.stringify({ team_id: teamId, ...body }),
         headers: { ...headers(user), 'X-Tdai-Service-Id': requestInstanceId },
       });
-      return { response, body: await response.json() as { data?: Record<string, unknown>; code?: number; message?: string } };
+      return {
+        response,
+        body: await response.json() as {
+          data?: Record<string, unknown>;
+          code?: number;
+          message?: string;
+          request_id?: string;
+        },
+      };
     },
     async startServer(serverOptions = {}) {
       if (server) throw new Error('harness server already running');

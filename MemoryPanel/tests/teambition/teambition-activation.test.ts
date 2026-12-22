@@ -1,5 +1,13 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { ORG, PROJECT, createTeambitionHarness, type TeambitionHarness } from './harness.js';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import {
+  ORG,
+  PROJECT,
+  createTeambitionHarness,
+  type HarnessUser,
+  type TeambitionHarness,
+} from './harness.js';
 
 const harnesses: TeambitionHarness[] = [];
 
@@ -9,10 +17,10 @@ function harness(): TeambitionHarness {
   return created;
 }
 
-async function confirmedCandidate(h: TeambitionHarness) {
-  const pending = await h.startCandidate('a', PROJECT, { organizationId: ORG });
+async function confirmedCandidate(h: TeambitionHarness, user: HarnessUser = 'a') {
+  const pending = await h.startCandidate(user, PROJECT, { organizationId: ORG });
   await h.callback(pending);
-  const confirmed = await h.post('admin/candidates/confirm', 'a', {
+  const confirmed = await h.post('admin/candidates/confirm', user, {
     candidate_id: pending.candidateId,
     version: pending.version,
   });
@@ -87,6 +95,332 @@ describe('Teambition team project activation', () => {
       configured: true,
       connected: true,
       default_project_id: PROJECT,
+    });
+  });
+
+  it('blocks activation for open native claims and allows unclaimed historical bindings', async () => {
+    const h = harness();
+    const candidate = await confirmedCandidate(h);
+    h.localIssues.push({
+      task_id: 'task-1',
+      team_id: 'team-a',
+      title: '进行中的原生任务',
+      status: 'running',
+      updated_at: '2026-12-22T00:00:00Z',
+      issue: { stage: 'in_progress', assignee_agent_id: 'agent-a' },
+    });
+    h.participationLogs.push({
+      id: 'participation-1',
+      team_id: 'team-a',
+      task_id: 'task-1',
+      agent_id: 'agent-a',
+      user_id: 'usr-a',
+      source: 'session',
+      metadata_json: JSON.stringify({ session_id: 'session-1' }),
+      created_at: '2026-12-22T00:00:00Z',
+      updated_at: '2026-12-22T00:00:00Z',
+    });
+
+    const preview = await h.post('admin/activation/preview', 'a', {
+      candidate_id: candidate.candidateId,
+      version: candidate.version,
+    });
+    expect(preview.response.status).toBe(200);
+    expect(preview.body.data).toMatchObject({
+      native_tasks: {
+        total: 1,
+        claimed: [{
+          task_id: 'task-1',
+          stage: 'in_progress',
+          assignee_agent_id: 'agent-a',
+          session_ids: ['session-1'],
+        }],
+        unclaimed_bound: [],
+      },
+      sessions: {
+        total: 1,
+        items: [{
+          task_id: 'task-1',
+          agent_id: 'agent-a',
+          user_id: 'usr-a',
+          session_id: 'session-1',
+        }],
+      },
+    });
+
+    const blocked = await h.post('admin/activation/activate', 'a', {
+      candidate_id: candidate.candidateId,
+      version: candidate.version,
+      expected_revision: 0,
+    });
+    expect(blocked.response.status).toBe(409);
+    expect(blocked.body.message).toBe('TB_NATIVE_CLAIMS_ACTIVE');
+    expect((await h.post('admin/status', 'a', {})).body.data).toMatchObject({
+      configured: false,
+      management_source: 'none',
+    });
+
+    h.localIssues[0]!.issue.assignee_agent_id = null;
+    const activated = await h.post('admin/activation/activate', 'a', {
+      candidate_id: candidate.candidateId,
+      version: candidate.version,
+      expected_revision: 0,
+    });
+    expect(activated.response.status).toBe(200);
+    expect(activated.body.data).toMatchObject({ configuration_revision: 1 });
+  });
+
+  it('records safe audit entries for rejected activations', async () => {
+    const h = harness();
+    const candidate = await confirmedCandidate(h);
+    h.localIssues.push({
+      task_id: 'task-blocked',
+      team_id: 'team-a',
+      title: 'Blocked native claim',
+      status: 'running',
+      updated_at: '2026-12-22T00:00:00Z',
+      issue: { stage: 'in_progress', assignee_agent_id: 'agent-a' },
+    });
+
+    const rejected = await h.post('admin/activation/activate', 'a', {
+      candidate_id: candidate.candidateId,
+      version: candidate.version,
+      expected_revision: 0,
+    });
+    expect(rejected.response.status).toBe(409);
+    const requestId = rejected.body.data?.request_id;
+    expect(typeof requestId).toBe('string');
+
+    const audit = await h.post('admin/activation/audit', 'a', { request_id: requestId });
+    expect(audit.response.status).toBe(200);
+    expect(audit.body.data).toMatchObject({
+      items: [{
+        request_id: requestId,
+        action: 'activate',
+        result: 'failed',
+        error_code: 'TB_NATIVE_CLAIMS_ACTIVE',
+        before_revision: 0,
+        after_revision: 0,
+      }],
+    });
+    expect(JSON.stringify(audit.body.data)).not.toContain('access');
+  });
+
+  it('rejects non-managers and candidate owners other than the configurator', async () => {
+    const h = harness();
+    const candidate = await confirmedCandidate(h);
+    h.memberRoles.set('usr-b', 'member');
+
+    const memberPreview = await h.post('admin/activation/preview', 'b', {
+      candidate_id: candidate.candidateId,
+      version: candidate.version,
+    });
+    expect(memberPreview.response.status).toBe(403);
+    expect(memberPreview.body.message).toBe('TB_MANAGEMENT_FORBIDDEN');
+
+    h.memberRoles.set('usr-b', 'admin');
+    const otherAdminPreview = await h.post('admin/activation/preview', 'b', {
+      candidate_id: candidate.candidateId,
+      version: candidate.version,
+    });
+    expect(otherAdminPreview.response.status).toBe(403);
+    expect(otherAdminPreview.body.message).toBe('TB_CANDIDATE_FORBIDDEN');
+    expect((await h.post('admin/status', 'a', {})).body.data).toMatchObject({
+      configured: false,
+    });
+  });
+
+  it('accepts only one concurrent activation based on the current revision', async () => {
+    const h = harness();
+    const first = await confirmedCandidate(h, 'a');
+    const second = await confirmedCandidate(h, 'b');
+
+    const results = await Promise.all([
+      h.post('admin/activation/activate', 'a', {
+        candidate_id: first.candidateId,
+        version: first.version,
+        expected_revision: 0,
+      }),
+      h.post('admin/activation/activate', 'b', {
+        candidate_id: second.candidateId,
+        version: second.version,
+        expected_revision: 0,
+      }),
+    ]);
+    const successful = results.find((result) => result.response.status === 200);
+    const rejected = results.find((result) => result.response.status === 409);
+    expect(successful?.body.data).toMatchObject({
+      configuration_revision: 1,
+      previous_revision: 0,
+    });
+    expect(rejected?.body.message).toBe('TB_CONFIGURATION_CHANGED');
+    expect(rejected?.body.data).toMatchObject({ current_revision: 1 });
+
+    const audit = await h.post('admin/activation/audit', 'a', {});
+    expect(audit.body.data?.items).toHaveLength(2);
+    expect(audit.body.data?.items).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          action: 'activate',
+          result: 'failed',
+          error_code: 'TB_CONFIGURATION_CHANGED',
+          before_revision: 1,
+          after_revision: 1,
+        }),
+        expect.objectContaining({
+          action: 'activate',
+          result: 'applied',
+          before_revision: 0,
+          after_revision: 1,
+        }),
+      ]),
+    );
+  });
+
+  it('keeps the previous configuration when persistence fails', async () => {
+    const h = harness();
+    const candidate = await confirmedCandidate(h);
+    writeFileSync(
+      join(h.directory, 'team-configuration.json'),
+      JSON.stringify({ version: 1, configurations: [], audits: [] }),
+    );
+    mkdirSync(join(h.directory, 'team-configuration.json.last-good.json'));
+
+    const failed = await h.post('admin/activation/activate', 'a', {
+      candidate_id: candidate.candidateId,
+      version: candidate.version,
+      expected_revision: 0,
+    });
+    expect(failed.response.status).toBe(409);
+    expect(failed.body.message).toBe('TB_CONFIGURATION_WRITE_FAILED');
+    expect((await h.post('admin/status', 'a', {})).body.data).toMatchObject({
+      configured: false,
+      management_source: 'none',
+    });
+
+    const audit = await h.post('admin/activation/audit', 'a', {
+      request_id: failed.body.data?.request_id,
+    });
+    expect(audit.body.data).toMatchObject({
+      items: [{
+        result: 'failed',
+        error_code: 'TB_CONFIGURATION_WRITE_FAILED',
+        before_revision: 0,
+        after_revision: 0,
+      }],
+    });
+
+    h.restart();
+    expect((await h.post('admin/status', 'a', {})).body.data).toMatchObject({
+      configured: false,
+      management_source: 'none',
+    });
+  });
+
+  it('uses the last-good configuration when the primary file is damaged and blocks changes', async () => {
+    const h = harness();
+    const candidate = await confirmedCandidate(h);
+    const activated = await h.post('admin/activation/activate', 'a', {
+      candidate_id: candidate.candidateId,
+      version: candidate.version,
+      expected_revision: 0,
+    });
+    expect(activated.response.status).toBe(200);
+    writeFileSync(join(h.directory, 'team-configuration.json'), 'not-json');
+
+    expect((await h.post('admin/status', 'a', {})).body.data).toMatchObject({
+      configured: true,
+      management_source: 'page',
+      configuration_revision: 1,
+      default_project_id: PROJECT,
+    });
+    const nativeWrite = await h.app.request('/api/v1/meta/issue/create', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Tdai-Service-Id': 'instance-a',
+        'X-Tdai-User-Key': 'key-a',
+      },
+      body: JSON.stringify({ team_id: 'team-a', title: 'native after damage' }),
+    });
+    expect(nativeWrite.status).toBe(409);
+    expect(await nativeWrite.json()).toMatchObject({
+      message: expect.stringContaining('TB_NATIVE_WRITE_REJECTED'),
+    });
+
+    const nextCandidate = await confirmedCandidate(h);
+    const blocked = await h.post('admin/activation/activate', 'a', {
+      candidate_id: nextCandidate.candidateId,
+      version: nextCandidate.version,
+      expected_revision: 1,
+    });
+    expect(blocked.response.status).toBe(503);
+    expect(blocked.body.message).toBe('TB_CONFIGURATION_STORE_INVALID');
+    expect(readFileSync(join(h.directory, 'team-configuration.json'), 'utf8')).toBe('not-json');
+
+    h.restart();
+    expect((await h.post('admin/status', 'a', {})).body.data).toMatchObject({
+      configured: true,
+      management_source: 'page',
+      configuration_revision: 1,
+      default_project_id: PROJECT,
+    });
+  });
+
+  it('fails closed when no verifiable configuration is available', async () => {
+    const h = harness();
+    writeFileSync(join(h.directory, 'team-configuration.json'), 'not-json');
+
+    const status = await h.post('admin/status', 'a', {});
+    expect(status.response.status).toBe(503);
+    expect(status.body.message).toBe('TB_CONFIGURATION_UNAVAILABLE');
+
+    const nativeWrite = await h.app.request('/api/v1/meta/issue/create', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Tdai-Service-Id': 'instance-a',
+        'X-Tdai-User-Key': 'key-a',
+      },
+      body: JSON.stringify({ team_id: 'team-a', title: 'native while unavailable' }),
+    });
+    expect(nativeWrite.status).toBe(503);
+    expect(await nativeWrite.json()).toMatchObject({
+      message: expect.stringContaining('TB_CONFIGURATION_UNAVAILABLE'),
+    });
+  });
+
+  it('does not let page activation leak into another instance', async () => {
+    const h = harness();
+    const candidate = await confirmedCandidate(h);
+    const activated = await h.post('admin/activation/activate', 'a', {
+      candidate_id: candidate.candidateId,
+      version: candidate.version,
+      expected_revision: 0,
+    });
+    expect(activated.response.status).toBe(200);
+    expect((await h.post('admin/status', 'a', {}, 'instance-b')).body.data).toMatchObject({
+      configured: false,
+      management_source: 'none',
+    });
+  });
+
+  it('keeps deployment-managed teams under deployment control', async () => {
+    const h = createTeambitionHarness({
+      scopes: [{ teamId: 'team-a', organizationId: ORG, projectIds: [PROJECT] }],
+    });
+    harnesses.push(h);
+    const candidate = await confirmedCandidate(h);
+
+    const preview = await h.post('admin/activation/preview', 'a', {
+      candidate_id: candidate.candidateId,
+      version: candidate.version,
+    });
+    expect(preview.response.status).toBe(409);
+    expect(preview.body.message).toBe('TB_DEPLOYMENT_MANAGED');
+    expect((await h.post('admin/status', 'a', {})).body.data).toMatchObject({
+      management_source: 'deployment',
+      default_project_id: null,
     });
   });
 });

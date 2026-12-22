@@ -2938,11 +2938,9 @@ export class PanelTeambitionCollaborationService {
 
   private stageFor(
     detail: TeambitionTaskDetail,
-    scope: { teamId: string } | null,
+    scope: { teamId: string; statusMap?: Record<string, string> } | null,
   ): { stage: TeambitionIssueStage | null; basis: 'status_map' | 'basic' } {
-    const statusMap = scope
-      ? this.config.teamScopes.find((item) => item.teamId === scope.teamId)?.statusMap ?? {}
-      : {};
+    const statusMap = scope?.statusMap ?? {};
     if (detail.tfsId && statusMap[detail.tfsId]) {
       return { stage: statusMap[detail.tfsId] as TeambitionIssueStage, basis: 'status_map' };
     }
@@ -2965,7 +2963,7 @@ export class PanelTeambitionCollaborationService {
   ): TeambitionStatusTarget | null {
     const stage = request.issue?.stage;
     return resolveStatusTarget({
-      mapping: this.statusMapping(access.caller.teamId),
+      mapping: this.statusMapping(access),
       stage,
       explicitStatusId: request.issue?.status_id,
       teamDefaultStatusId: this.teamDefaultStatusId(access, projectId, stage),
@@ -3017,8 +3015,8 @@ export class PanelTeambitionCollaborationService {
     access.assertGrantUnchanged();
   }
 
-  private statusMapping(teamId: string): TeambitionStatusMapping {
-    return this.config.teamScopes.find((item) => item.teamId === teamId)?.statusMap ?? {};
+  private statusMapping(access: TeambitionAuthorizedAccess): TeambitionStatusMapping {
+    return access.scope.statusMap ?? {};
   }
 
   private childrenFor(record: TeambitionBindingRecord): TeambitionBindingRecord[] {
