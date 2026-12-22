@@ -958,6 +958,89 @@ class TeambitionTeamTests(TeambitionFakeMixin, unittest.TestCase):
         self.assertEqual(comment["files"][0]["name"], "shot.png")
         self.assertTrue(comment["files"][0]["id"])
 
+    def test_update_forwards_an_explicit_teambition_status_id(self):
+        self.bind_tb()
+        self.tb_write_enabled = True
+        view = rt.run(
+            {
+                "action": "task",
+                "operation": "prepare",
+                "session_id": "tb-test",
+                "request_id": "prepare-status",
+                "issue": {
+                    "kind": "enhancement",
+                    "triage": "ready-for-agent",
+                    "stage": "todo",
+                    "acceptance": [{"text": "A", "done": False}],
+                },
+            }
+        )
+        rt.run(
+            {
+                "action": "task",
+                "operation": "update",
+                "session_id": "tb-test",
+                "request_id": "update-status-1",
+                "expected_revision": view["work_item"]["revision"],
+                "teambition": {"updated": view["external"]["updated"]},
+                "issue": {"stage": "in_progress", "status_id": "joint"},
+            }
+        )
+        body = self.issue_calls("update")[-1]
+        self.assertEqual(body["issue"], {"stage": "in_progress", "status_id": "joint"})
+        self.assertEqual(body["teambition"]["updated"], view["external"]["updated"])
+        self.assertEqual(body["teambition"]["project_id"], PROJECT)
+
+        # The Panel derives the stage when only the status is named.
+        view = rt.run({"action": "task", "operation": "get", "session_id": "tb-test"})
+        rt.run(
+            {
+                "action": "task",
+                "operation": "update",
+                "session_id": "tb-test",
+                "request_id": "update-status-2",
+                "expected_revision": view["work_item"]["revision"],
+                "teambition": {"updated": view["external"]["updated"]},
+                "issue": {"status_id": "dev"},
+            }
+        )
+        self.assertEqual(self.issue_calls("update")[-1]["issue"], {"status_id": "dev"})
+
+    def test_update_rejects_a_malformed_teambition_status_id_before_any_write(self):
+        self.bind_tb()
+        self.tb_write_enabled = True
+        with self.assertRaisesRegex(ValueError, "Invalid issue.status_id"):
+            rt.run(
+                {
+                    "action": "task",
+                    "operation": "update",
+                    "session_id": "tb-test",
+                    "request_id": "update-status-bad",
+                    "expected_revision": 0,
+                    "teambition": {"updated": SELECTION_UPDATED},
+                    "issue": {"stage": "in_progress", "status_id": "joint status"},
+                }
+            )
+        self.assertEqual(self.issue_calls("update"), [])
+
+    def test_native_update_rejects_a_teambition_status_id(self):
+        rt.C.pop("teambition_project_id", None)
+        self.tb_status = {"configured": False, "connected": False}
+        self.select_stage()
+        self.call("select_agent_task", agent_id="agent", task_id=LEGACY)
+        with self.assertRaisesRegex(ValueError, "status_id applies only to Teambition"):
+            rt.run(
+                {
+                    "action": "task",
+                    "operation": "update",
+                    "session_id": "tb-test",
+                    "request_id": "update-native-status",
+                    "expected_revision": 0,
+                    "issue": {"stage": "todo", "status_id": "dev"},
+                }
+            )
+        self.assertNotIn("meta/issue/update", self.native_routes())
+
     def test_comment_rejects_description_parts_before_any_write(self):
         self.bind_tb()
         self.tb_write_enabled = True

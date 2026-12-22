@@ -65,6 +65,11 @@ import {
 } from './official-mcp.js';
 import { loadCreateUserTbQueryService } from './query-loader.js';
 import { PanelTeambitionCollaborationService } from './collaboration-service.js';
+import { FileTeambitionStatusDefaultsStore } from './status-defaults-store.js';
+import {
+  PanelTeambitionStatusDefaultsService,
+  type TeambitionStatusDefaultsContext,
+} from './status-defaults-service.js';
 
 const BROWSER_COOKIE_NAME = 'tdai_tb_oauth';
 const WORKBENCH_PATH = '/#/';
@@ -192,8 +197,10 @@ export class PanelTeambitionService {
   private readonly attachmentRoot: string;
   private readonly writeFactory?: TeambitionWriteServiceFactory;
   private collaborationInstance?: PanelTeambitionCollaborationService;
+  private statusDefaultsInstance?: PanelTeambitionStatusDefaultsService;
   private grantStoreInstance: TeambitionGrantStore | undefined;
   private bindingStoreInstance: TeambitionBindingStore | undefined;
+  private statusDefaultsStoreInstance: FileTeambitionStatusDefaultsStore | undefined;
   private migrationStoreInstance: TeambitionMigrationStore | undefined;
   private readonly resolvedConfig: ResolvedTeambitionConfig | null;
   private readonly pending = new Map<string, PendingAuthorization>();
@@ -290,6 +297,7 @@ export class PanelTeambitionService {
         await this.assertOwnedAgent(caller, userId, agentId);
       },
       bindingStore: this.bindingStore,
+      statusDefaults: this.statusDefaultsStore,
       logger: this.logger,
       attachmentRoot: this.attachmentRoot,
       fetch: this.fetchImpl,
@@ -297,6 +305,48 @@ export class PanelTeambitionService {
       now: this.now,
     });
     return this.collaborationInstance;
+  }
+
+  private get statusDefaultsStore(): FileTeambitionStatusDefaultsStore {
+    const path =
+      this.config.statusDefaultsStorePath ??
+      `${this.config.bindingStorePath.replace(/\.json$/, '')}.status-defaults.json`;
+    return (this.statusDefaultsStoreInstance ??= new FileTeambitionStatusDefaultsStore(path));
+  }
+
+  /** Team default writeback statuses for the management routes. */
+  get statusDefaults(): PanelTeambitionStatusDefaultsService {
+    this.statusDefaultsInstance ??= new PanelTeambitionStatusDefaultsService({
+      store: this.statusDefaultsStore,
+      context: (caller) => this.statusDefaultsContext(caller),
+      now: this.now,
+    });
+    return this.statusDefaultsInstance;
+  }
+
+  /**
+   * Re-reads the live team and membership so a stale role cannot change a
+   * default, and exposes the team's effective project and status mapping.
+   */
+  async statusDefaultsContext(caller: TeambitionCaller): Promise<TeambitionStatusDefaultsContext> {
+    if (!this.resolvedConfig || !this.config.enabled) {
+      throw new PanelTeambitionError('TB_OAUTH_DISABLED', 503);
+    }
+    const memhubUserId = await this.authenticateTeamMember(caller);
+    const management = await this.readTeamManagement(caller, memhubUserId);
+    const scope = this.teamScope(caller.teamId, memhubUserId, caller.instanceId);
+    const configured = this.resolvedConfig.teamScopes.get(caller.teamId);
+    return {
+      memhubUserId,
+      canManage: management.canManage,
+      scope:
+        scope && configured
+          ? {
+              projectId: scope.defaultProjectId ?? (scope.projectIds.length === 1 ? scope.projectIds[0]! : null),
+              statusMap: configured.statusMap ?? {},
+            }
+          : null,
+    };
   }
 
   async status(caller: TeambitionCaller): Promise<TeambitionConnectionView> {

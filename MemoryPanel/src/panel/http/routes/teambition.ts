@@ -76,6 +76,17 @@ function requiredVersion(body: Record<string, unknown>): number {
   return value as number;
 }
 
+const ISSUE_STAGES = new Set(['backlog', 'todo', 'in_progress', 'in_review', 'done', 'cancelled']);
+
+function requiredStage(body: Record<string, unknown>): string {
+  const value = body.stage;
+  if (value === undefined) throw new PanelTeambitionError('MISSING_STAGE', 400);
+  if (typeof value !== 'string' || !ISSUE_STAGES.has(value)) {
+    throw new PanelTeambitionError('INVALID_STAGE', 400);
+  }
+  return value;
+}
+
 function failure(c: Context, err: unknown): Response {
   if (err instanceof PanelTeambitionError) {
     if (err.details) {
@@ -120,6 +131,30 @@ export function registerTeambitionRoutes(api: Hono, deps: PanelDeps): void {
   api.post('/teambition/admin/status', auth, async (c) => {
     const body = await readBody(c);
     return run(c, deps, async () => deps.teambition!.managementStatus(callerFrom(c, body)));
+  });
+
+  api.post('/teambition/status-defaults', auth, async (c) => {
+    const body = await readBody(c);
+    return run(c, deps, async () => deps.teambition!.statusDefaults.view(callerFrom(c, body)));
+  });
+
+  api.post('/teambition/admin/status-defaults', auth, async (c) => {
+    const body = await readBody(c);
+    return run(c, deps, async () =>
+      deps.teambition!.statusDefaults.set(callerFrom(c, body), {
+        stage: requiredStage(body) as never,
+        statusId: requiredId(body, 'status_id'),
+      }),
+    );
+  });
+
+  api.post('/teambition/admin/status-defaults/clear', auth, async (c) => {
+    const body = await readBody(c);
+    return run(c, deps, async () =>
+      deps.teambition!.statusDefaults.clear(callerFrom(c, body), {
+        stage: requiredStage(body) as never,
+      }),
+    );
   });
 
   api.post('/teambition/admin/candidates', auth, async (c) => {
