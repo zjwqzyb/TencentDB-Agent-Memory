@@ -218,6 +218,48 @@ export interface TeambitionConnectionView {
   write_reauthorization_required?: true;
 }
 
+export type TeambitionManagementSource = 'deployment' | 'page' | 'none';
+
+export type TeambitionCandidateStatus =
+  | 'authorization_pending'
+  | 'validated'
+  | 'confirmed'
+  | 'failed'
+  | 'cancelled';
+
+export interface TeambitionCandidateFailure {
+  code: string;
+  message: string;
+}
+
+export interface TeambitionCandidateProject {
+  id: string;
+  organization_id: string;
+  name: string;
+  unique_id_prefix: string;
+}
+
+export interface TeambitionCandidateView {
+  candidate_id: string;
+  version: number;
+  status: TeambitionCandidateStatus;
+  project: TeambitionCandidateProject | null;
+  requested_organization_id: string | null;
+  created_at: string;
+  expires_at: string;
+  validated_at: string | null;
+  failure: TeambitionCandidateFailure | null;
+}
+
+export interface TeambitionManagementStatus
+  extends Omit<TeambitionConnectionView, 'default_project_id'> {
+  oauth_available: boolean;
+  can_manage: boolean;
+  management_source: TeambitionManagementSource;
+  default_project_id: string | null;
+  candidate: TeambitionCandidateView | null;
+}
+
 export interface TeambitionBindInput {
   agentId: string;
   projectId: string;

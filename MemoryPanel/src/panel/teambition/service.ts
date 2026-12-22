@@ -22,9 +22,14 @@ import {
   type TeambitionAuthorizationIdentity,
   type TeambitionBindInput,
   type TeambitionBoundTaskView,
+  type TeambitionCandidateStatus,
+  type TeambitionCandidateView,
+  type TeambitionCandidateProject,
+  type TeambitionCandidateFailure,
   type TeambitionContextInput,
   type TeambitionConnectionView,
   type TeambitionDiagnostic,
+  type TeambitionManagementStatus,
   type TeambitionQueryGrant,
   type TeambitionQueryScope,
   type TeambitionQueryService,
@@ -95,6 +100,47 @@ interface PendingAuthorization {
   epoch: number;
 }
 
+interface PendingCandidateAuthorization {
+  browserHash: string;
+  candidateId: string;
+  version: number;
+  instanceId: string;
+  teamId: string;
+  memhubUserId: string;
+  userKey: string;
+  projectId: string;
+  requestedOrganizationId: string | null;
+  callbackUrl: string;
+  codeVerifier: string;
+  expiresAt: number;
+}
+
+interface CandidateRecord {
+  candidateId: string;
+  version: number;
+  instanceId: string;
+  teamId: string;
+  memhubUserId: string;
+  projectId: string;
+  requestedOrganizationId: string | null;
+  status: TeambitionCandidateStatus;
+  project: TeambitionCandidateProject | null;
+  createdAt: string;
+  expiresAt: number;
+  validatedAt: string | null;
+  failure: TeambitionCandidateFailure | null;
+  tokenSet?: TokenSet;
+  tbUserId?: string;
+}
+
+interface TeambitionCallbackInput {
+  state?: string;
+  code?: string;
+  iss?: string;
+  error?: string;
+  browserToken?: string;
+}
+
 interface TokenSet {
   accessToken: string;
   refreshToken: string | null;
@@ -151,6 +197,14 @@ export class PanelTeambitionService {
   private migrationStoreInstance: TeambitionMigrationStore | undefined;
   private readonly resolvedConfig: ResolvedTeambitionConfig | null;
   private readonly pending = new Map<string, PendingAuthorization>();
+  private readonly candidatePending = new Map<string, PendingCandidateAuthorization>();
+  private readonly candidateStateIndex = new Map<string, {
+    candidateId: string;
+    expiresAt: number;
+  }>();
+  private readonly candidates = new Map<string, CandidateRecord>();
+  private readonly candidateOwners = new Map<string, string>();
+  private readonly candidateVersions = new Map<string, number>();
   private readonly authorizationEpochs = new Map<string, number>();
   private loadedQueryFactory: CreateUserTbQueryService | undefined;
 
@@ -267,6 +321,456 @@ export class PanelTeambitionService {
     };
   }
 
+  /** Team-management view. Candidate verification never changes this connection state. */
+  async managementStatus(caller: TeambitionCaller): Promise<TeambitionManagementStatus> {
+    if (!this.resolvedConfig || !this.config.enabled) {
+      return {
+        configured: false,
+        connected: false,
+        oauth_available: false,
+        can_manage: false,
+        management_source: 'none',
+        default_project_id: null,
+        candidate: null,
+      };
+    }
+    const memhubUserId = await this.authenticateTeamMember(caller);
+    const management = await this.readTeamManagement(caller, memhubUserId);
+    const scope = this.teamScope(caller.teamId, memhubUserId, caller.instanceId);
+    const configured = !!scope;
+    const candidate = management.canManage
+      ? this.currentCandidateRecord(caller, memhubUserId)
+      : null;
+    return {
+      configured,
+      connected: configured ? this.memberConnected(scope!) : false,
+      oauth_available: true,
+      can_manage: management.canManage,
+      management_source: configured ? 'deployment' : 'none',
+      default_project_id: scope?.defaultProjectId ?? null,
+      candidate: candidate ? this.candidateView(candidate) : null,
+    };
+  }
+
+  /**
+   * Starts a read-only, administrator-only OAuth flow for one candidate
+   * project. The grant is held only in the candidate record and is never
+   * written to the personal grant store.
+   */
+  async startCandidate(
+    caller: TeambitionCaller,
+    input: { project: string; organizationId?: string },
+  ): Promise<{
+    authorization_url: string;
+    browserToken: string;
+    candidate_id: string;
+    version: number;
+    status: 'authorization_pending';
+    expires_at: string;
+  }> {
+    if (!this.resolvedConfig || !this.config.enabled) {
+      throw new PanelTeambitionError('TB_OAUTH_DISABLED', 503);
+    }
+    const memhubUserId = await this.requireTeamManager(caller);
+    const target = parseCandidateProject(input.project);
+    if (
+      input.organizationId !== undefined &&
+      !validOpaqueValue(input.organizationId, 200)
+    ) {
+      throw new PanelTeambitionError('INVALID_ORGANIZATION_ID', 400);
+    }
+    if (
+      target.organizationId &&
+      input.organizationId &&
+      target.organizationId !== input.organizationId
+    ) {
+      throw new PanelTeambitionError('ORGANIZATION_MISMATCH', 409);
+    }
+    const requestedOrganizationId = input.organizationId
+      ?? target.organizationId
+      ?? null;
+
+    this.pruneCandidateState();
+    const ownerKey = candidateOwnerKey(caller.instanceId, caller.teamId, memhubUserId);
+    const version = (this.candidateVersions.get(ownerKey) ?? 0) + 1;
+    this.candidateVersions.set(ownerKey, version);
+    this.removeCandidateForOwner(ownerKey);
+
+    const state = randomBytes(32).toString('base64url');
+    const browserToken = randomBytes(32).toString('base64url');
+    const codeVerifier = randomBytes(64).toString('base64url');
+    const codeChallenge = createHash('sha256')
+      .update(codeVerifier)
+      .digest('base64url');
+    const authorizationUrl = new URL(this.resolvedConfig.authorizationUrl);
+    authorizationUrl.search = new URLSearchParams({
+      response_type: 'code',
+      client_id: this.resolvedConfig.clientId,
+      redirect_uri: this.resolvedConfig.callbackUrl,
+      scope: TEAMBITION_READ_SCOPES.join(' '),
+      state,
+      resource: this.resolvedConfig.mcpUrl,
+      code_challenge: codeChallenge,
+      code_challenge_method: 'S256',
+    }).toString();
+
+    const candidateId = randomUUID();
+    const expiresAt = this.now() + this.config.stateTtlSeconds * 1000;
+    const pending: PendingCandidateAuthorization = {
+      browserHash: hashToken(browserToken),
+      candidateId,
+      version,
+      instanceId: caller.instanceId,
+      teamId: caller.teamId,
+      memhubUserId,
+      userKey: caller.userKey,
+      projectId: target.projectId,
+      requestedOrganizationId,
+      callbackUrl: this.resolvedConfig.callbackUrl,
+      codeVerifier,
+      expiresAt,
+    };
+    this.candidatePending.set(hashToken(state), pending);
+    this.candidateStateIndex.set(hashToken(state), {
+      candidateId,
+      expiresAt,
+    });
+    this.candidateOwners.set(ownerKey, candidateId);
+    this.candidates.set(candidateId, {
+      candidateId,
+      version,
+      instanceId: caller.instanceId,
+      teamId: caller.teamId,
+      memhubUserId,
+      projectId: target.projectId,
+      requestedOrganizationId,
+      status: 'authorization_pending',
+      project: null,
+      createdAt: new Date(this.now()).toISOString(),
+      expiresAt,
+      validatedAt: null,
+      failure: null,
+    });
+    this.pruneCandidateState();
+    return {
+      authorization_url: authorizationUrl.toString(),
+      browserToken,
+      candidate_id: candidateId,
+      version,
+      status: 'authorization_pending',
+      expires_at: new Date(expiresAt).toISOString(),
+    };
+  }
+
+  /** Only the administrator who started a candidate can read it. */
+  async currentCandidate(caller: TeambitionCaller): Promise<TeambitionCandidateView | null> {
+    if (!this.resolvedConfig || !this.config.enabled) {
+      throw new PanelTeambitionError('TB_OAUTH_DISABLED', 503);
+    }
+    const memhubUserId = await this.requireTeamManager(caller);
+    const record = this.currentCandidateRecord(caller, memhubUserId);
+    return record ? this.candidateView(record) : null;
+  }
+
+  /** Revalidates the project and marks a candidate ready for T05 activation. */
+  async confirmCandidate(
+    caller: TeambitionCaller,
+    input: { candidateId: string; version: number },
+  ): Promise<TeambitionCandidateView> {
+    if (!this.resolvedConfig || !this.config.enabled) {
+      throw new PanelTeambitionError('TB_OAUTH_DISABLED', 503);
+    }
+    const memhubUserId = await this.requireTeamManager(caller);
+    const record = this.candidateForCaller(caller, memhubUserId, input.candidateId);
+    this.assertCandidateRecordCurrent(record);
+    if (record.version !== input.version) {
+      throw new PanelTeambitionError('TB_CANDIDATE_CHANGED', 409, 'authorization_changed');
+    }
+    if (record.expiresAt <= this.now()) {
+      const failure = { code: 'AUTHORIZATION_CHANGED', message: '候选已过期，请重新发起验证' };
+      this.failCandidateRecord(record, failure);
+      throw new PanelTeambitionError(
+        'TB_CANDIDATE_VALIDATION_FAILED',
+        409,
+        'request_failed',
+        { ...failure },
+      );
+    }
+    if (record.status === 'confirmed') return this.candidateView(record);
+    if (record.status !== 'validated') {
+      throw new PanelTeambitionError('TB_CANDIDATE_CHANGED', 409, 'authorization_changed');
+    }
+    if (!record.tokenSet || !record.tbUserId) {
+      const failure = { code: 'AUTHORIZATION_CHANGED', message: '候选凭据已失效，请重新发起验证' };
+      this.failCandidateRecord(record, failure);
+      throw new PanelTeambitionError(
+        'TB_CANDIDATE_VALIDATION_FAILED',
+        409,
+        'request_failed',
+        { ...failure },
+      );
+    }
+    try {
+      const identity = await this.verifyTeambitionUser(
+        record.tokenSet.accessToken,
+        record.project?.organization_id ?? record.requestedOrganizationId ?? undefined,
+      );
+      if (identity.userId !== record.tbUserId) {
+        throw new PanelTeambitionError('TB_USER_MISMATCH', 403);
+      }
+      const project = await this.readCandidateProject(record, identity, record.tokenSet);
+      await this.requireTeamManager(caller, memhubUserId);
+      this.assertCandidateRecordCurrent(record);
+      if (record.expiresAt <= this.now()) {
+        throw new PanelTeambitionError('TB_CANDIDATE_CHANGED', 409, 'authorization_changed');
+      }
+      record.status = 'confirmed';
+      record.project = project;
+      record.validatedAt = new Date(this.now()).toISOString();
+      record.failure = null;
+      return this.candidateView(record);
+    } catch (err) {
+      const failure = candidateFailureFor(err);
+      if (this.isCandidateRecordCurrent(record)) this.failCandidateRecord(record, failure);
+      throw new PanelTeambitionError(
+        'TB_CANDIDATE_VALIDATION_FAILED',
+        409,
+        'request_failed',
+        { ...failure },
+      );
+    }
+  }
+
+  /** Cancels the caller's current candidate and drops its candidate-only credential. */
+  async cancelCandidate(
+    caller: TeambitionCaller,
+    input: { candidateId: string; version: number },
+  ): Promise<TeambitionCandidateView> {
+    if (!this.resolvedConfig || !this.config.enabled) {
+      throw new PanelTeambitionError('TB_OAUTH_DISABLED', 503);
+    }
+    const memhubUserId = await this.requireTeamManager(caller);
+    const record = this.candidateForCaller(caller, memhubUserId, input.candidateId);
+    this.assertCandidateRecordCurrent(record);
+    if (record.version !== input.version) {
+      throw new PanelTeambitionError('TB_CANDIDATE_CHANGED', 409, 'authorization_changed');
+    }
+    if (record.status !== 'cancelled') {
+      record.status = 'cancelled';
+      record.project = null;
+      record.failure = null;
+      record.tokenSet = undefined;
+      record.tbUserId = undefined;
+    }
+    for (const [stateKey, pending] of this.candidatePending) {
+      if (pending.candidateId === record.candidateId) this.candidatePending.delete(stateKey);
+    }
+    return this.candidateView(record);
+  }
+
+  private candidateForCaller(
+    caller: TeambitionCaller,
+    memhubUserId: string,
+    candidateId: string,
+  ): CandidateRecord {
+    const record = this.candidates.get(candidateId);
+    if (!record || record.instanceId !== caller.instanceId) {
+      throw new PanelTeambitionError('TB_CANDIDATE_NOT_FOUND', 404);
+    }
+    if (record.teamId !== caller.teamId || record.memhubUserId !== memhubUserId) {
+      throw new PanelTeambitionError('TB_CANDIDATE_FORBIDDEN', 403);
+    }
+    return record;
+  }
+
+  private isCandidateRecordCurrent(record: CandidateRecord): boolean {
+    const ownerKey = candidateOwnerKey(record.instanceId, record.teamId, record.memhubUserId);
+    return this.candidateOwners.get(ownerKey) === record.candidateId &&
+      (this.candidateVersions.get(ownerKey) ?? 0) === record.version;
+  }
+
+  private assertCandidateRecordCurrent(record: CandidateRecord): void {
+    if (!this.isCandidateRecordCurrent(record)) {
+      throw new PanelTeambitionError('TB_CANDIDATE_CHANGED', 409, 'authorization_changed');
+    }
+  }
+
+  private failCandidateRecord(record: CandidateRecord, failure: TeambitionCandidateFailure): void {
+    record.status = 'failed';
+    record.project = null;
+    record.failure = failure;
+    record.tokenSet = undefined;
+    record.tbUserId = undefined;
+  }
+
+  private currentCandidateRecord(
+    caller: TeambitionCaller,
+    memhubUserId: string,
+  ): CandidateRecord | null {
+    this.pruneCandidateState();
+    const ownerKey = candidateOwnerKey(caller.instanceId, caller.teamId, memhubUserId);
+    const candidateId = this.candidateOwners.get(ownerKey);
+    if (!candidateId) return null;
+    const record = this.candidates.get(candidateId);
+    if (!record || record.instanceId !== caller.instanceId) {
+      this.candidateOwners.delete(ownerKey);
+      return null;
+    }
+    return record;
+  }
+
+  private candidateView(record: CandidateRecord): TeambitionCandidateView {
+    return {
+      candidate_id: record.candidateId,
+      version: record.version,
+      status: record.status,
+      project: record.project,
+      requested_organization_id: record.requestedOrganizationId,
+      created_at: record.createdAt,
+      expires_at: new Date(record.expiresAt).toISOString(),
+      validated_at: record.validatedAt,
+      failure: record.failure,
+    };
+  }
+
+  private removeCandidateForOwner(ownerKey: string): void {
+    const candidateId = this.candidateOwners.get(ownerKey);
+    if (!candidateId) return;
+    this.candidateOwners.delete(ownerKey);
+    this.candidates.delete(candidateId);
+    for (const [stateKey, pending] of this.candidatePending) {
+      if (pending.candidateId === candidateId) this.candidatePending.delete(stateKey);
+    }
+  }
+
+  private pruneCandidateState(): void {
+    const now = this.now();
+    for (const [stateKey, pending] of this.candidatePending) {
+      if (pending.expiresAt <= now) this.candidatePending.delete(stateKey);
+    }
+    for (const [stateKey, state] of this.candidateStateIndex) {
+      if (state.expiresAt <= now) this.candidateStateIndex.delete(stateKey);
+    }
+    for (const [candidateId, record] of this.candidates) {
+      if (record.expiresAt <= now) {
+        this.candidates.delete(candidateId);
+        for (const [ownerKey, ownerId] of this.candidateOwners) {
+          if (ownerId === candidateId) this.candidateOwners.delete(ownerKey);
+        }
+      }
+    }
+    while (this.candidates.size > MAX_PENDING) {
+      const oldest = [...this.candidates.values()]
+        .sort((left, right) => left.expiresAt - right.expiresAt)[0];
+      if (!oldest) break;
+      this.candidates.delete(oldest.candidateId);
+      for (const [ownerKey, ownerId] of this.candidateOwners) {
+        if (ownerId === oldest.candidateId) this.candidateOwners.delete(ownerKey);
+      }
+    }
+    while (this.candidateStateIndex.size > MAX_PENDING) {
+      const oldest = [...this.candidateStateIndex.entries()]
+        .sort((left, right) => left[1].expiresAt - right[1].expiresAt)[0];
+      if (!oldest) break;
+      this.candidateStateIndex.delete(oldest[0]);
+    }
+    while (this.candidatePending.size > MAX_PENDING) {
+      const oldest = [...this.candidatePending.entries()]
+        .sort((left, right) => left[1].expiresAt - right[1].expiresAt)[0];
+      if (!oldest) break;
+      this.candidatePending.delete(oldest[0]);
+    }
+  }
+
+  private isCandidateCurrent(pending: PendingCandidateAuthorization): boolean {
+    const ownerKey = candidateOwnerKey(pending.instanceId, pending.teamId, pending.memhubUserId);
+    return this.candidateOwners.get(ownerKey) === pending.candidateId &&
+      (this.candidateVersions.get(ownerKey) ?? 0) === pending.version;
+  }
+
+  private assertCandidateCurrent(pending: PendingCandidateAuthorization): void {
+    if (!this.isCandidateCurrent(pending)) {
+      throw new PanelTeambitionError('TB_CANDIDATE_CHANGED', 409, 'authorization_changed');
+    }
+  }
+
+  private saveCandidateFailure(
+    pending: PendingCandidateAuthorization,
+    failure: TeambitionCandidateFailure,
+  ): void {
+    const existing = this.candidates.get(pending.candidateId);
+    if (!existing) return;
+    this.candidates.set(pending.candidateId, {
+      ...existing,
+      status: 'failed',
+      project: null,
+      failure,
+      tokenSet: undefined,
+      tbUserId: undefined,
+    });
+  }
+
+  private async readCandidateProject(
+    pending: Pick<
+      PendingCandidateAuthorization,
+      'teamId' | 'memhubUserId' | 'projectId'
+    >,
+    identity: { userId: string; organizationId: string },
+    tokenSet: TokenSet,
+  ): Promise<TeambitionCandidateProject> {
+    if (!this.resolvedConfig) throw requestError('disabled');
+    const transport = new OfficialTeambitionMcpTransport({
+      endpoint: this.resolvedConfig.mcpUrl,
+      accessToken: tokenSet.accessToken,
+      fetch: this.fetchImpl,
+      timeoutMs: this.resolvedConfig.timeoutMs,
+      onAuthorizationRejected: () => undefined,
+    });
+    const factory = await this.getQueryFactory();
+    const query = await factory(
+      {
+        teamId: pending.teamId,
+        memhubUserId: pending.memhubUserId,
+        organizationId: identity.organizationId,
+        projectIds: [pending.projectId],
+      },
+      async () => ({
+        tbUserId: identity.userId,
+        scopes: [...tokenSet.scopes],
+        transport: { call: (tool, args) => transport.call(tool, args) },
+      }),
+    );
+    const raw = await query.getProject(pending.projectId) as {
+      id?: unknown;
+      organizationId?: unknown;
+      name?: unknown;
+      uniqueIdPrefix?: unknown;
+    } | null;
+    if (
+      !raw ||
+      typeof raw !== 'object' ||
+      !validOpaqueValue(raw.id, 200) ||
+      !validOpaqueValue(raw.organizationId, 200) ||
+      typeof raw.name !== 'string' ||
+      !raw.name ||
+      raw.name.length > 1000 ||
+      typeof raw.uniqueIdPrefix !== 'string'
+    ) {
+      throw new PanelTeambitionError('TB_MCP_INVALID_RESPONSE', 502);
+    }
+    return {
+      id: raw.id,
+      organization_id: raw.organizationId,
+      name: raw.name,
+      unique_id_prefix: raw.uniqueIdPrefix,
+    };
+  }
+
+  private memberConnected(scope: PanelTeambitionScope): boolean {
+    const loaded = this.readStoredGrant(scope);
+    return !!loaded && (loaded.secret.expiresAt > this.now() || !!loaded.secret.refreshToken);
+  }
+
   /**
    * True for a team whose configured default project routes every task
    * command to Teambition. Native issue/task writes for such a team are
@@ -339,13 +843,7 @@ export class PanelTeambitionService {
     return { authorization_url: authorizationUrl.toString(), browserToken };
   }
 
-  async callback(input: {
-    state?: string;
-    code?: string;
-    iss?: string;
-    error?: string;
-    browserToken?: string;
-  }): Promise<{ location: string }> {
+  async callback(input: TeambitionCallbackInput): Promise<{ location: string }> {
     let phase:
       | 'configuration'
       | 'request'
@@ -363,24 +861,32 @@ export class PanelTeambitionService {
     try {
       if (!this.resolvedConfig || !this.config.enabled) throw requestError('disabled');
       phase = 'request';
+      const stateKey = validOpaqueValue(input.state, 256)
+        ? hashToken(input.state)
+        : null;
+      if (
+        stateKey &&
+        (this.candidatePending.has(stateKey) || this.candidateStateIndex.has(stateKey))
+      ) {
+        return this.completeCandidateCallback(input, stateKey);
+      }
       if (input.error) throw requestError('authorization_denied');
       if (!validOpaqueValue(input.state, 256) || !validOpaqueValue(input.code, 8192)) {
         throw requestError('invalid_callback');
       }
       phase = 'browser_binding';
-      const stateKey = hashToken(input.state!);
-      const pending = this.pending.get(stateKey);
+      const pending = this.pending.get(stateKey!);
       if (
         !pending ||
         pending.expiresAt <= this.now() ||
         !input.browserToken ||
         !hashesEqual(pending.browserHash, hashToken(input.browserToken))
       ) {
-        this.pending.delete(stateKey);
+        this.pending.delete(stateKey!);
         throw requestError('browser_binding_required');
       }
       // Consume before any network call. A failed exchange requires a fresh start.
-      this.pending.delete(stateKey);
+      this.pending.delete(stateKey!);
       phase = 'issuer';
       if (input.iss !== undefined && input.iss !== this.resolvedConfig.issuer) {
         throw requestError('issuer_mismatch');
@@ -446,6 +952,126 @@ export class PanelTeambitionService {
         ...(scope ? { tokenScope: scope } : {}),
       });
       return { location: `${WORKBENCH_PATH}?teambition=error&reason=${reason}` };
+    }
+  }
+
+  private async completeCandidateCallback(
+    input: TeambitionCallbackInput,
+    stateKey: string,
+  ): Promise<{ location: string }> {
+    let phase:
+      | 'configuration'
+      | 'browser_binding'
+      | 'authorization_changed'
+      | 'issuer'
+      | 'callback_configuration'
+      | 'membership'
+      | 'token_exchange'
+      | 'identity'
+      | 'project'
+      | 'complete' = 'configuration';
+    let pending: PendingCandidateAuthorization | undefined;
+    try {
+      if (!this.resolvedConfig || !this.config.enabled) throw requestError('disabled');
+      phase = 'browser_binding';
+      const found = this.candidatePending.get(stateKey);
+      if (!found) throw requestError('authorization_changed');
+      pending = found;
+      if (input.error) {
+        this.candidatePending.delete(stateKey);
+        throw requestError('authorization_denied');
+      }
+      if (
+        pending.expiresAt <= this.now() ||
+        !input.browserToken ||
+        !hashesEqual(pending.browserHash, hashToken(input.browserToken))
+      ) {
+        this.candidatePending.delete(stateKey);
+        throw requestError('browser_binding_required');
+      }
+      // Consume before any network call. A failed exchange requires a fresh start.
+      this.candidatePending.delete(stateKey);
+      phase = 'authorization_changed';
+      this.assertCandidateCurrent(pending);
+      phase = 'issuer';
+      if (input.iss !== undefined && input.iss !== this.resolvedConfig.issuer) {
+        throw requestError('issuer_mismatch');
+      }
+      phase = 'callback_configuration';
+      if (pending.callbackUrl !== this.resolvedConfig.callbackUrl) {
+        throw requestError('authorization_changed');
+      }
+      phase = 'membership';
+      const caller = {
+        instanceId: pending.instanceId,
+        userKey: pending.userKey,
+        teamId: pending.teamId,
+      };
+      await this.requireTeamManager(caller, pending.memhubUserId);
+      phase = 'token_exchange';
+      const tokenSet = await this.exchangeAuthorizationCode(
+        input.code!,
+        pending,
+        TEAMBITION_READ_SCOPES,
+      );
+      phase = 'identity';
+      const identity = await this.verifyTeambitionUser(
+        tokenSet.accessToken,
+        pending.requestedOrganizationId ?? undefined,
+      );
+      phase = 'project';
+      const project = await this.readCandidateProject(pending, identity, tokenSet);
+      phase = 'authorization_changed';
+      this.assertCandidateCurrent(pending);
+      await this.requireTeamManager(caller, pending.memhubUserId);
+      this.assertCandidateCurrent(pending);
+      if (pending.expiresAt <= this.now()) {
+        throw requestError('authorization_changed');
+      }
+      const record = this.candidates.get(pending.candidateId);
+      if (!record) throw requestError('authorization_changed');
+      const expiresAt = Math.min(this.now() + 3_600_000, tokenSet.expiresAt);
+      this.candidates.set(pending.candidateId, {
+        ...record,
+        status: 'validated',
+        project,
+        expiresAt,
+        validatedAt: new Date(this.now()).toISOString(),
+        failure: null,
+        tokenSet,
+        tbUserId: identity.userId,
+      });
+      phase = 'complete';
+      return {
+        location: `${WORKBENCH_PATH}?teambition=candidate&candidate_id=${encodeURIComponent(pending.candidateId)}&outcome=validated`,
+      };
+    } catch (err) {
+      const failure = candidateFailureFor(err);
+      const rejected = !pending ||
+        (failure.code === 'AUTHORIZATION_CHANGED' && phase !== 'membership');
+      if (!rejected && pending && this.isCandidateCurrent(pending)) {
+        this.saveCandidateFailure(pending, failure);
+      }
+      const diagnostic = err instanceof PanelTeambitionError ? err.diagnostic : undefined;
+      this.logger.warn('Teambition candidate authorization callback failed', {
+        phase,
+        reason: failure.code,
+        ...(diagnostic ? { stage: diagnostic.stage } : {}),
+        ...(diagnostic?.httpStatus !== undefined ? { httpStatus: diagnostic.httpStatus } : {}),
+      });
+      if (rejected) {
+        return {
+          location: `${WORKBENCH_PATH}?teambition=candidate&outcome=rejected&reason=authorization_changed`,
+        };
+      }
+      if (!pending) {
+        return {
+          location: `${WORKBENCH_PATH}?teambition=candidate&outcome=rejected&reason=authorization_changed`,
+        };
+      }
+      return {
+        location: `${WORKBENCH_PATH}?teambition=candidate&candidate_id=${encodeURIComponent(pending.candidateId)}&outcome=failed&reason=${failure.code}`,
+      };
     }
   }
 
@@ -1007,7 +1633,8 @@ export class PanelTeambitionService {
 
   private async exchangeAuthorizationCode(
     code: string,
-    pending: PendingAuthorization,
+    pending: Pick<PendingAuthorization, 'callbackUrl' | 'codeVerifier'>,
+    requestedScopes: readonly string[] = this.requestedScopes(),
   ): Promise<TokenSet> {
     if (!this.resolvedConfig) throw requestError('disabled');
     try {
@@ -1018,12 +1645,13 @@ export class PanelTeambitionService {
         client_id: this.resolvedConfig.clientId,
         code_verifier: pending.codeVerifier,
         resource: this.resolvedConfig.mcpUrl,
+        scope: requestedScopes.join(' '),
       });
       return await this.requestTokens(
         this.resolvedConfig.tokenUrl,
         body,
         this.resolvedConfig,
-        this.requestedScopes(),
+        requestedScopes,
       );
     } catch (err) {
       throw requestError(
@@ -1153,7 +1781,7 @@ export class PanelTeambitionService {
 
   private async verifyTeambitionUser(
     accessToken: string,
-    organizationId: string,
+    organizationId?: string,
   ): Promise<{ userId: string; organizationId: string }> {
     if (!this.resolvedConfig) throw requestError('disabled');
     const transport = new OfficialTeambitionMcpTransport({
@@ -1165,7 +1793,9 @@ export class PanelTeambitionService {
     });
     try {
       const user = readTeambitionUser(await transport.call('teambition.user.me', {}));
-      if (user.organizationId !== organizationId) throw requestError('organization_mismatch');
+      if (organizationId !== undefined && user.organizationId !== organizationId) {
+        throw requestError('organization_mismatch');
+      }
       return user;
     } catch (err) {
       const diagnostic = err instanceof PanelTeambitionError ? err.diagnostic : undefined;
@@ -1246,6 +1876,13 @@ export class PanelTeambitionService {
   }
 
   private async authenticateTeamMember(caller: TeambitionCaller, expectedUserId?: string): Promise<string> {
+    return (await this.authenticateTeamMemberRecord(caller, expectedUserId)).userId;
+  }
+
+  private async authenticateTeamMemberRecord(
+    caller: TeambitionCaller,
+    expectedUserId?: string,
+  ): Promise<{ userId: string; role: string }> {
     if (!caller.userKey) throw new PanelTeambitionError('INVALID_USER_KEY', 401);
     const entryContext = this.callContext(caller);
     const verified = await this.metaKernel.invoke('auth/verify', { user_key: caller.userKey }, entryContext);
@@ -1278,7 +1915,49 @@ export class PanelTeambitionService {
     ) {
       throw new PanelTeambitionError('NOT_TEAM_MEMBER', 403);
     }
-    return userId;
+    return {
+      userId,
+      role: typeof member.role === 'string' ? member.role : 'member',
+    };
+  }
+
+  /** Re-reads the live team and membership so a stale role cannot authorize a candidate. */
+  private async readTeamManagement(
+    caller: TeambitionCaller,
+    memhubUserId: string,
+  ): Promise<{ canManage: boolean; role: 'owner' | 'admin' | 'member' }> {
+    const entryContext = this.callContext(caller);
+    const teamResult = await this.metaKernel.invoke(
+      'team/get',
+      { team_id: caller.teamId },
+      entryContext,
+    );
+    const team = teamResult.code === 0 && teamResult.data && typeof teamResult.data === 'object'
+      ? teamResult.data as Record<string, unknown>
+      : null;
+    if (
+      !team ||
+      team.team_id !== caller.teamId ||
+      team.status !== 'active' ||
+      typeof team.owner_user_id !== 'string'
+    ) {
+      throw new PanelTeambitionError('TB_MANAGEMENT_FORBIDDEN', 403);
+    }
+    const membership = await this.authenticateTeamMemberRecord(caller, memhubUserId);
+    if (team.owner_user_id === memhubUserId) {
+      return { canManage: true, role: 'owner' };
+    }
+    const canManage = membership.role === 'admin';
+    return { canManage, role: canManage ? 'admin' : 'member' };
+  }
+
+  private async requireTeamManager(caller: TeambitionCaller, expectedUserId?: string): Promise<string> {
+    const memhubUserId = await this.authenticateTeamMember(caller, expectedUserId);
+    const management = await this.readTeamManagement(caller, memhubUserId);
+    if (!management.canManage) {
+      throw new PanelTeambitionError('TB_MANAGEMENT_FORBIDDEN', 403);
+    }
+    return memhubUserId;
   }
 
   private callContext(caller: TeambitionCaller): MetaCallContext {
@@ -1437,7 +2116,6 @@ function resolveConfig(config: PanelTeambitionConfig): ResolvedTeambitionConfig 
   const revocationUrl = validateUrl(config.revocationUrl, false);
   const mcpUrl = validateUrl(config.mcpUrl, false);
   const callbackUrl = validateUrl(config.callbackUrl, true);
-  if (!config.teamScopes.length) throw new Error('Teambition team scopes are missing');
   const teamScopes = new Map<string, PanelTeambitionTeamScope>();
   for (const scope of config.teamScopes) {
     if (
@@ -1469,6 +2147,73 @@ function resolveConfig(config: PanelTeambitionConfig): ResolvedTeambitionConfig 
   };
 }
 
+function candidateOwnerKey(instanceId: string, teamId: string, memhubUserId: string): string {
+  return `${instanceId}\n${teamId}\n${memhubUserId}`;
+}
+
+/**
+ * Accept an opaque project id or an HTTPS project link. Names, query strings
+ * and task links are deliberately ignored; Teambition's project.query result
+ * is the only source of the displayed project identity.
+ */
+function parseCandidateProject(input: string): {
+  projectId: string;
+  organizationId?: string;
+} {
+  if (typeof input !== 'string') {
+    throw new PanelTeambitionError('INVALID_PROJECT', 400);
+  }
+  const value = input.trim();
+  if (!value || value.length > 2048 || /[\s\u0000-\u001f\u007f]/.test(value)) {
+    throw new PanelTeambitionError('INVALID_PROJECT', 400);
+  }
+  if (!/^[A-Za-z][A-Za-z\d+.-]*:\/\//.test(value)) {
+    if (!isCandidateProjectId(value)) {
+      throw new PanelTeambitionError('INVALID_PROJECT', 400);
+    }
+    return { projectId: value };
+  }
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new PanelTeambitionError('INVALID_PROJECT', 400);
+  }
+  if (url.protocol !== 'https:' || url.username || url.password || url.hash) {
+    throw new PanelTeambitionError('INVALID_PROJECT', 400);
+  }
+  const projectMatch = url.pathname.match(/(?:^|\/)project\/([^/]+)\/?$/);
+  if (!projectMatch) {
+    throw new PanelTeambitionError('INVALID_PROJECT', 400);
+  }
+  let projectId: string;
+  try {
+    projectId = decodeURIComponent(projectMatch[1]!);
+  } catch {
+    throw new PanelTeambitionError('INVALID_PROJECT', 400);
+  }
+  if (!isCandidateProjectId(projectId)) {
+    throw new PanelTeambitionError('INVALID_PROJECT', 400);
+  }
+  const organizationMatch = url.pathname.match(/\/(?:organization|org)\/([^/]+)\/project\//);
+  let organizationId: string | undefined;
+  if (organizationMatch) {
+    try {
+      organizationId = decodeURIComponent(organizationMatch[1]!);
+    } catch {
+      throw new PanelTeambitionError('INVALID_PROJECT', 400);
+    }
+    if (!validOpaqueValue(organizationId, 200)) {
+      throw new PanelTeambitionError('INVALID_PROJECT', 400);
+    }
+  }
+  return { projectId, ...(organizationId ? { organizationId } : {}) };
+}
+
+function isCandidateProjectId(value: string): boolean {
+  return /^[A-Za-z0-9][A-Za-z0-9_-]{0,199}$/.test(value);
+}
+
 function validateUrl(value: string, allowLoopbackHttp: boolean): URL {
   const url = new URL(value);
   const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
@@ -1490,6 +2235,67 @@ function normalizeIssuer(raw: string, url: URL): string {
 
 function requestError(reason: string, diagnostic?: TeambitionDiagnostic): PanelTeambitionError {
   return new PanelTeambitionError('TB_OAUTH_FAILED', 400, reason, null, diagnostic);
+}
+
+function candidateFailureFor(err: unknown): TeambitionCandidateFailure {
+  const normalized = normalizeTeambitionError(err);
+  if (normalized instanceof PanelTeambitionError) {
+    if (normalized.callbackReason === 'authorization_denied') {
+      return { code: 'AUTHORIZATION_DENIED', message: '配置人取消了 Teambition 授权' };
+    }
+    if (normalized.callbackReason === 'browser_binding_required') {
+      return { code: 'AUTHORIZATION_CHANGED', message: '授权页面已过期或与当前浏览器不匹配' };
+    }
+    if (normalized.callbackReason === 'authorization_changed') {
+      return { code: 'AUTHORIZATION_CHANGED', message: '候选项目已变更，请重新发起验证' };
+    }
+    if (normalized.callbackReason === 'organization_mismatch') {
+      return { code: 'ORGANIZATION_MISMATCH', message: 'Teambition 账号或项目组织与预期不一致' };
+    }
+    if (normalized.callbackReason === 'identity_rejected') {
+      return { code: 'ACCOUNT_INVALID', message: 'Teambition 账号无效或无权访问目标组织' };
+    }
+    if (normalized.callbackReason === 'identity_unavailable') {
+      return { code: 'IDENTITY_UNAVAILABLE', message: '暂时无法验证 Teambition 账号或项目' };
+    }
+    if (
+      normalized.callbackReason === 'issuer_mismatch' ||
+      normalized.callbackReason === 'scope_changed' ||
+      normalized.callbackReason === 'invalid_callback' ||
+      normalized.callbackReason === 'disabled'
+    ) {
+      return { code: 'AUTHORIZATION_CHANGED', message: '授权配置或范围已变化，请重新发起验证' };
+    }
+    switch (normalized.code) {
+      case 'TB_CANDIDATE_CHANGED':
+        return { code: 'AUTHORIZATION_CHANGED', message: '候选项目已变更，请重新发起验证' };
+      case 'TB_ORG_MISMATCH':
+        return { code: 'ORGANIZATION_MISMATCH', message: 'Teambition 账号或项目组织与预期不一致' };
+      case 'TB_PROJECT_NOT_FOUND':
+        return { code: 'PROJECT_NOT_FOUND', message: '未找到指定的 Teambition 项目' };
+      case 'TB_PROJECT_AMBIGUOUS':
+        return { code: 'PROJECT_AMBIGUOUS', message: 'Teambition 返回了多个同名项目，无法确认目标' };
+      case 'TB_PROJECT_MISMATCH':
+        return { code: 'PROJECT_MISMATCH', message: 'Teambition 返回的项目 ID 或组织不匹配' };
+      case 'TB_PROJECT_UNAVAILABLE':
+        return { code: 'PROJECT_UNAVAILABLE', message: '项目已归档或暂停' };
+      case 'TB_PROJECT_NOT_AUTHORIZED':
+      case 'TB_AUTH_REQUIRED':
+      case 'TB_AUTH_REJECTED':
+        return { code: 'PROJECT_ACCESS_DENIED', message: '当前账号无权访问该 Teambition 项目' };
+      case 'TB_USER_INVALID':
+      case 'TB_USER_DISABLED':
+      case 'TB_USER_MISMATCH':
+      case 'TB_MANAGEMENT_FORBIDDEN':
+      case 'NOT_TEAM_MEMBER':
+        return { code: 'ACCOUNT_INVALID', message: '账号无效，或团队管理权限已失效' };
+      case 'TB_UPSTREAM_UNAVAILABLE':
+        return { code: 'IDENTITY_UNAVAILABLE', message: '暂时无法验证 Teambition 账号或项目' };
+      default:
+        break;
+    }
+  }
+  return { code: 'REQUEST_FAILED', message: '候选项目验证未完成，请稍后重试' };
 }
 
 function invalidTokenResponse(httpStatus: number): PanelTeambitionError {
