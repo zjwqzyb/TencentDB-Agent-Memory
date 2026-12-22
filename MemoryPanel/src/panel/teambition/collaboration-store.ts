@@ -1,6 +1,19 @@
-import { randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import {
+  chmodSync,
+  closeSync,
+  existsSync,
+  fstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { dirname } from 'node:path';
+import { hostname } from 'node:os';
 import type {
   TeambitionAcceptanceRecord,
   TeambitionAttachmentRecord,
@@ -13,7 +26,11 @@ import type {
 import type { TeambitionBindingRecord } from './binding-store.js';
 
 const TASK_ID = /^task-tb-[0-9a-f]{32}$/;
+const CLAIM_SCOPE_KEY = /^tb-claim-[0-9a-f]{32}$/;
 const SHA256 = /^[0-9a-f]{64}$/;
+const CLAIM_LOCK_STALE_MS = 30_000;
+const CLAIM_LOCK_TIMEOUT_MS = 10_000;
+const CLAIM_LOCK_POLL_MS = 10;
 const STAGES = new Set(['backlog', 'todo', 'in_progress', 'in_review', 'done', 'cancelled']);
 const KINDS = new Set(['spec', 'enhancement', 'bug']);
 const TRIAGES = new Set([
@@ -38,6 +55,38 @@ interface CollaborationFile {
   localDescriptions: TeambitionLocalDescription[];
 }
 
+/** The store could not serialize two claim writers within its wait budget. */
+export class TeambitionClaimLockError extends Error {
+  constructor() {
+    super('Teambition claim lock busy');
+    this.name = 'TeambitionClaimLockError';
+  }
+}
+
+/**
+ * Claim identity for one Teambition task. Team is deliberately excluded:
+ * every team linked to the same instance, organization and project competes
+ * for the same claim, while its internal task_id and work item stay separate.
+ */
+export function teambitionClaimScopeKey(identity: {
+  instanceId: string;
+  organizationId: string;
+  projectId: string;
+  externalId: string;
+}): string {
+  return `tb-claim-${createHash('sha256')
+    .update(
+      JSON.stringify([
+        identity.instanceId,
+        identity.organizationId,
+        identity.projectId,
+        identity.externalId,
+      ]),
+    )
+    .digest('hex')
+    .slice(0, 32)}`;
+}
+
 /**
  * Memhub-side collaboration records for Teambition tasks.
  *
@@ -46,9 +95,10 @@ interface CollaborationFile {
  * receipts deliberately exclude titles, bodies, comments, evidence and request
  * payloads; they keep identifiers, a digest and an outcome only.
  *
- * Single-process and single-host, like the grant and binding stores. Every
- * mutation replaces the file atomically after validating the full record set,
- * so a damaged file fails closed and is never overwritten.
+ * Single-host, like the grant and binding stores. Every mutation replaces the
+ * file atomically after validating the full record set, so a damaged file
+ * fails closed and is never overwritten. Claim transitions additionally take
+ * an interprocess lock and reload the file before changing local state.
  */
 export class FileTeambitionCollaborationStore {
   private workItems = new Map<string, TeambitionWorkItemRecord>();
@@ -58,9 +108,22 @@ export class FileTeambitionCollaborationStore {
   private sessions = new Map<string, TeambitionSessionRecord>();
   private attachments = new Map<string, TeambitionAttachmentRecord[]>();
   private localDescriptions = new Map<string, TeambitionLocalDescription>();
+  private fileState = 'missing';
 
   constructor(private readonly filePath: string) {
-    this.load();
+    this.reload();
+  }
+
+  /** Reloads when another Panel process replaced the shared file. */
+  refresh(): void {
+    let state: string;
+    try {
+      const stats = statSync(this.filePath, { bigint: true });
+      state = `${stats.ino}:${stats.size}:${stats.mtimeNs}`;
+    } catch {
+      state = 'missing';
+    }
+    if (state !== this.fileState) this.reload();
   }
 
   getWorkItem(taskId: string): TeambitionWorkItemRecord | null {
@@ -86,6 +149,114 @@ export class FileTeambitionCollaborationStore {
     if (claims.length) next.set(taskId, claims.map((claim) => ({ ...claim })));
     else next.delete(taskId);
     this.commit({ claims: next });
+  }
+
+  listClaims(): TeambitionClaimRecord[] {
+    return [...this.claims.values()].flat().map((claim) => ({ ...claim }));
+  }
+
+  /** Claims the work item and the claim history in one durable replacement. */
+  saveClaimWithWorkItem(
+    taskId: string,
+    claims: TeambitionClaimRecord[],
+    workItem: TeambitionWorkItemRecord,
+  ): void {
+    if (!claims.every((claim) => isClaim(claim) && claim.taskId === taskId)) {
+      throw new Error('invalid Teambition claim');
+    }
+    if (!isWorkItem(workItem) || workItem.taskId !== taskId) {
+      throw new Error('invalid Teambition work item');
+    }
+    const nextClaims = new Map(this.claims);
+    if (claims.length) nextClaims.set(taskId, claims.map((claim) => ({ ...claim })));
+    else nextClaims.delete(taskId);
+    const nextWorkItems = new Map(this.workItems);
+    nextWorkItems.set(workItem.taskId, workItem);
+    this.commit({ claims: nextClaims, workItems: nextWorkItems });
+  }
+
+  /** Acceptance, the final claim state and the work item succeed together. */
+  saveCompletion(
+    taskId: string,
+    acceptances: TeambitionAcceptanceRecord[],
+    claims: TeambitionClaimRecord[],
+    workItem: TeambitionWorkItemRecord,
+  ): void {
+    if (!acceptances.every((record) => isAcceptance(record) && record.taskId === taskId)) {
+      throw new Error('invalid Teambition acceptance');
+    }
+    if (!claims.every((claim) => isClaim(claim) && claim.taskId === taskId)) {
+      throw new Error('invalid Teambition claim');
+    }
+    if (!isWorkItem(workItem) || workItem.taskId !== taskId) {
+      throw new Error('invalid Teambition work item');
+    }
+    const nextAcceptances = new Map(this.acceptances);
+    if (acceptances.length) {
+      nextAcceptances.set(taskId, acceptances.map((record) => ({ ...record })));
+    } else nextAcceptances.delete(taskId);
+    const nextClaims = new Map(this.claims);
+    if (claims.length) nextClaims.set(taskId, claims.map((claim) => ({ ...claim })));
+    else nextClaims.delete(taskId);
+    const nextWorkItems = new Map(this.workItems);
+    nextWorkItems.set(workItem.taskId, workItem);
+    this.commit({
+      acceptances: nextAcceptances,
+      claims: nextClaims,
+      workItems: nextWorkItems,
+    });
+  }
+
+  /**
+   * Serializes claim transitions between Panel processes that share this
+   * store. The callback must only perform local reads and writes; Teambition
+   * calls stay outside the lock. The store is reloaded after the lock is won.
+   */
+  async withClaimLock<T>(scopeKey: string, update: () => T | Promise<T>): Promise<T> {
+    if (!CLAIM_SCOPE_KEY.test(scopeKey)) throw new Error('invalid Teambition claim scope');
+    const lockDirectory = `${this.filePath}.claim-locks`;
+    const lockPath = `${lockDirectory}/${scopeKey}.lock`;
+    mkdirSync(lockDirectory, { recursive: true, mode: 0o700 });
+    const startedAt = Date.now();
+    while (true) {
+      try {
+        mkdirSync(lockPath, { mode: 0o700 });
+        break;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+        if (this.claimLockIsStale(lockPath)) {
+          rmSync(lockPath, { recursive: true, force: true });
+          continue;
+        }
+        if (Date.now() - startedAt >= CLAIM_LOCK_TIMEOUT_MS) {
+          throw new TeambitionClaimLockError();
+        }
+        await new Promise((resolve) => setTimeout(resolve, CLAIM_LOCK_POLL_MS));
+      }
+    }
+    try {
+      writeFileSync(
+        `${lockPath}/owner.json`,
+        JSON.stringify({
+          pid: process.pid,
+          host: hostname(),
+          createdAt: new Date().toISOString(),
+        }),
+        { encoding: 'utf8', mode: 0o600 },
+      );
+      this.reload();
+      return await update();
+    } finally {
+      // Renaming removes the visible lock path atomically; deleting the
+      // retained directory afterwards cannot expose an empty lock directory.
+      const releasedPath = `${lockDirectory}/${scopeKey}.${process.pid}.${randomUUID()}.released`;
+      try {
+        renameSync(lockPath, releasedPath);
+        rmSync(releasedPath, { recursive: true, force: true });
+      } catch {
+        // A stale-lock recovery may already have removed the path.
+      }
+    }
   }
 
   getAcceptances(taskId: string): TeambitionAcceptanceRecord[] {
@@ -184,6 +355,33 @@ export class FileTeambitionCollaborationStore {
     };
   }
 
+  private claimLockIsStale(lockPath: string): boolean {
+    const now = Date.now();
+    try {
+      const owner = JSON.parse(readFileSync(`${lockPath}/owner.json`, 'utf8')) as {
+        pid?: unknown;
+        host?: unknown;
+        createdAt?: unknown;
+      };
+      if (owner.host === hostname() && Number.isInteger(owner.pid)) {
+        try {
+          process.kill(owner.pid as number, 0);
+          return false;
+        } catch (error) {
+          return (error as NodeJS.ErrnoException).code === 'ESRCH';
+        }
+      }
+      const createdAt = typeof owner.createdAt === 'string' ? Date.parse(owner.createdAt) : Number.NaN;
+      return Number.isFinite(createdAt) && now - createdAt > CLAIM_LOCK_STALE_MS;
+    } catch {
+      try {
+        return now - statSync(lockPath).mtimeMs > CLAIM_LOCK_STALE_MS;
+      } catch {
+        return false;
+      }
+    }
+  }
+
   private commit(change: {
     workItems?: Map<string, TeambitionWorkItemRecord>;
     claims?: Map<string, TeambitionClaimRecord[]>;
@@ -228,13 +426,29 @@ export class FileTeambitionCollaborationStore {
     this.localDescriptions = localDescriptions;
   }
 
-  private load(): void {
-    if (!existsSync(this.filePath)) return;
+  private reload(): void {
+    this.workItems.clear();
+    this.claims.clear();
+    this.acceptances.clear();
+    this.operations.clear();
+    this.sessions.clear();
+    this.attachments.clear();
+    this.localDescriptions.clear();
+    if (!existsSync(this.filePath)) {
+      this.fileState = 'missing';
+      return;
+    }
     let parsed: CollaborationFile;
+    let nextState: string;
+    const descriptor = openSync(this.filePath, 'r');
     try {
-      parsed = JSON.parse(readFileSync(this.filePath, 'utf8')) as CollaborationFile;
+      const stats = fstatSync(descriptor, { bigint: true });
+      nextState = `${stats.ino}:${stats.size}:${stats.mtimeNs}`;
+      parsed = JSON.parse(readFileSync(descriptor, 'utf8')) as CollaborationFile;
     } catch {
       throw new Error(`invalid Teambition collaboration store: ${this.filePath}`);
+    } finally {
+      closeSync(descriptor);
     }
     validateFile(parsed);
     for (const record of parsed.workItems) this.workItems.set(record.taskId, { ...record });
@@ -260,6 +474,7 @@ export class FileTeambitionCollaborationStore {
     for (const record of parsed.localDescriptions) {
       this.localDescriptions.set(record.taskId, { ...record });
     }
+    this.fileState = nextState;
   }
 }
 
@@ -352,6 +567,7 @@ function isClaim(value: unknown): value is TeambitionClaimRecord {
     isId(claim.teamId) &&
     isId(claim.agentId) &&
     isId(claim.userId) &&
+    (claim.scopeKey === undefined || CLAIM_SCOPE_KEY.test(claim.scopeKey)) &&
     ['claimed', 'released', 'accepted'].includes(String(claim.state)) &&
     isTime(claim.claimedAt) &&
     isTime(claim.updatedAt)

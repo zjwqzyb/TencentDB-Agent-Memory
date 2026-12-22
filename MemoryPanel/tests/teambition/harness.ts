@@ -152,7 +152,16 @@ export interface HarnessServer {
 
 export interface HarnessOptions {
   enabled?: boolean;
+  /** Service instance used by this harness. Defaults to instance-a. */
+  instanceId?: string;
+  /** Memhub team used by this harness. Defaults to team-a. */
+  teamId?: string;
   scopes?: PanelTeambitionTeamScope[];
+  /**
+   * Share only the Teambition binding and collaboration stores. Grants,
+   * attachments and other Panel state stay in the harness's own directory.
+   */
+  sharedStoreDirectory?: string;
   /** Tasks visible to both simulated TB accounts, e.g. one task bound by two members. */
   sharedTasks?: TbTaskFixture[];
   /** Enable the simulated write path. Production defaults to false. */
@@ -343,6 +352,8 @@ export interface TeambitionHarness {
 
 export function createTeambitionHarness(options: HarnessOptions = {}): TeambitionHarness {
   const directory = mkdtempSync(join(tmpdir(), 'panel-teambition-'));
+  const instanceId = options.instanceId ?? INSTANCE;
+  const teamId = options.teamId ?? TEAM;
   const clock = { now: 1_700_000_000_000 };
   const tokenState = {
     expiresIn: 3600,
@@ -377,8 +388,8 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
   }
   const projects = new Map<string, TbProjectFixture>();
   const agents = new Map<string, TbAgentFixture>([
-    ['agent-a', { agent_id: 'agent-a', team_id: TEAM, owner_user_id: 'usr-a', status: 'active', name: 'Agent A' }],
-    ['agent-b', { agent_id: 'agent-b', team_id: TEAM, owner_user_id: 'usr-b', status: 'active', name: 'Agent B' }],
+    ['agent-a', { agent_id: 'agent-a', team_id: teamId, owner_user_id: 'usr-a', status: 'active', name: 'Agent A' }],
+    ['agent-b', { agent_id: 'agent-b', team_id: teamId, owner_user_id: 'usr-b', status: 'active', name: 'Agent B' }],
   ]);
   const localTasks: Record<string, unknown>[] = [];
   const metaCalls: MetaCall[] = [];
@@ -474,7 +485,7 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
   }
 
   const instanceRegistry = new InstanceRegistry([{
-    instance_id: INSTANCE,
+    instance_id: instanceId,
     name: 'Test',
     gateway_endpoint: 'https://kernel.example',
     api_key: 'test-kernel-key',
@@ -1199,6 +1210,12 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
     taskUrlTemplate: options.taskUrlTemplate ?? '',
     publicBaseUrl: options.publicBaseUrl ?? '',
     migrationPath: options.migrationPath ?? '',
+    ...(options.sharedStoreDirectory
+      ? {
+          bindingStorePath: join(options.sharedStoreDirectory, 'bindings.json'),
+          collaborationStorePath: join(options.sharedStoreDirectory, 'collaboration.json'),
+        }
+      : {}),
   };
   let config = teambitionConfig(
     directory,
@@ -1273,7 +1290,7 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
   function headers(user: HarnessUser) {
     return {
       'Content-Type': 'application/json',
-      'X-Tdai-Service-Id': INSTANCE,
+      'X-Tdai-Service-Id': instanceId,
       'X-Tdai-User-Key': profiles[user].user_key,
     };
   }
@@ -1402,7 +1419,7 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
       if (server) void closeServer();
       app = buildApp();
     },
-    async start(user, teamId = TEAM) {
+    async start(user, teamId = options.teamId ?? TEAM) {
       const response = await app.request(`${API_PREFIX}/teambition/start`, {
         method: 'POST',
         headers: headers(user),
@@ -1434,7 +1451,7 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
       const response = await app.request(`${API_PREFIX}/teambition/${path}`, {
         method: 'POST',
         headers: headers(user),
-        body: JSON.stringify({ team_id: TEAM, ...body }),
+        body: JSON.stringify({ team_id: teamId, ...body }),
       });
       return { response, body: await response.json() as { data?: Record<string, unknown>; code?: number; message?: string } };
     },
@@ -1488,10 +1505,10 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
         name: 'Teambition harness',
         team_name: 'Team A',
         base_url: server!.baseUrl,
-        service_id: INSTANCE,
+        service_id: instanceId,
         user_id: profile.user_id,
         user_key: profile.user_key,
-        team_id: TEAM,
+        team_id: teamId,
         agent_id: profile.agent_id,
       }, null, 2));
     }
@@ -1499,8 +1516,8 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
       version: 1,
       base_url: server!.baseUrl,
       config_dir: configDir,
-      instance_id: INSTANCE,
-      team_id: TEAM,
+      instance_id: instanceId,
+      team_id: teamId,
       organization_id: ORG,
       project_id: PROJECT,
       api_prefix: API_PREFIX,

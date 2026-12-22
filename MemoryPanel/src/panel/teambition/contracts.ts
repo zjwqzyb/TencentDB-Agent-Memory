@@ -460,6 +460,11 @@ export interface TeambitionClaimRecord {
   teamId: string;
   agentId: string;
   userId: string;
+  /**
+   * Identity shared by every team that points at the same Teambition task.
+   * Absent on records written before cross-team claims were introduced.
+   */
+  scopeKey?: string;
   state: 'claimed' | 'released' | 'accepted';
   claimedAt: string;
   updatedAt: string;

@@ -7,7 +7,11 @@ import {
   listAttachments,
   saveAttachment,
 } from '../http/task-attachment-store.js';
-import { FileTeambitionCollaborationStore } from './collaboration-store.js';
+import {
+  FileTeambitionCollaborationStore,
+  TeambitionClaimLockError,
+  teambitionClaimScopeKey,
+} from './collaboration-store.js';
 import { commentAttachmentUrl } from './attachment-download.js';
 import { displayCommentText, stripMemhubMarker } from './comment-text.js';
 import {
@@ -218,6 +222,7 @@ export class PanelTeambitionCollaborationService {
     const access = await this.access(caller);
     await access.assertAgentOwned(request.agentId);
     if (request.projectId) access.projectAllowed(request.projectId);
+    this.store.refresh();
     switch (request.operation) {
       case 'list':
         return this.listIssues(access, request);
@@ -291,8 +296,21 @@ export class PanelTeambitionCollaborationService {
     });
   }
 
+  private targetBindingRecord(
+    access: TeambitionAuthorizedAccess,
+    request: TeambitionIssueRequest,
+  ): TeambitionBindingRecord | null {
+    const taskId = this.targetTaskId(access, request);
+    if (taskId) return access.binding(taskId);
+    if (!request.projectId || !request.externalId) return null;
+    return this.virtualRecord(access, request.projectId, request.externalId, null);
+  }
+
   private lockKey(access: TeambitionAuthorizedAccess, request: TeambitionIssueRequest): string {
-    return this.targetTaskId(access, request) ?? request.externalId ?? '';
+    const record = this.targetBindingRecord(access, request);
+    return record
+      ? this.claimScopeKey(record)
+      : this.targetTaskId(access, request) ?? request.externalId ?? '';
   }
 
   /**
@@ -300,14 +318,19 @@ export class PanelTeambitionCollaborationService {
    * other write on an existing task must name the revision it read, and a task
    * without a work item counts as revision 0.
    */
-  private assertRevision(request: TeambitionIssueRequest, taskId: string | undefined): void {
+  private assertRevision(
+    request: TeambitionIssueRequest,
+    taskId: string | undefined,
+    record: TeambitionBindingRecord | null,
+  ): void {
     if (request.operation === 'create') return;
     const workItem = taskId ? this.store.getWorkItem(taskId) : null;
     const current = workItem?.revision ?? 0;
     // A lost concurrent claim is reported as "already claimed" by the winner,
     // which is the actionable outcome, before its own revision conflict.
-    if (request.operation === 'claim' && taskId) {
-      this.assertNoForeignClaim(taskId, request.agentId);
+    if (request.operation === 'claim') {
+      if (record) this.assertNoForeignClaim(record, request.agentId);
+      else if (taskId) this.assertNoForeignClaimById(taskId, request.agentId);
     }
     if (request.expectedRevision === undefined) {
       if (request.operation === 'prepare' && !workItem) return;
@@ -347,6 +370,7 @@ export class PanelTeambitionCollaborationService {
         (item) => item.userId === userId && item.agentId === input.agentId,
       ) ?? null;
     if (!link) throw new PanelTeambitionError('TB_AGENT_NOT_BOUND', 403);
+    this.store.refresh();
     const view = await this.buildView({
       access: null,
       caller,
@@ -463,7 +487,7 @@ export class PanelTeambitionCollaborationService {
     });
     const detail = await access.readTask(target.record.externalId);
     access.assertGrantUnchanged();
-    this.assertNoForeignClaim(target.record.taskId, request.agentId);
+    this.assertNoForeignClaim(target.record, request.agentId);
     const issue = request.issue!;
     const existing = this.store.getWorkItem(target.record.taskId);
     const now = new Date(this.now()).toISOString();
@@ -517,8 +541,55 @@ export class PanelTeambitionCollaborationService {
     });
   }
 
+  private claimScopeKey(record: TeambitionBindingRecord): string {
+    return teambitionClaimScopeKey({
+      instanceId: record.instanceId,
+      organizationId: record.organizationId,
+      projectId: record.projectId,
+      externalId: record.externalId,
+    });
+  }
+
+  /** Every claim for the same TB task, including records owned by another team. */
+  private effectiveClaims(record: TeambitionBindingRecord): TeambitionClaimRecord[] {
+    const scopeKey = this.claimScopeKey(record);
+    return this.store
+      .listClaims()
+      .filter((claim) => {
+        if (claim.scopeKey) return claim.scopeKey === scopeKey;
+        // Records written before scopeKey existed are classified through
+        // their team-scoped binding identity.
+        const binding = this.bindingStore.get(claim.taskId);
+        return binding ? this.claimScopeKey(binding) === scopeKey : false;
+      })
+      .sort((left, right) => left.claimedAt.localeCompare(right.claimedAt));
+  }
+
+  private activeClaimFor(
+    record: TeambitionBindingRecord,
+    agentId?: string,
+  ): TeambitionClaimRecord | null {
+    return (
+      this.effectiveClaims(record).find(
+        (claim) =>
+          claim.state === 'claimed' &&
+          (agentId === undefined ||
+            (claim.agentId === agentId && claim.teamId === record.teamId)),
+      ) ?? null
+    );
+  }
+
   /** Only the active claimant may change the work item of a claimed task. */
-  private assertNoForeignClaim(taskId: string, agentId: string): void {
+  private assertNoForeignClaim(record: TeambitionBindingRecord, agentId: string): void {
+    const active = this.activeClaimFor(record);
+    if (active && (active.agentId !== agentId || active.teamId !== record.teamId)) {
+      throw new PanelTeambitionError('TB_ALREADY_CLAIMED', 409, 'request_failed', {
+        agent_id: active.agentId,
+      });
+    }
+  }
+
+  private assertNoForeignClaimById(taskId: string, agentId: string): void {
     const active = this.store
       .getClaims(taskId)
       .find((claim) => claim.state === 'claimed');
@@ -1103,10 +1174,10 @@ export class PanelTeambitionCollaborationService {
     });
     const detail = await access.readTask(target.record.externalId);
     access.assertGrantUnchanged();
-    const claims = this.store.getClaims(target.record.taskId);
-    const active = claims.find((claim) => claim.state === 'claimed') ?? null;
+    const scopeKey = this.claimScopeKey(target.record);
+    const active = this.activeClaimFor(target.record);
     if (active) {
-      if (active.agentId === request.agentId) {
+      if (active.agentId === request.agentId && active.teamId === target.record.teamId) {
         return this.buildView({
           access,
           caller: access.caller,
@@ -1151,23 +1222,61 @@ export class PanelTeambitionCollaborationService {
           now,
         });
     const link = this.linkFor(record, access, request.agentId, true);
-    const claim: TeambitionClaimRecord = {
-      taskId: target.record.taskId,
-      teamId: target.record.teamId,
-      agentId: request.agentId,
-      userId: access.memhubUserId,
-      state: 'claimed',
-      claimedAt: now,
-      updatedAt: now,
-    };
-    this.store.saveClaims(target.record.taskId, [...claims, claim]);
-    if (workItem) {
-      this.store.saveWorkItem({
-        ...workItem,
-        assigneeAgentId: request.agentId,
-        revision: workItem.revision + 1,
-        updatedAt: now,
+    try {
+      await this.store.withClaimLock(scopeKey, () => {
+        access.assertGrantUnchanged();
+        const currentActive = this.activeClaimFor(target.record);
+        if (currentActive) {
+          if (currentActive.agentId === request.agentId && currentActive.teamId === target.record.teamId) {
+            return;
+          }
+          throw new PanelTeambitionError('TB_ALREADY_CLAIMED', 409, 'request_failed', {
+            agent_id: currentActive.agentId,
+          });
+        }
+        const currentWorkItem = this.store.getWorkItem(target.record.taskId);
+        if (!currentWorkItem) {
+          throw new PanelTeambitionError('TB_NOT_READY', 409, 'request_failed', {
+            reasons: ['work_item_missing'],
+          });
+        }
+        if (currentWorkItem.revision !== request.expectedRevision) {
+          throw new PanelTeambitionError('TB_REVISION_CONFLICT', 409, 'request_failed', {
+            current_revision: currentWorkItem.revision,
+            expected_revision: request.expectedRevision,
+          });
+        }
+        if (currentWorkItem.assigneeAgentId !== null) {
+          throw new PanelTeambitionError('TB_ALREADY_CLAIMED', 409, 'request_failed', {
+            agent_id: currentWorkItem.assigneeAgentId,
+          });
+        }
+        const claim: TeambitionClaimRecord = {
+          taskId: target.record.taskId,
+          teamId: target.record.teamId,
+          agentId: request.agentId,
+          userId: access.memhubUserId,
+          scopeKey,
+          state: 'claimed',
+          claimedAt: now,
+          updatedAt: now,
+        };
+        this.store.saveClaimWithWorkItem(
+          target.record.taskId,
+          [...this.store.getClaims(target.record.taskId), claim],
+          {
+            ...currentWorkItem,
+            assigneeAgentId: request.agentId,
+            revision: currentWorkItem.revision + 1,
+            updatedAt: now,
+          },
+        );
       });
+    } catch (error) {
+      if (error instanceof TeambitionClaimLockError) {
+        throw new PanelTeambitionError('TB_CLAIM_LOCK_BUSY', 503);
+      }
+      throw error;
     }
     access.assertGrantUnchanged();
     return this.buildView({
@@ -1193,23 +1302,49 @@ export class PanelTeambitionCollaborationService {
     // Access is proven by the live read before the local claim changes.
     const detail = await access.readTask(target.record.externalId);
     access.assertGrantUnchanged();
-    const claims = this.store.getClaims(target.record.taskId);
-    const index = claims.findIndex(
-      (claim) => claim.state === 'claimed' && claim.agentId === request.agentId,
-    );
-    if (index < 0) throw new PanelTeambitionError('TB_NOT_CLAIMED', 409);
+    if (!this.activeClaimFor(target.record, request.agentId)) {
+      throw new PanelTeambitionError('TB_NOT_CLAIMED', 409);
+    }
     const now = new Date(this.now()).toISOString();
-    const current = claims[index]!;
-    claims[index] = { ...current, state: 'released', updatedAt: now };
-    this.store.saveClaims(target.record.taskId, claims);
-    const workItem = this.store.getWorkItem(target.record.taskId);
-    if (workItem && workItem.assigneeAgentId === request.agentId) {
-      this.store.saveWorkItem({
-        ...workItem,
-        assigneeAgentId: null,
-        revision: workItem.revision + 1,
-        updatedAt: now,
+    try {
+      await this.store.withClaimLock(this.claimScopeKey(target.record), () => {
+        access.assertGrantUnchanged();
+        const currentActive = this.activeClaimFor(target.record, request.agentId);
+        if (!currentActive) throw new PanelTeambitionError('TB_NOT_CLAIMED', 409);
+        const workItem = this.store.getWorkItem(target.record.taskId);
+        if (!workItem || workItem.revision !== request.expectedRevision) {
+          throw new PanelTeambitionError('TB_REVISION_CONFLICT', 409, 'request_failed', {
+            current_revision: workItem?.revision ?? 0,
+            expected_revision: request.expectedRevision,
+          });
+        }
+        const claims = this.store.getClaims(target.record.taskId);
+        const index = claims.findIndex(
+          (claim) =>
+            claim.state === 'claimed' &&
+            claim.agentId === request.agentId &&
+            claim.teamId === target.record.teamId,
+        );
+        if (index < 0) throw new PanelTeambitionError('TB_NOT_CLAIMED', 409);
+        claims[index] = { ...claims[index]!, state: 'released', updatedAt: now };
+        this.store.saveClaimWithWorkItem(
+          target.record.taskId,
+          claims,
+          workItem.assigneeAgentId === request.agentId
+            ? {
+                ...workItem,
+                assigneeAgentId: null,
+                revision: workItem.revision + 1,
+                updatedAt: now,
+              }
+            : workItem,
+        );
       });
+    } catch (error) {
+      if (error instanceof TeambitionClaimLockError) {
+        throw new PanelTeambitionError('TB_CLAIM_LOCK_BUSY', 503);
+      }
+      throw error;
     }
     access.assertGrantUnchanged();
     return this.buildView({
@@ -1238,9 +1373,12 @@ export class PanelTeambitionCollaborationService {
     if (!workItem || !workItem.acceptance.length) {
       throw new PanelTeambitionError('TB_ACCEPTANCE_MISSING', 409);
     }
-    const claims = this.store.getClaims(target.record.taskId);
+    const claims = this.effectiveClaims(target.record);
     const claimIndex = claims.findIndex(
-      (claim) => claim.state === 'claimed' && claim.agentId === request.agentId,
+      (claim) =>
+        claim.state === 'claimed' &&
+        claim.agentId === request.agentId &&
+        claim.teamId === target.record.teamId,
     );
     if (claimIndex < 0) throw new PanelTeambitionError('TB_NOT_CLAIMED', 409);
     const supplied = request.issue!.acceptance!;
@@ -1371,24 +1509,63 @@ export class PanelTeambitionCollaborationService {
       remoteUpdated: detail.updated ?? target.link?.updated ?? '',
       writeback,
     };
-    this.store.saveAcceptances(target.record.taskId, [
-      ...this.store
-        .getAcceptances(target.record.taskId)
-        .filter((item) => item.requestId !== request.requestId),
-      acceptance,
-    ]);
-    const currentClaim = claims[claimIndex]!;
-    claims[claimIndex] = { ...currentClaim, state: 'accepted', updatedAt: now };
-    this.store.saveClaims(target.record.taskId, claims);
-    this.store.saveWorkItem({
-      ...workItem,
-      // Local execution state only. The Teambition business status is not
-      // closed by an Agent acceptance.
-      stage: 'done',
-      acceptance: completedItems,
-      revision: workItem.revision + 1,
-      updatedAt: now,
-    });
+    try {
+      await this.store.withClaimLock(this.claimScopeKey(target.record), () => {
+        access.assertGrantUnchanged();
+        const currentClaims = this.effectiveClaims(target.record);
+        const currentClaim = currentClaims.find(
+          (claim) =>
+            claim.state === 'claimed' &&
+            claim.agentId === request.agentId &&
+            claim.teamId === target.record.teamId,
+        );
+        if (!currentClaim) throw new PanelTeambitionError('TB_NOT_CLAIMED', 409);
+        const currentWorkItem = this.store.getWorkItem(target.record.taskId);
+        if (!currentWorkItem || currentWorkItem.revision !== workItem.revision) {
+          throw new PanelTeambitionError('TB_REVISION_CONFLICT', 409, 'request_failed', {
+            current_revision: currentWorkItem?.revision ?? 0,
+            expected_revision: workItem.revision,
+          });
+        }
+        const ownClaims = this.store.getClaims(target.record.taskId);
+        const ownClaimIndex = ownClaims.findIndex(
+          (claim) =>
+            claim.state === 'claimed' &&
+            claim.agentId === request.agentId &&
+            claim.teamId === target.record.teamId,
+        );
+        if (ownClaimIndex < 0) throw new PanelTeambitionError('TB_NOT_CLAIMED', 409);
+        ownClaims[ownClaimIndex] = {
+          ...ownClaims[ownClaimIndex]!,
+          state: 'accepted',
+          updatedAt: now,
+        };
+        this.store.saveCompletion(
+          target.record.taskId,
+          [
+            ...this.store
+              .getAcceptances(target.record.taskId)
+              .filter((item) => item.requestId !== request.requestId),
+            acceptance,
+          ],
+          ownClaims,
+          {
+            ...currentWorkItem,
+            // Local execution state only. The Teambition business status is
+            // not closed by an Agent acceptance.
+            stage: 'done',
+            acceptance: completedItems,
+            revision: currentWorkItem.revision + 1,
+            updatedAt: now,
+          },
+        );
+      });
+    } catch (error) {
+      if (error instanceof TeambitionClaimLockError) {
+        throw new PanelTeambitionError('TB_CLAIM_LOCK_BUSY', 503);
+      }
+      throw error;
+    }
     receipt.taskId = target.record.taskId;
     receipt.resultRef = {
       taskId: target.record.taskId,
@@ -1475,7 +1652,11 @@ export class PanelTeambitionCollaborationService {
       );
     }
     const targetTaskId = this.targetTaskId(access, request);
-    this.assertRevision(request, targetTaskId);
+    this.assertRevision(
+      request,
+      targetTaskId,
+      this.targetBindingRecord(access, request),
+    );
     const now = new Date(this.now()).toISOString();
     const receipt: TeambitionOperationReceipt = {
       key,
@@ -1906,9 +2087,9 @@ export class PanelTeambitionCollaborationService {
     if (request.operation === 'prepare') {
       confirmed = this.store.getWorkItem(taskId) !== null;
     } else if (request.operation === 'claim') {
-      confirmed = this.activeClaim(taskId, request.agentId) !== null;
+      confirmed = this.activeClaim(record, request.agentId) !== null;
     } else if (request.operation === 'release') {
-      confirmed = this.activeClaim(taskId, request.agentId) === null;
+      confirmed = this.activeClaim(record, request.agentId) === null;
     } else if (request.operation === 'dependency') {
       const expected = receipt.intent?.dependsOn ?? [];
       const edges = await readTeambitionDependencyEdges(access.callReadTool, [record.externalId]);
@@ -1942,12 +2123,11 @@ export class PanelTeambitionCollaborationService {
     });
   }
 
-  private activeClaim(taskId: string, agentId: string): TeambitionClaimRecord | null {
-    return (
-      this.store
-        .getClaims(taskId)
-        .find((claim) => claim.state === 'claimed' && claim.agentId === agentId) ?? null
-    );
+  private activeClaim(
+    record: TeambitionBindingRecord,
+    agentId: string,
+  ): TeambitionClaimRecord | null {
+    return this.activeClaimFor(record, agentId);
   }
 
   /**
@@ -2286,7 +2466,7 @@ export class PanelTeambitionCollaborationService {
     // Nothing built from a live read is returned after the grant changed.
     input.access?.assertGrantUnchanged();
     const workItem = this.store.getWorkItem(input.record.taskId);
-    const claims = this.store.getClaims(input.record.taskId);
+    const claims = this.effectiveClaims(input.record);
     const activeClaim = claims.find((claim) => claim.state === 'claimed') ?? null;
     const acceptances = this.store.getAcceptances(input.record.taskId);
     const ownAcceptance =
