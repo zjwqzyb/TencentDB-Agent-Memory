@@ -232,9 +232,20 @@ export default function TeambitionConnection({
   }
 
   const defaultProjectId = status?.default_project_id?.trim() || '';
+  const legacyNativeTaskSource =
+    status?.configured === true && status.default_project_id === undefined;
+  const invalidTaskSource =
+    status !== null &&
+    ((status.default_project_id !== undefined && !defaultProjectId) ||
+      (!status.configured && status.default_project_id !== undefined));
   const writeReauthorizationRequired =
     status?.connected === true && status.write_reauthorization_required === true;
-  if (!status?.configured && !defaultProjectId && status !== null && !error && !callbackResult) {
+  if (
+    status?.configured === false &&
+    status.default_project_id === undefined &&
+    !error &&
+    !callbackResult
+  ) {
     return null;
   }
 
@@ -266,7 +277,7 @@ export default function TeambitionConnection({
           disabled={pending !== null}
           onClick={() => {
             setCallbackResult(null);
-            void loadStatus(true);
+            void loadStatus(false);
           }}
           title={w('刷新状态', 'Refresh status')}
           aria-label={w('刷新 Teambition 连接状态', 'Refresh Teambition connection status')}
@@ -347,13 +358,37 @@ export default function TeambitionConnection({
           )}
         </div>
       )}
-      {status?.connected && pending !== 'disconnect' && showTaskBrowser && (
-        <TeambitionTaskBrowser
-          teamId={teamId}
-          agents={agents}
-          defaultProjectId={defaultProjectId || undefined}
-        />
+      {legacyNativeTaskSource && !error && (
+        <div className="_memory-workbench-teambition-error">
+          <Alert type="info">
+            {w(
+              '当前旧部署仍使用原生任务。你也可以连接 Teambition，并显式选择有权访问的项目。',
+              'This legacy deployment still uses native tasks. You can also connect to Teambition and explicitly select a project you can access.',
+            )}
+          </Alert>
+        </div>
       )}
+      {invalidTaskSource && !error && (
+        <div className="_memory-workbench-teambition-error">
+          <Alert type="error">
+            {w(
+              '团队任务来源配置无效。本页面已暂停原生任务和 TB 任务操作，请联系管理员修复配置后刷新。',
+              'The team task source is invalid. Native and Teambition task actions are paused on this page. Ask an administrator to fix the configuration, then refresh.',
+            )}
+          </Alert>
+        </div>
+      )}
+      {status?.configured &&
+        status.connected &&
+        (defaultProjectId || legacyNativeTaskSource) &&
+        pending !== 'disconnect' &&
+        showTaskBrowser && (
+          <TeambitionTaskBrowser
+            teamId={teamId}
+            agents={agents}
+            defaultProjectId={defaultProjectId || undefined}
+          />
+        )}
     </section>
   );
 }

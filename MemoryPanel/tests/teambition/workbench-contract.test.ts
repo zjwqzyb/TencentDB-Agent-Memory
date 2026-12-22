@@ -49,7 +49,7 @@ function usePanelFetch(harness: TeambitionHarness): Array<Record<string, unknown
 }
 
 describe('Teambition workbench frontend contract', () => {
-  it('hides native tasks only for teams migrated to a default Teambition project', () => {
+  it('keeps native tasks for unconfigured teams and legacy teams without a default project', () => {
     expect(
       shouldShowNativeTaskWorkbench({
         configured: true,
@@ -70,9 +70,45 @@ describe('Teambition workbench frontend contract', () => {
         connected: true,
         default_project_id: '   ',
       }),
-    ).toBe(true);
+    ).toBe(false);
     expect(shouldShowNativeTaskWorkbench({ configured: true, connected: true })).toBe(true);
+    expect(shouldShowNativeTaskWorkbench({ configured: true, connected: false })).toBe(true);
+    expect(shouldShowNativeTaskWorkbench({ configured: false, connected: false })).toBe(true);
+    expect(
+      shouldShowNativeTaskWorkbench({
+        configured: false,
+        connected: false,
+        default_project_id: PROJECT,
+      }),
+    ).toBe(false);
     expect(shouldShowNativeTaskWorkbench(null)).toBe(false);
+  });
+
+  it('rejects inconsistent or blank task source status fields', async () => {
+    localStorage.setItem(
+      'tdai-panel.session',
+      JSON.stringify({ instanceId: 'instance-a', userKey: 'key-a' }),
+    );
+    const invalidStatuses = [
+      { configured: true, connected: false, default_project_id: '   ' },
+      { configured: false, connected: false, default_project_id: PROJECT },
+      { configured: false, connected: true },
+    ];
+    vi.stubGlobal('fetch', async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as { team_id?: string };
+      expect(body.team_id).toBe(TEAM);
+      const status = invalidStatuses.shift();
+      return new Response(JSON.stringify({ code: 0, message: 'ok', data: status }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+
+    for (let index = 0; index < 3; index += 1) {
+      await expect(teambitionConnectionApi.status(TEAM)).rejects.toThrow(
+        'Invalid Teambition',
+      );
+    }
   });
 
   it('accepts only valid internal IDs and credential-free HTTPS source links', () => {

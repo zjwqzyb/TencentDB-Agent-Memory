@@ -610,8 +610,14 @@ function parseStatus(value: unknown): TeambitionStatus {
   if (typeof status?.configured !== 'boolean' || typeof status?.connected !== 'boolean') {
     throw new Error('Invalid Teambition status response');
   }
-  if (status.default_project_id !== undefined && typeof status.default_project_id !== 'string') {
+  if (
+    status.default_project_id !== undefined &&
+    (typeof status.default_project_id !== 'string' || !status.default_project_id.trim())
+  ) {
     throw new Error('Invalid Teambition response field: default_project_id');
+  }
+  if (!status.configured && (status.connected || status.default_project_id !== undefined)) {
+    throw new Error('Invalid Teambition status scope');
   }
   if (
     status.write_reauthorization_required !== undefined &&

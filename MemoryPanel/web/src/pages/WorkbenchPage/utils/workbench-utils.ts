@@ -8,7 +8,17 @@ import type { TeambitionStatus } from '../components/teambition-connection-api';
 export type WorkbenchTab = 'board' | 'logs';
 
 export function shouldShowNativeTaskWorkbench(status: TeambitionStatus | null): boolean {
-  return status !== null && !status.default_project_id?.trim();
+  if (
+    status === null ||
+    typeof status.configured !== 'boolean' ||
+    typeof status.connected !== 'boolean' ||
+    status.default_project_id !== undefined
+  ) {
+    return false;
+  }
+  // Legacy deployments may expose Teambition as an explicit additional source
+  // while keeping native tasks as the team default.
+  return true;
 }
 
 export function errMsg(e: unknown): string {
