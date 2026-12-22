@@ -38,6 +38,8 @@ class TaskSelectionTests(unittest.TestCase):
         self.addCleanup(self.api_patch.stop)
 
     def api(self, path, body):
+        if path == "teambition/status":
+            return {"configured": False, "connected": False}
         if path == "meta/team/get":
             return {"status": "active"}
         if path == "meta/team-member/get":
