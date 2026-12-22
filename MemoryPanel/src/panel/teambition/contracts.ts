@@ -260,6 +260,47 @@ export interface TeambitionManagementStatus
   management_source: TeambitionManagementSource;
   default_project_id: string | null;
   candidate: TeambitionCandidateView | null;
+  configuration_revision?: number;
+  project?: TeambitionCandidateProject | null;
+}
+
+export interface TeambitionNativeActivationTask {
+  task_id: string;
+  title: string;
+  stage: string;
+  assignee_agent_id: string | null;
+  session_ids: string[];
+}
+
+export interface TeambitionActivationPreview {
+  configuration_revision: number;
+  management_source: TeambitionManagementSource;
+  project: TeambitionCandidateProject;
+  default_project_id: string;
+  status_map: Record<string, string>;
+  native_tasks: {
+    total: number;
+    claimed: TeambitionNativeActivationTask[];
+    unclaimed_bound: TeambitionNativeActivationTask[];
+    participation_associations: number;
+  };
+  sessions: {
+    total: number;
+    items: Array<{
+      task_id: string;
+      agent_id: string;
+      user_id: string;
+      session_id: string;
+    }>;
+  };
+  impact: {
+    native_task_entry: 'hidden';
+    native_task_writes: 'rejected';
+    default_project_id: string;
+    allowed_project_ids: string[];
+    history: 'preserved';
+    member_authorization: 'each_member_separately';
+  };
 }
 
 export interface TeambitionBindInput {

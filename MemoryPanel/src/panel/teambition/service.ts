@@ -26,6 +26,7 @@ import {
   type TeambitionCandidateView,
   type TeambitionCandidateProject,
   type TeambitionCandidateFailure,
+  type TeambitionActivationPreview,
   type TeambitionContextInput,
   type TeambitionConnectionView,
   type TeambitionDiagnostic,
@@ -65,6 +66,10 @@ import {
 } from './official-mcp.js';
 import { loadCreateUserTbQueryService } from './query-loader.js';
 import { PanelTeambitionCollaborationService } from './collaboration-service.js';
+import {
+  FileTeambitionTeamConfigurationStore,
+  type TeambitionConfigurationAuditRecord,
+} from './team-configuration-store.js';
 import { FileTeambitionStatusDefaultsStore } from './status-defaults-store.js';
 import {
   PanelTeambitionStatusDefaultsService,
@@ -164,6 +169,7 @@ type PanelTeambitionScope = TeambitionQueryScope & {
   instanceId: string;
   /** Set for an integrated team; every task operation stays inside this project. */
   defaultProjectId?: string;
+  statusMap?: Record<string, string>;
 };
 
 export interface PanelTeambitionDependencies {
@@ -202,6 +208,7 @@ export class PanelTeambitionService {
   private bindingStoreInstance: TeambitionBindingStore | undefined;
   private statusDefaultsStoreInstance: FileTeambitionStatusDefaultsStore | undefined;
   private migrationStoreInstance: TeambitionMigrationStore | undefined;
+  private configurationStoreInstance: FileTeambitionTeamConfigurationStore | undefined;
   private readonly resolvedConfig: ResolvedTeambitionConfig | null;
   private readonly pending = new Map<string, PendingAuthorization>();
   private readonly candidatePending = new Map<string, PendingCandidateAuthorization>();
@@ -265,6 +272,14 @@ export class PanelTeambitionService {
     this.bindingStoreInstance ??= this.bindingStoreOverride
       ?? new FileTeambitionBindingStore(this.config.bindingStorePath);
     return this.bindingStoreInstance;
+  }
+
+  private get configurationStore(): FileTeambitionTeamConfigurationStore {
+    this.configurationStoreInstance ??= new FileTeambitionTeamConfigurationStore(
+      this.config.configurationStorePath ??
+        `${this.config.bindingStorePath.replace(/\.json$/, '')}.team-configuration.json`,
+    );
+    return this.configurationStoreInstance;
   }
 
   /**
