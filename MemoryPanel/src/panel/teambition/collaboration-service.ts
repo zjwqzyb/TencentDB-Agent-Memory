@@ -18,6 +18,7 @@ import {
   availableStatusIds,
   describeStatusShape,
   resolveStatusTarget,
+  statusCandidates,
   type TeambitionStatusMapping,
   type TeambitionStatusTarget,
 } from './status-target.js';
@@ -624,7 +625,8 @@ export class PanelTeambitionCollaborationService {
     receipt.marker = marker;
     // Resolve the status before anything is sent. An unmapped stage must
     // refuse the whole create instead of leaving a task without its status.
-    const statusTarget = this.statusTarget(access, request, request.projectId!);
+    const statusResolution = await this.statusTarget(access, request, request.projectId!);
+    const statusTarget = statusResolution.target;
     const statusId = statusTarget?.statusId;
     receipt.intent = {
       contentSha256: sha256(request.title ?? ''),
@@ -826,10 +828,23 @@ export class PanelTeambitionCollaborationService {
         : undefined;
     // Resolve before the first write so an unmapped stage cannot leave a
     // half-applied update behind.
-    const statusTarget = this.statusTarget(access, request, target.record.projectId);
+    const statusResolution = await this.statusTarget(
+      access,
+      request,
+      target.record.projectId,
+      target.record.externalId,
+    );
+    const statusTarget = statusResolution.target;
     const statusId = statusTarget?.statusId;
     const localStage = statusTarget?.stage ?? request.issue?.stage;
-    if (statusTarget) await this.assertStatusAvailable(access, target.record.externalId, statusTarget);
+    if (statusTarget) {
+      await this.assertStatusAvailable(
+        access,
+        target.record.externalId,
+        statusTarget,
+        statusResolution.availableStatusIds,
+      );
+    }
     receipt.intent = {
       contentSha256: request.title === undefined ? undefined : sha256(request.title),
       noteSha256: note === undefined ? undefined : sha256(note),
@@ -3002,20 +3017,66 @@ export class PanelTeambitionCollaborationService {
   /**
    * The TB status one create/update may write. Explicit targets are checked
    * against the project mapping; otherwise the team default and then the only
-   * candidate decide. Mapping order never picks a status.
+   * candidate decide. An existing task with several mapped candidates narrows
+   * them through the operator's currently available statuses. Mapping order
+   * never picks a status.
    */
-  private statusTarget(
+  private async statusTarget(
     access: TeambitionAuthorizedAccess,
     request: TeambitionIssueRequest,
     projectId: string,
-  ): TeambitionStatusTarget | null {
+    externalId?: string,
+  ): Promise<{
+    target: TeambitionStatusTarget | null;
+    availableStatusIds?: string[];
+  }> {
     const stage = request.issue?.stage;
-    return resolveStatusTarget({
-      mapping: this.statusMapping(access.caller.teamId),
+    const mapping = this.statusMapping(access.caller.teamId);
+    const explicitStatusId = request.issue?.status_id;
+    const teamDefaultStatusId = this.teamDefaultStatusId(access, projectId, stage);
+    const candidates = stage ? statusCandidates(mapping, stage) : [];
+    let availableStatusIds: string[] | undefined;
+    if (
+      externalId !== undefined &&
+      explicitStatusId === undefined &&
+      stage !== undefined &&
+      candidates.length > 1 &&
+      !(teamDefaultStatusId && candidates.includes(teamDefaultStatusId))
+    ) {
+      availableStatusIds = await this.readAvailableStatusIds(access, externalId, stage);
+    }
+    const target = resolveStatusTarget({
+      mapping,
       stage,
-      explicitStatusId: request.issue?.status_id,
-      teamDefaultStatusId: this.teamDefaultStatusId(access, projectId, stage),
+      explicitStatusId,
+      teamDefaultStatusId,
+      ...(availableStatusIds === undefined ? {} : { availableStatusIds }),
     });
+    return {
+      target,
+      ...(availableStatusIds === undefined ? {} : { availableStatusIds }),
+    };
+  }
+
+  /** Reads the choices one operator may currently move this task into. */
+  private async readAvailableStatusIds(
+    access: TeambitionAuthorizedAccess,
+    externalId: string,
+    stage: TeambitionIssueStage,
+  ): Promise<string[]> {
+    let payload: Record<string, unknown>;
+    try {
+      payload = unwrapTeambitionToolResult(
+        await access.callReadTool('teambition.task.tfs-available', { taskId: externalId }),
+      );
+    } catch {
+      access.assertGrantUnchanged();
+      throw statusChoicesUnverified(stage);
+    }
+    const available = availableStatusIds(payload);
+    if (!available) throw statusChoicesUnverified(stage, describeStatusShape(payload));
+    access.assertGrantUnchanged();
+    return available.options;
   }
 
   /** The team's default for this stage, when it was chosen for the same project. */
@@ -3040,7 +3101,19 @@ export class PanelTeambitionCollaborationService {
     access: TeambitionAuthorizedAccess,
     externalId: string,
     target: TeambitionStatusTarget,
+    availableStatusOptions?: string[],
   ): Promise<void> {
+    if (availableStatusOptions) {
+      if (!availableStatusOptions.includes(target.statusId)) {
+        throw new PanelTeambitionError('TB_STATUS_TARGET_UNAVAILABLE', 409, 'request_failed', {
+          stage: target.stage,
+          status_id: target.statusId,
+          candidates: availableStatusOptions,
+        });
+      }
+      access.assertGrantUnchanged();
+      return;
+    }
     let payload: Record<string, unknown>;
     try {
       payload = unwrapTeambitionToolResult(
@@ -4131,6 +4204,16 @@ function statusTargetUnverified(
   return new PanelTeambitionError('TB_STATUS_TARGET_UNVERIFIED', 409, 'request_failed', {
     stage: target.stage,
     status_id: target.statusId,
+    ...(shape ? { shape } : { reason: 'available_statuses_unreadable' }),
+  });
+}
+
+function statusChoicesUnverified(
+  stage: TeambitionIssueStage,
+  shape?: Record<string, unknown>,
+): PanelTeambitionError {
+  return new PanelTeambitionError('TB_STATUS_TARGET_UNVERIFIED', 409, 'request_failed', {
+    stage,
     ...(shape ? { shape } : { reason: 'available_statuses_unreadable' }),
   });
 }
