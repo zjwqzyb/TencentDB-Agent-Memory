@@ -102,6 +102,30 @@ class TeambitionIndeterminate(RuntimeError):
     definite_rejection = False
 
 
+def assert_external_binding_source(binding):
+    """Refuse to continue an external binding after the team's source changed."""
+    if not external_task(binding):
+        return
+    source = team_task_source(binding["team_id"])
+    if not source["configured"]:
+        raise TeambitionRejected(
+            "TB_TASK_SOURCE_CHANGED: this team now uses native tasks. The old "
+            "Teambition binding is history only; reset or select a task from the "
+            "current source before continuing. Nothing was read or written."
+        )
+    project = source["project"]
+    external = binding.get("external") if isinstance(binding.get("external"), dict) else {}
+    if project is not None and external.get("project_id") != project:
+        raise TeambitionRejected(
+            "TB_CROSS_PROJECT: the bound task belongs to Teambition project "
+            + str(external.get("project_id"))
+            + ", but this team is now bound to project "
+            + project
+            + ". The old binding was not read. Reset or select a task from the "
+            "current source."
+        )
+
+
 def require_team_project(team_id, project_id, subject="task"):
     """A Teambition team works inside its configured project; other projects are rejected."""
     configured = team_teambition_project(team_id)
@@ -615,25 +639,9 @@ def validate(b, task=None, session_id=None, verify_task=True):
         if not b.get("task_id") or task.get("task_id") != b["task_id"]:
             raise RuntimeError("Resolved task does not match the binding; nothing was saved")
     elif b.get("task_id") and verify_task:
-        source = team_task_source(b["team_id"])
-        project = source["project"]
+        project = team_teambition_project(b["team_id"])
         if external_task(b):
-            if not source["configured"]:
-                raise TeambitionRejected(
-                    "TB_TASK_SOURCE_CHANGED: this team now uses native tasks. The old "
-                    "Teambition binding is history only; reset or select a task from the "
-                    "current source before continuing. Nothing was read or written."
-                )
-            external = b.get("external") if isinstance(b.get("external"), dict) else {}
-            if project is not None and external.get("project_id") != project:
-                raise TeambitionRejected(
-                    "TB_CROSS_PROJECT: the bound task belongs to Teambition project "
-                    + str(external.get("project_id"))
-                    + ", but this team is now bound to project "
-                    + project
-                    + ". The old binding was not read. Reset or select a task from the "
-                    "current source."
-                )
+            assert_external_binding_source(b)
             task = teambition_context(
                 b["team_id"], b["agent_id"], b["task_id"], session_id=session_id
             )
@@ -1479,6 +1487,8 @@ def _run(r):
 
         operation = r.get("operation")
         raw = raw_binding(sid)
+        if operation not in ("list", "create"):
+            assert_external_binding_source(raw)
         team_project = team_teambition_project(raw["team_id"])
         routed = teambition_target(r, raw, team_project)
         if operation != "get":
@@ -1489,7 +1499,10 @@ def _run(r):
         # commands never depend on the bound task's live state.
         verify_task = routed and operation not in ("list", "get", "trace")
     else:
-        verify_task = True
+        # Asset reads and Skill operations do not use the task source. They keep
+        # the persisted binding for team/Agent scope without making Panel's
+        # Teambition status an availability dependency.
+        verify_task = False
     b, _team, _agent, task = resolve(sid, verify_task=verify_task)
     if action == "task":
         bound_task = (

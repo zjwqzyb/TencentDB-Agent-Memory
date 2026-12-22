@@ -80,7 +80,7 @@ def instruction():
         "issue 内未提交的字段不变，但数组整体替换；更改 acceptance/labels/blocked_by 前读取保留现有值。"
         "父子关系和依赖用 parent_id/blocked_by 原生字段，triage 与 stage 分开。status=running/completed 仅兼容映射到 in_progress/done；"
         "不得为了完成任务虚构 evidence、把未验收项标为完成、移除阻塞或自动关闭父任务。不要回退旧 meta/task/update。\n"
-        "团队是否接入 Teambition 由本地项目配置 teambition_project_id 决定，Hook 会说明当前团队的状态；它只对该配置所属团队生效，其他团队保持本地任务逻辑。"
+        "团队是否接入 Teambition 由 Panel teambition/status 的有效配置决定：configured=true 且 default_project_id 非空时，所有任务命令使用该唯一默认项目；configured=true 但没有默认项目时保留原生任务和显式 TB 入口，configured=false 时使用原生任务。任务命令及任务选择、上下文、召回注入和归档路由都会重新读取状态，不需要手填项目 ID 或重启；纯本地 reset、资产确认、团队选择和无关资产操作不依赖该状态。旧本地 teambition_project_id 只做冲突校验，与 Panel 当前默认项目不一致时返回 TB_CLIENT_CONFIG_CONFLICT 并停止；status 不可用、配置损坏或授权失败时不回退原生任务。"
         "已接入 TB 的团队：所有 mem:*task* 命令自动走 TB，未传 teambition.project_id 时使用团队默认项目，不会查询或回落到本地任务；"
         "用户给出 TB 原始任务 ID 时，select_agent_task 传 teambition={external_id} 或 task_id=该 ID，适配器先经 Panel 实时读取任务再绑定，无需网页手动关联；mem:get-task 传 task_id=原始 ID 同样可读。"
         "绑定只建立关联，不是领取，用户未要求开始执行时不要 prepare/claim；"

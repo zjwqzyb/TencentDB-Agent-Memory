@@ -51,6 +51,7 @@ class TeambitionFakeMixin:
         self.tb_status = {"configured": True, "connected": False}
         self.tb_status_teams = {}
         self.tb_status_responses = []
+        self.tb_status_error = None
         self.tb_configured = True
         self.tb_revoked = False
         self.tb_repeat_token = False
@@ -110,6 +111,8 @@ class TeambitionFakeMixin:
         if path.startswith("teambition/"):
             if path == "teambition/status":
                 self.status_calls.append(dict(body))
+                if self.tb_status_error is not None:
+                    raise self.tb_status_error
                 if self.tb_status_responses:
                     return dict(self.tb_status_responses.pop(0))
                 return dict(

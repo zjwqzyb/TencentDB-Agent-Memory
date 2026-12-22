@@ -595,6 +595,116 @@ class TeambitionTeamTests(TeambitionFakeMixin, unittest.TestCase):
         self.assertEqual(self.issue_calls("list")[-1]["teambition"], {"project_id": "proj-b"})
         self.assertEqual(len(self.status_calls), 1)
 
+    def test_unconfigured_team_keeps_native_tasks(self):
+        self.tb_status = {"configured": False, "connected": False}
+        self.local_tasks = [
+            {"task_id": "task-local", "agents": [{"agent_id": "agent"}]}
+        ]
+
+        result = self.call("choices")
+
+        self.assertEqual(result["task_source"], "native")
+        self.assertEqual(result["tasks"]["items"], self.local_tasks)
+        self.assertEqual(self.tb_routes(), [])
+
+    def test_local_session_operations_work_while_panel_status_is_unavailable(self):
+        self.tb_status_error = FakePanelError(503)
+        self.status_calls.clear()
+
+        self.call("confirm_assets", confirmed=True)
+        self.call("select_team", team_id="team")
+        self.call("reset")
+
+        self.assertEqual(self.status_calls, [])
+
+    def test_unrelated_asset_read_does_not_require_panel_status(self):
+        self.select_stage()
+        self.call("select_agent_task", agent_id="agent", defer_task=True)
+        self.tb_status_error = FakePanelError(503)
+        self.status_calls.clear()
+
+        result = rt.run(
+            {"action": "search", "session_id": "tb-test", "query": "asset lookup"}
+        )
+
+        self.assertIn("L0", result)
+        self.assertEqual(self.status_calls, [])
+
+    def test_client_override_conflict_blocks_before_any_task_route(self):
+        self.tb_status = {
+            "configured": True,
+            "connected": True,
+            "default_project_id": "proj-b",
+        }
+        rt.C["teambition_project_id"] = PROJECT
+        self.tb_calls.clear()
+        self.status_calls.clear()
+
+        with self.assertRaisesRegex(ValueError, "TB_CLIENT_CONFIG_CONFLICT"):
+            self.call("choices")
+
+        self.assertEqual(self.tb_routes(), [])
+        self.assertEqual(self.native_routes(), [])
+
+    def test_status_failure_and_malformed_status_block_without_fallback(self):
+        self.tb_status_error = FakePanelError(503)
+        with self.assertRaisesRegex(RuntimeError, "task source is unavailable"):
+            self.call("choices")
+        self.assertEqual(self.tb_routes(), [])
+        self.assertEqual(self.native_routes(), [])
+
+        self.tb_status_error = None
+        self.tb_status = {"configured": "yes", "connected": True}
+        with self.assertRaisesRegex(RuntimeError, "task source is invalid"):
+            self.call("choices")
+        self.assertEqual(self.tb_routes(), [])
+        self.assertEqual(self.native_routes(), [])
+
+    def test_disassociation_rejects_the_old_binding_without_fallback(self):
+        self.bind_tb()
+        self.tb_status = {"configured": False, "connected": False}
+        self.tb_calls.clear()
+        self.status_calls.clear()
+
+        with self.assertRaisesRegex(ValueError, "TB_TASK_SOURCE_CHANGED"):
+            rt.run({"action": "context", "session_id": "tb-test"})
+
+        self.assertEqual(self.tb_routes(), [])
+        self.assertEqual(self.native_routes(), [])
+
+    def test_disassociation_blocks_get_and_trace_on_the_old_binding(self):
+        self.bind_tb()
+        self.tb_status = {"configured": False, "connected": False}
+        self.tb_calls.clear()
+        self.status_calls.clear()
+
+        for operation in ("get", "trace"):
+            with self.subTest(operation=operation):
+                self.tb_calls.clear()
+                with self.assertRaisesRegex(ValueError, "TB_TASK_SOURCE_CHANGED"):
+                    rt.run(
+                        {
+                            "action": "task",
+                            "operation": operation,
+                            "session_id": "tb-test",
+                        }
+                    )
+                self.assertEqual(self.tb_routes(), [])
+        self.assertEqual(self.native_routes(), [])
+
+    def test_disassociation_restores_the_native_list_for_the_old_session(self):
+        self.bind_tb()
+        self.local_tasks = [
+            {"task_id": "task-native", "agents": [{"agent_id": "agent"}]}
+        ]
+        self.tb_status = {"configured": False, "connected": False}
+        self.tb_calls.clear()
+
+        listing = rt.run({"action": "task", "operation": "list", "session_id": "tb-test"})
+
+        self.assertEqual(listing["items"], self.local_tasks)
+        self.assertEqual(self.tb_routes(), [])
+
     # A binding that predates the team's Teambition configuration
     def test_pre_integration_binding_resolves_on_every_read(self):
         self.bind_native_before_team_integration()
