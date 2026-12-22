@@ -240,12 +240,13 @@ describe("Teambition snapshot isolation", () => {
     ).rejects.toMatchObject({ code: "task_source_not_found" });
   });
 
-  it("only lists the four verified read-only tools", () => {
+  it("only lists the five verified read-only tools", () => {
     expect([...TB_READ_ONLY_TOOLS]).toEqual([
       "teambition.user.me",
       "teambition.project.query",
       "teambition.project.task-query",
       "teambition.task.query",
+      "teambition.task.tfs-available",
     ]);
     for (const tool of TB_READ_ONLY_TOOLS) {
       expect(tool).not.toMatch(/create|update|delete|comment|remove|archive/i);

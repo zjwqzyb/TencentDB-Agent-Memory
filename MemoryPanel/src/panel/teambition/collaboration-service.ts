@@ -15,6 +15,13 @@ import {
 import { commentAttachmentUrl } from './attachment-download.js';
 import { displayCommentText, stripMemhubMarker } from './comment-text.js';
 import {
+  availableStatusIds,
+  describeStatusShape,
+  resolveStatusTarget,
+  type TeambitionStatusMapping,
+  type TeambitionStatusTarget,
+} from './status-target.js';
+import {
   TEAMBITION_PROVIDER,
   teambitionTaskId,
   type TeambitionAgentLink,
@@ -22,6 +29,7 @@ import {
   type TeambitionBindingStore,
 } from './binding-store.js';
 import { OfficialTeambitionWriteService } from './official-mcp-write.js';
+import { unwrapTeambitionToolResult } from './official-mcp.js';
 import {
   predecessorsOf,
   readTeambitionDependencyEdges,
@@ -611,9 +619,8 @@ export class PanelTeambitionCollaborationService {
     receipt.marker = marker;
     // Resolve the status before anything is sent. An unmapped stage must
     // refuse the whole create instead of leaving a task without its status.
-    const statusId = request.issue?.stage
-      ? this.reverseStatus(access, request.issue.stage)
-      : undefined;
+    const statusTarget = this.statusTarget(access, request, request.projectId!);
+    const statusId = statusTarget?.statusId;
     receipt.intent = {
       contentSha256: sha256(request.title ?? ''),
       noteSha256: sha256(this.remoteDescription(request, marker)),
@@ -652,6 +659,17 @@ export class PanelTeambitionCollaborationService {
     }
     let detail = await access.readTask(result.taskId);
     if (statusId !== undefined) {
+      try {
+        await this.assertStatusAvailable(access, result.taskId, statusTarget!);
+      } catch (error) {
+        // The task exists; only its status could not be applied.
+        if (!isStatusTargetRefusal(error)) throw error;
+        throw new PanelTeambitionError('TB_WRITE_NOT_APPLIED', 409, 'request_failed', {
+          fields: ['status'],
+          reason: error.code,
+          ...(error.details ?? {}),
+        });
+      }
       access.assertGrantUnchanged();
       await write.updateStatus({
         taskId: detail.id,
@@ -804,9 +822,10 @@ export class PanelTeambitionCollaborationService {
         : undefined;
     // Resolve before the first write so an unmapped stage cannot leave a
     // half-applied update behind.
-    const statusId = request.issue?.stage
-      ? this.reverseStatus(access, request.issue.stage)
-      : undefined;
+    const statusTarget = this.statusTarget(access, request, target.record.projectId);
+    const statusId = statusTarget?.statusId;
+    const localStage = statusTarget?.stage ?? request.issue?.stage;
+    if (statusTarget) await this.assertStatusAvailable(access, target.record.externalId, statusTarget);
     receipt.intent = {
       contentSha256: request.title === undefined ? undefined : sha256(request.title),
       noteSha256: note === undefined ? undefined : sha256(note),
@@ -904,10 +923,10 @@ export class PanelTeambitionCollaborationService {
       updated: after.updated ?? updated,
       now,
     });
-    if (workItem && request.issue?.stage) {
+    if (workItem && localStage) {
       await this.store.saveWorkItem({
         ...workItem,
-        stage: request.issue.stage,
+        stage: localStage,
         revision: workItem.revision + 1,
         updatedAt: now,
       });
@@ -2929,12 +2948,58 @@ export class PanelTeambitionCollaborationService {
     return { stage: null, basis: 'basic' };
   }
 
-  private reverseStatus(access: TeambitionAuthorizedAccess, stage: TeambitionIssueStage): string {
-    const statusMap =
-      this.config.teamScopes.find((item) => item.teamId === access.caller.teamId)?.statusMap ?? {};
-    const entry = Object.entries(statusMap).find(([, value]) => value === stage);
-    if (!entry) throw new PanelTeambitionError('TB_STATUS_MAPPING_UNAVAILABLE', 409);
-    return entry[0];
+  /**
+   * The TB status one create/update may write. Explicit targets are checked
+   * against the project mapping; otherwise the team default and then the only
+   * candidate decide. Mapping order never picks a status.
+   */
+  private statusTarget(
+    access: TeambitionAuthorizedAccess,
+    request: TeambitionIssueRequest,
+    projectId: string,
+  ): TeambitionStatusTarget | null {
+    return resolveStatusTarget({
+      mapping: this.statusMapping(access.caller.teamId),
+      stage: request.issue?.stage,
+      explicitStatusId: request.issue?.status_id,
+    });
+  }
+
+  /**
+   * Proves through the operator's own grant that Teambition offers the target
+   * status for this task right now. The mapping cannot show the project's
+   * transitions or this person's permission, so an unreadable answer refuses
+   * the write instead of trusting the mapping alone.
+   */
+  private async assertStatusAvailable(
+    access: TeambitionAuthorizedAccess,
+    externalId: string,
+    target: TeambitionStatusTarget,
+  ): Promise<void> {
+    let payload: Record<string, unknown>;
+    try {
+      payload = unwrapTeambitionToolResult(
+        await access.callReadTool('teambition.task.tfs-available', { taskId: externalId }),
+      );
+    } catch {
+      // A revoked grant is the more precise outcome; anything else is unverified.
+      access.assertGrantUnchanged();
+      throw statusTargetUnverified(target);
+    }
+    const available = availableStatusIds(payload);
+    if (!available) throw statusTargetUnverified(target, describeStatusShape(payload));
+    if (!available.options.includes(target.statusId)) {
+      throw new PanelTeambitionError('TB_STATUS_TARGET_UNAVAILABLE', 409, 'request_failed', {
+        stage: target.stage,
+        status_id: target.statusId,
+        candidates: available.options,
+      });
+    }
+    access.assertGrantUnchanged();
+  }
+
+  private statusMapping(teamId: string): TeambitionStatusMapping {
+    return this.config.teamScopes.find((item) => item.teamId === teamId)?.statusMap ?? {};
   }
 
   private childrenFor(record: TeambitionBindingRecord): TeambitionBindingRecord[] {
@@ -3970,6 +4035,27 @@ function isIndeterminate(error: unknown): boolean {
       'TB_MCP_INVALID_RESPONSE',
     ].includes(error.code)
   );
+}
+
+const STATUS_TARGET_REFUSALS = new Set([
+  'TB_STATUS_TARGET_UNAVAILABLE',
+  'TB_STATUS_TARGET_UNVERIFIED',
+]);
+
+/** A definite refusal of the requested status; nothing was written to Teambition. */
+function isStatusTargetRefusal(error: unknown): error is PanelTeambitionError {
+  return error instanceof PanelTeambitionError && STATUS_TARGET_REFUSALS.has(error.code);
+}
+
+function statusTargetUnverified(
+  target: TeambitionStatusTarget,
+  shape?: Record<string, unknown>,
+): PanelTeambitionError {
+  return new PanelTeambitionError('TB_STATUS_TARGET_UNVERIFIED', 409, 'request_failed', {
+    stage: target.stage,
+    status_id: target.statusId,
+    ...(shape ? { shape } : { reason: 'available_statuses_unreadable' }),
+  });
 }
 
 /** An upload step whose result Teambition did not confirm in a recognizable way. */

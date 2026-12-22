@@ -60,6 +60,8 @@ export interface TeambitionIssueRequest {
     kind?: 'spec' | 'enhancement' | 'bug';
     triage?: string;
     stage?: TeambitionIssueStage;
+    /** A TB taskflow status named for this one write. Checked against the mapping and the operator's options. */
+    status_id?: string;
     labels?: string[];
     assignee_agent_id?: string | null;
     milestone?: string;
@@ -375,8 +377,8 @@ function readIssue(
       'acceptance',
       'blocked_by',
     ],
-    create: ['stage', 'parent_id'],
-    update: ['stage', 'parent_id'],
+    create: ['stage', 'status_id', 'parent_id'],
+    update: ['stage', 'status_id', 'parent_id'],
     comment: [],
     dependency: ['blocked_by'],
     claim: [],
@@ -418,6 +420,7 @@ function readIssue(
     }
     result.stage = issue.stage as TeambitionIssueStage;
   }
+  if (issue.status_id !== undefined) result.status_id = requiredId(issue, 'status_id');
   if (issue.labels !== undefined) {
     if (
       !Array.isArray(issue.labels) ||
