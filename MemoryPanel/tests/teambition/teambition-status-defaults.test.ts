@@ -1,7 +1,14 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { ORG, PROJECT, TEAM, createTeambitionHarness, type TeambitionHarness } from './harness.js';
 
+type User = 'a' | 'b';
+const agentFor = (user: User) => (user === 'a' ? 'agent-a' : 'agent-b');
+
 const harnesses: TeambitionHarness[] = [];
+const sharedDirectories: string[] = [];
 
 /**
  * "dev" and "joint" both mean in_progress. A team may default to either, and a
@@ -34,10 +41,34 @@ async function connected(scopes = [SHARED_MAPPING]): Promise<TeambitionHarness> 
   return h;
 }
 
-async function createTask(h: TeambitionHarness, title: string) {
-  const result = await h.post('issue', 'a', {
+/** Two teams on one project and mapping, sharing only the defaults file. */
+async function connectedPair(): Promise<[TeambitionHarness, TeambitionHarness]> {
+  const shared = mkdtempSync(join(tmpdir(), 'tb64-status-defaults-'));
+  sharedDirectories.push(shared);
+  const first = createTeambitionHarness({
+    writeEnabled: true,
+    teamId: TEAM,
+    scopes: [SHARED_MAPPING],
+    sharedStoreDirectory: shared,
+  });
+  const second = createTeambitionHarness({
+    writeEnabled: true,
+    teamId: 'team-b',
+    scopes: [{ ...SHARED_MAPPING, teamId: 'team-b' }],
+    sharedStoreDirectory: shared,
+  });
+  harnesses.push(first, second);
+  for (const [h, user] of [[first, 'a'], [second, 'b']] as const) {
+    const response = await h.callback(await h.start(user));
+    expect(response.headers.get('location')).toBe('/#/?teambition=connected');
+  }
+  return [first, second];
+}
+
+async function createTask(h: TeambitionHarness, title: string, user: User = 'a') {
+  const result = await h.post('issue', user, {
     operation: 'create',
-    agent_id: 'agent-a',
+    agent_id: agentFor(user),
     teambition: { project_id: PROJECT },
     title,
     issue: { stage: 'todo' },
@@ -46,9 +77,9 @@ async function createTask(h: TeambitionHarness, title: string) {
   expect(result.response.status).toBe(200);
   const taskId = result.body.data!.task_id as string;
   // A work item makes the local stage observable next to the remote status.
-  const prepared = await h.post('issue', 'a', {
+  const prepared = await h.post('issue', user, {
     operation: 'prepare',
-    agent_id: 'agent-a',
+    agent_id: agentFor(user),
     task_id: taskId,
     issue: {
       kind: 'enhancement',
@@ -62,8 +93,8 @@ async function createTask(h: TeambitionHarness, title: string) {
   return prepared.body.data!;
 }
 
-async function get(h: TeambitionHarness, taskId: string) {
-  const result = await h.post('issue', 'a', { operation: 'get', agent_id: 'agent-a', task_id: taskId });
+async function get(h: TeambitionHarness, taskId: string, user: User = 'a') {
+  const result = await h.post('issue', user, { operation: 'get', agent_id: agentFor(user), task_id: taskId });
   expect(result.response.status).toBe(200);
   return result.body.data!;
 }
@@ -76,11 +107,12 @@ async function updateStage(
   h: TeambitionHarness,
   taskId: string,
   issue: Record<string, unknown>,
+  user: User = 'a',
 ) {
-  const current = await get(h, taskId);
-  return h.post('issue', 'a', {
+  const current = await get(h, taskId, user);
+  return h.post('issue', user, {
     operation: 'update',
-    agent_id: 'agent-a',
+    agent_id: agentFor(user),
     task_id: taskId,
     expected_revision: current.work_item.revision,
     teambition: { updated: current.external.updated },
@@ -89,8 +121,34 @@ async function updateStage(
   });
 }
 
+async function setDefault(h: TeambitionHarness, stage: string, statusId: string) {
+  return h.post('admin/status-defaults', 'a', { stage, status_id: statusId });
+}
+
+async function viewDefaults(h: TeambitionHarness, user: 'a' | 'b') {
+  const result = await h.post('status-defaults', user, {});
+  expect(result.response.status).toBe(200);
+  return result.body.data as {
+    configured: boolean;
+    can_manage: boolean;
+    project_id: string | null;
+    stages: Array<{
+      stage: string;
+      candidates: string[];
+      default_status_id: string | null;
+      default_effective: boolean;
+      resolution: string;
+    }>;
+  };
+}
+
+function stageView(view: Awaited<ReturnType<typeof viewDefaults>>, stage: string) {
+  return view.stages.find((item) => item.stage === stage)!;
+}
+
 afterEach(async () => {
   for (const h of harnesses.splice(0)) h.dispose();
+  for (const directory of sharedDirectories.splice(0)) rmSync(directory, { recursive: true, force: true });
 });
 
 describe('Teambition writeback status targets', () => {
@@ -181,5 +239,139 @@ describe('Teambition writeback status targets', () => {
     expect(result.body.message).toBe('TB_STATUS_TARGET_UNVERIFIED');
     expect(result.body.data).toMatchObject({ stage: 'in_progress', status_id: 'dev' });
     expect((await get(h, taskId)).external.tfs_id).toBe('start');
+  });
+
+  it('writes each team default when no status is named, independently per team', async () => {
+    const [first, second] = await connectedPair();
+    const firstTask = (await createTask(first, 'Team A', 'a')).task_id as string;
+    const secondTask = (await createTask(second, 'Team B', 'b')).task_id as string;
+
+    expect((await setDefault(first, 'in_progress', 'dev')).response.status).toBe(200);
+    const secondSet = await second.post('admin/status-defaults', 'b', {
+      stage: 'in_progress',
+      status_id: 'joint',
+    });
+    expect(secondSet.response.status).toBe(200);
+
+    expect((await updateStage(first, firstTask, { stage: 'in_progress' }, 'a')).response.status).toBe(200);
+    expect((await updateStage(second, secondTask, { stage: 'in_progress' }, 'b')).response.status).toBe(200);
+    expect((await get(first, firstTask, 'a')).external.tfs_id).toBe('dev');
+    expect((await get(second, secondTask, 'b')).external.tfs_id).toBe('joint');
+
+    // Clearing one team's default leaves the other team's choice alone.
+    const cleared = await first.post('admin/status-defaults/clear', 'a', { stage: 'in_progress' });
+    expect(cleared.response.status).toBe(200);
+    expect(stageView(await viewDefaults(first, 'a'), 'in_progress')).toMatchObject({
+      default_status_id: null,
+      resolution: 'ambiguous',
+    });
+    expect(stageView(await viewDefaults(second, 'b'), 'in_progress')).toMatchObject({
+      default_status_id: 'joint',
+      default_effective: true,
+      resolution: 'team_default',
+    });
+  });
+
+  it('lets members read defaults but only managers change them', async () => {
+    const h = await connected();
+    h.memberRoles.set('usr-b', 'member');
+    const taskId = (await createTask(h, 'Roles')).task_id as string;
+
+    const memberView = await viewDefaults(h, 'b');
+    expect(memberView).toMatchObject({ configured: true, can_manage: false, project_id: PROJECT });
+    expect(memberView.stages.map((item) => item.stage)).toEqual([
+      'backlog',
+      'todo',
+      'in_progress',
+      'in_review',
+      'done',
+      'cancelled',
+    ]);
+    expect(stageView(memberView, 'in_progress')).toEqual({
+      stage: 'in_progress',
+      candidates: ['dev', 'joint'],
+      default_status_id: null,
+      default_effective: false,
+      resolution: 'ambiguous',
+    });
+    expect(stageView(memberView, 'todo').resolution).toBe('unique_candidate');
+
+    const forbidden = await h.post('admin/status-defaults', 'b', { stage: 'in_progress', status_id: 'dev' });
+    expect(forbidden.response.status).toBe(403);
+    expect(forbidden.body.message).toBe('TB_MANAGEMENT_FORBIDDEN');
+
+    const invalid = await setDefault(h, 'in_progress', 'start');
+    expect(invalid.response.status).toBe(409);
+    expect(invalid.body.message).toBe('TB_STATUS_TARGET_INVALID');
+    expect(invalid.body.data).toEqual({ stage: 'in_progress', status_id: 'start', candidates: ['dev', 'joint'] });
+    expect(stageView(await viewDefaults(h, 'a'), 'in_progress').default_status_id).toBeNull();
+    expect((await updateStage(h, taskId, { stage: 'in_progress' })).body.message).toBe('TB_STATUS_AMBIGUOUS');
+  });
+
+  it('deactivates a default the mapping no longer offers and falls back to the only candidate', async () => {
+    const h = await connected();
+    const taskId = (await createTask(h, 'Remapped')).task_id as string;
+    expect((await setDefault(h, 'in_progress', 'dev')).response.status).toBe(200);
+
+    h.restart({
+      scopes: [
+        {
+          ...SHARED_MAPPING,
+          statusMap: { start: 'todo', joint: 'in_progress', done: 'done', cancelled: 'cancelled' },
+        },
+      ],
+    });
+
+    expect(stageView(await viewDefaults(h, 'a'), 'in_progress')).toEqual({
+      stage: 'in_progress',
+      candidates: ['joint'],
+      default_status_id: 'dev',
+      default_effective: false,
+      resolution: 'unique_candidate',
+    });
+    expect((await updateStage(h, taskId, { stage: 'in_progress' })).response.status).toBe(200);
+    expect((await get(h, taskId)).external.tfs_id).toBe('joint');
+  });
+
+  it('keeps a default across a restart', async () => {
+    const h = await connected();
+    const taskId = (await createTask(h, 'Restart')).task_id as string;
+    expect((await setDefault(h, 'in_progress', 'dev')).response.status).toBe(200);
+
+    h.restart();
+
+    expect(stageView(await viewDefaults(h, 'a'), 'in_progress')).toMatchObject({
+      default_status_id: 'dev',
+      default_effective: true,
+    });
+    expect((await updateStage(h, taskId, { stage: 'in_progress' })).response.status).toBe(200);
+    expect((await get(h, taskId)).external.tfs_id).toBe('dev');
+  });
+
+  it('applies an explicit status on create, deriving the stage when none is named', async () => {
+    const h = await connected();
+    const created = await h.post('issue', 'a', {
+      operation: 'create',
+      agent_id: 'agent-a',
+      teambition: { project_id: PROJECT },
+      title: 'Named status',
+      issue: { status_id: 'joint' },
+      request_id: requestId('create'),
+    });
+    expect(created.response.status).toBe(200);
+    expect(created.body.data!.external.tfs_id).toBe('joint');
+
+    const creates = h.mcpCalls.filter((call) => call.tool === 'teambition.task.create').length;
+    const refused = await h.post('issue', 'a', {
+      operation: 'create',
+      agent_id: 'agent-a',
+      teambition: { project_id: PROJECT },
+      title: 'Wrong stage',
+      issue: { stage: 'todo', status_id: 'joint' },
+      request_id: requestId('create'),
+    });
+    expect(refused.response.status).toBe(409);
+    expect(refused.body.message).toBe('TB_STATUS_TARGET_INVALID');
+    expect(h.mcpCalls.filter((call) => call.tool === 'teambition.task.create').length).toBe(creates);
   });
 });

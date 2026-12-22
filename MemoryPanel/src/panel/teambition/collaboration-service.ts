@@ -21,6 +21,7 @@ import {
   type TeambitionStatusMapping,
   type TeambitionStatusTarget,
 } from './status-target.js';
+import type { FileTeambitionStatusDefaultsStore } from './status-defaults-store.js';
 import {
   TEAMBITION_PROVIDER,
   teambitionTaskId,
@@ -171,6 +172,8 @@ export interface PanelTeambitionCollaborationDependencies {
   authenticateMember: (caller: TeambitionCaller) => Promise<string>;
   assertAgentOwned: (caller: TeambitionCaller, agentId: string) => Promise<void>;
   bindingStore: TeambitionBindingStore;
+  /** Team default writeback statuses, read on every status write. */
+  statusDefaults: Pick<FileTeambitionStatusDefaultsStore, 'get'>;
   logger: Logger;
   attachmentRoot: string;
   /** Outbound fetch for attachment uploads. Defaults to the global fetch. */
@@ -195,6 +198,7 @@ export class PanelTeambitionCollaborationService {
     agentId: string,
   ) => Promise<void>;
   private readonly bindingStore: TeambitionBindingStore;
+  private readonly statusDefaults: Pick<FileTeambitionStatusDefaultsStore, 'get'>;
   private readonly logger: Logger;
   private readonly attachmentRoot: string;
   private readonly fetchImpl: typeof fetch | undefined;
@@ -209,6 +213,7 @@ export class PanelTeambitionCollaborationService {
     this.authenticateMember = dependencies.authenticateMember;
     this.assertAgentOwned = dependencies.assertAgentOwned;
     this.bindingStore = dependencies.bindingStore;
+    this.statusDefaults = dependencies.statusDefaults;
     this.logger = dependencies.logger;
     this.attachmentRoot = dependencies.attachmentRoot;
     this.fetchImpl = dependencies.fetch;
@@ -2958,11 +2963,25 @@ export class PanelTeambitionCollaborationService {
     request: TeambitionIssueRequest,
     projectId: string,
   ): TeambitionStatusTarget | null {
+    const stage = request.issue?.stage;
     return resolveStatusTarget({
       mapping: this.statusMapping(access.caller.teamId),
-      stage: request.issue?.stage,
+      stage,
       explicitStatusId: request.issue?.status_id,
+      teamDefaultStatusId: this.teamDefaultStatusId(access, projectId, stage),
     });
+  }
+
+  /** The team's default for this stage, when it was chosen for the same project. */
+  private teamDefaultStatusId(
+    access: TeambitionAuthorizedAccess,
+    projectId: string,
+    stage: TeambitionIssueStage | undefined,
+  ): string | null {
+    if (!stage) return null;
+    const record = this.statusDefaults.get(access.caller.instanceId, access.caller.teamId);
+    if (!record || record.projectId !== projectId) return null;
+    return record.defaults[stage] ?? null;
   }
 
   /**

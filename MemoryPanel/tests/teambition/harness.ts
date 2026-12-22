@@ -218,6 +218,7 @@ export function teambitionConfig(
     grantStorePath: join(directory, 'grants.json'),
     bindingStorePath: join(directory, 'bindings.json'),
     collaborationStorePath: join(directory, 'collaboration.json'),
+    statusDefaultsStorePath: join(directory, 'status-defaults.json'),
     secret: 'test-only-teambition-secret',
     stateTtlSeconds: 300,
     timeoutMs: 1000,
@@ -1320,6 +1321,7 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
       ? {
           bindingStorePath: join(options.sharedStoreDirectory, 'bindings.json'),
           collaborationStorePath: join(options.sharedStoreDirectory, 'collaboration.json'),
+          statusDefaultsStorePath: join(options.sharedStoreDirectory, 'status-defaults.json'),
         }
       : {}),
   };
