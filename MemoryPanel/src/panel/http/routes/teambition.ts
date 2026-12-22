@@ -63,9 +63,17 @@ function requiredId(body: Record<string, unknown>, key: string): string {
 function requiredProject(body: Record<string, unknown>): string {
   const value = body.project;
   if (typeof value !== 'string' || !value.trim() || value.length > 2048) {
-    throw new PanelTeambitionError('MISSING_PROJECT', 400);
+    throw new PanelTeambitionError('INVALID_PROJECT', 400);
   }
   return value;
+}
+
+function requiredVersion(body: Record<string, unknown>): number {
+  const value = body.version;
+  if (!Number.isInteger(value) || (value as number) < 1) {
+    throw new PanelTeambitionError('INVALID_VERSION', 400);
+  }
+  return value as number;
 }
 
 function failure(c: Context, err: unknown): Response {
@@ -146,6 +154,22 @@ export function registerTeambitionRoutes(api: Hono, deps: PanelDeps): void {
   api.post('/teambition/admin/candidates/current', auth, async (c) => {
     const body = await readBody(c);
     return run(c, deps, async () => deps.teambition!.currentCandidate(callerFrom(c, body)));
+  });
+
+  api.post('/teambition/admin/candidates/confirm', auth, async (c) => {
+    const body = await readBody(c);
+    return run(c, deps, async () => deps.teambition!.confirmCandidate(callerFrom(c, body), {
+      candidateId: requiredId(body, 'candidate_id'),
+      version: requiredVersion(body),
+    }));
+  });
+
+  api.post('/teambition/admin/candidates/cancel', auth, async (c) => {
+    const body = await readBody(c);
+    return run(c, deps, async () => deps.teambition!.cancelCandidate(callerFrom(c, body), {
+      candidateId: requiredId(body, 'candidate_id'),
+      version: requiredVersion(body),
+    }));
   });
 
   api.post('/teambition/start', auth, async (c) => {
