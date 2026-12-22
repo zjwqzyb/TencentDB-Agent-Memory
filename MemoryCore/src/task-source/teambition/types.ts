@@ -16,6 +16,7 @@ export const TB_READ_ONLY_TOOLS = [
   "teambition.project.query",
   "teambition.project.task-query",
   "teambition.task.query",
+  "teambition.task.tfs-available",
 ] as const;
 
 export type TbReadOnlyTool = (typeof TB_READ_ONLY_TOOLS)[number];
@@ -30,6 +31,8 @@ export interface TbToolArgsMap {
     pageToken?: string;
   };
   "teambition.task.query": { taskId: string };
+  /** Statuses the calling user may move the task to, per the read-only pilot. */
+  "teambition.task.tfs-available": { taskId: string };
 }
 
 /**

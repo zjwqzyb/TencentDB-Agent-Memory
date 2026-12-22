@@ -97,6 +97,8 @@ export const TEAMBITION_READ_ONLY_TOOLS = new Set([
   'teambition.project.query',
   'teambition.project.task-query',
   'teambition.task.query',
+  /** Statuses the caller may move a task to; verified read-only in the pilot. */
+  'teambition.task.tfs-available',
   'teambition.task.activity',
   'teambition.task.dependency-query',
   'teambition.task.file-query',

@@ -43,7 +43,7 @@ TEAMBITION_LIST_FILTERS = (
 )
 MAX_TEAMBITION_PAGES = 1000
 TEAMBITION_PREFIX = "task-tb-"
-TEAMBITION_TASK_FIELDS = {"parent_id", "stage"}
+TEAMBITION_TASK_FIELDS = {"parent_id", "stage", "status_id"}
 TEAMBITION_DEPENDENCY_FIELDS = {"blocked_by"}
 TEAMBITION_PREPARE_FIELDS = {
     "kind",
@@ -148,6 +148,11 @@ def integer(value, name, minimum, maximum=None):
 
 def issue_patch(request):
     issue = request.get("issue", {})
+    if isinstance(issue, dict) and "status_id" in issue:
+        raise TaskRequestRejected(
+            "issue.status_id applies only to Teambition tasks; it names a TB "
+            "workflow status for one write"
+        )
     if not isinstance(issue, dict) or set(issue) - ISSUE_FIELDS:
         raise TaskRequestRejected(
             "issue must contain only editable task workflow fields"
@@ -319,6 +324,15 @@ def teambition_issue_fields(request, operation):
     else:
         if "stage" in issue and issue["stage"] not in STAGES:
             raise TaskRequestRejected("Invalid issue.stage")
+        if "status_id" in issue and (
+            not isinstance(issue["status_id"], str)
+            or not issue["status_id"].strip()
+            or len(issue["status_id"]) > 200
+            or any(character.isspace() for character in issue["status_id"])
+        ):
+            # The Panel checks the status against the project mapping and the
+            # operator's own available transitions before anything is written.
+            raise TaskRequestRejected("Invalid issue.status_id")
         if "parent_id" in issue and issue["parent_id"] is not None:
             if not teambition_id(issue["parent_id"]):
                 raise TaskRequestRejected(
