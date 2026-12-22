@@ -21,6 +21,9 @@ const { values } = parseArgs({
   },
 });
 
+const DYNAMIC_PROJECT = 'project-b';
+const dynamicProject = process.env.QA_TB_DYNAMIC_PROJECT === '1';
+
 if (values.help || !values.out) {
   console.error('usage: npx tsx tests/teambition/workbench-server.ts --out <connection.json>');
   process.exit(2);
@@ -35,7 +38,7 @@ const harness = createTeambitionHarness({
   scopes: [{
     teamId: TEAM,
     organizationId: ORG,
-    projectIds: [PROJECT],
+    projectIds: [PROJECT, ...(dynamicProject ? [DYNAMIC_PROJECT] : [])],
     ...(process.env.QA_TB_DEFAULT_PROJECT === '1' ? { defaultProjectId: PROJECT } : {}),
     statusMap: {
       start: 'todo',
@@ -47,6 +50,13 @@ const harness = createTeambitionHarness({
   taskUrlTemplate: 'https://tb.example/project/{project_id}/task/{external_id}',
   publicBaseUrl: 'http://127.0.0.1:5173',
 });
+if (dynamicProject) {
+  harness.projects.set(DYNAMIC_PROJECT, {
+    name: 'Isolated Project B',
+    isArchived: false,
+    isSuspended: false,
+  });
+}
 await harness.callback(await harness.start('a'));
 harness.setTaskStatus('task-tb-a', { tfsId: 'start' });
 harness.tasks.get('tb-a')![0]!.content = 'Teambition accepted delivery';
@@ -311,6 +321,28 @@ app.post('/__qa/disable', (c) => {
 app.post('/__qa/disconnect', async (c) => {
   const result = await harness.post('disconnect', 'a');
   return c.json({ status: result.response.status });
+});
+app.post('/__qa/default-project', async (c) => {
+  if (!dynamicProject) return c.json({ error: 'dynamic project QA is disabled' }, 404);
+  const body = await c.req.json().catch(() => ({})) as { project_id?: unknown };
+  if (body.project_id !== null && ![PROJECT, DYNAMIC_PROJECT].includes(String(body.project_id))) {
+    return c.json({ error: 'unknown QA project' }, 400);
+  }
+  harness.restart({
+    scopes: [{
+      teamId: TEAM,
+      organizationId: ORG,
+      projectIds: [PROJECT, DYNAMIC_PROJECT],
+      ...(body.project_id === null ? {} : { defaultProjectId: String(body.project_id) }),
+      statusMap: {
+        start: 'todo',
+        doing: 'in_progress',
+        done: 'done',
+        cancelled: 'cancelled',
+      },
+    }],
+  });
+  return c.json({ default_project_id: body.project_id });
 });
 app.all('/api/v1/*', (c) => {
   if (
