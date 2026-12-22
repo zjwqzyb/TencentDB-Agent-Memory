@@ -162,6 +162,8 @@ MCP 使用已有服务器凭据，用户无需为使用 mem 指令把 Panel 密�
 
 旧 MCP 调用的 `status=running/completed` 仍兼容映射到 `issue.stage=in_progress/done`，但 **update 现在必须提供 expected_revision**。此别名不能绕过验收与证据检查；新调用优先使用 issue.stage。不要调用旧 `meta/task/update`，新接口不可用时也不回退。
 
+Teambition 任务的 `create` / `update` 可在 `issue` 里附带 `status_id`，为本次写入明确指定一个 TB 工作流状态；`issue.stage` 省略时由该状态推导。Panel 会先核对它属于当前项目映射并对应请求阶段，再用本人授权查询 `task.tfs-available`，只有本人当前可转入的目标才会写入；无效目标返回 `TB_STATUS_TARGET_INVALID`、本人不可转入返回 `TB_STATUS_TARGET_UNAVAILABLE`，都不改用团队默认值。未指定 `status_id` 时依次使用团队默认值、唯一候选，仍有歧义返回 `TB_STATUS_AMBIGUOUS` 并列出候选，禁止按顺序猜。团队默认值由团队所有者或管理员在 Web 维护，单次指定不改变它。原生任务不接受 `status_id`。
+
 ## 版本冲突与重试
 
 - `get` 返回的 `issue.revision=0` 是合法历史任务版本，不能用“版本为零”判断无任务。

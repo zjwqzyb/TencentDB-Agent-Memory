@@ -218,6 +218,7 @@ export function teambitionConfig(
     grantStorePath: join(directory, 'grants.json'),
     bindingStorePath: join(directory, 'bindings.json'),
     collaborationStorePath: join(directory, 'collaboration.json'),
+    statusDefaultsStorePath: join(directory, 'status-defaults.json'),
     secret: 'test-only-teambition-secret',
     stateTtlSeconds: 300,
     timeoutMs: 1000,
@@ -339,6 +340,12 @@ export interface TeambitionHarness {
   upsertTask(task: TbTaskFixture): void;
   removeTask(taskId: string): void;
   setTaskStatus(taskId: string, status: { tfsId?: string | null; isDone?: boolean; isArchived?: boolean }): void;
+  /**
+   * Statuses `teambition.task.tfs-available` offers the operator for one task.
+   * Without an override every mapped status except the current one is offered.
+   * `null` answers with a shape the Panel cannot recognise.
+   */
+  setAvailableStatuses(taskId: string, statuses: string[] | null): void;
   /** OAuth code -> Teambition user. Change it to simulate another TB account. */
   oauthAccount(code: HarnessUser, tbUserId: string): void;
   advance(milliseconds: number): void;
@@ -402,6 +409,7 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
   const members = new Set(['usr-a', 'usr-b']);
   const memberStatus = new Map<string, string>([['usr-a', 'active'], ['usr-b', 'active']]);
   const memberRoles = new Map<string, string>([['usr-a', 'admin'], ['usr-b', 'admin']]);
+  const availableStatuses = new Map<string, string[] | null>();
   let teamOwnerUserId = 'usr-a';
   let teamStatus = 'active';
   const tokenUsers = new Map<string, string>();
@@ -757,6 +765,23 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
               .filter((task) => task.id === args.taskId)
               .map((task) => ({ ...task, taskId: task.id })),
           };
+        } else if (tool === 'teambition.task.tfs-available') {
+          const task = visible.find((item) => item.id === args.taskId);
+          const override = availableStatuses.get(String(args.taskId));
+          if (!task) structuredContent = { error: 'not_found' };
+          else if (override === null) structuredContent = { result: { currentStatus: task.tfsId } };
+          else {
+            const mapped = config.teamScopes
+              .filter((scope) => scope.projectIds.includes(task.projectId))
+              .flatMap((scope) => Object.keys(scope.statusMap ?? {}));
+            const offered = override ?? [...new Set(mapped)].filter((id) => id !== task.tfsId);
+            structuredContent = {
+              result: {
+                currentStatus: task.tfsId,
+                options: offered.map((id) => ({ taskflowstatusId: id })),
+              },
+            };
+          }
         } else if (tool === 'teambition.task.create') {
           assertNoScheduleWrite(tool, args);
           assertOfficialWriteArgs(tool, args);
@@ -1296,6 +1321,7 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
       ? {
           bindingStorePath: join(options.sharedStoreDirectory, 'bindings.json'),
           collaborationStorePath: join(options.sharedStoreDirectory, 'collaboration.json'),
+          statusDefaultsStorePath: join(options.sharedStoreDirectory, 'status-defaults.json'),
         }
       : {}),
   };
@@ -1481,6 +1507,9 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
       if (status.tfsId !== undefined) task.tfsId = status.tfsId;
       if (status.isDone !== undefined) task.isDone = status.isDone;
       if (status.isArchived !== undefined) task.isArchived = status.isArchived;
+    },
+    setAvailableStatuses(taskId, statuses) {
+      availableStatuses.set(taskId, statuses);
     },
     oauthAccount(code, tbUserId) { oauthAccounts.set(code, tbUserId); },
     advance(milliseconds) { clock.now += milliseconds; },
