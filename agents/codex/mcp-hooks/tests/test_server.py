@@ -176,6 +176,8 @@ class TaskChoicesPaginationTests(unittest.TestCase):
         self.addCleanup(patcher.stop)
 
     def api(self, path, body):
+        if path == "teambition/status":
+            return {"configured": False, "connected": False}
         if path == "meta/team/get":
             return {"status": "active"}
         if path == "meta/team-member/get":

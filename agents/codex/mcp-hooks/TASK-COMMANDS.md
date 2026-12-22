@@ -28,11 +28,11 @@ MCP + Hooks 的任务操作现在与 `agents/tools/issues.py` 使用相同的 `m
 
 ## Teambition 任务（查询、绑定与受控协作）
 
-Teambition（TB）任务由 TB 维护内容与业务状态，Memhub 只保存内部 `task_id`（`task-tb-` 加 32 位小写十六进制）、会话、记忆和证据关联。它是 `project_session` 的显式入口，默认 `choices` 不查询 TB：
+Teambition（TB）任务由 TB 维护内容与业务状态，Memhub 只保存内部 `task_id`（`task-tb-` 加 32 位小写十六进制）、会话、记忆和证据关联。未接入团队把 TB 作为 `project_session` 的显式入口，默认 `choices` 不查询 TB；已接入团队则自动查询有效默认项目：
 
-**已接入 TB 的团队**由本地项目配置 `teambition_project_id`（非空字符串）识别，只对该配置文件所属的 `team_id` 生效，其他团队保持本地任务逻辑。这类团队的行为不同：
+**已接入 TB 的团队**由 Panel `teambition/status` 的有效配置识别：`configured=true` 且 `default_project_id` 非空。适配器在任务命令及任务选择、上下文、召回注入和归档路由中读取该状态，不要求本地手填项目 ID；旧配置的 `teambition_project_id` 只做冲突校验，与 Panel 当前默认项目不一致时返回 `TB_CLIENT_CONFIG_CONFLICT` 并停止。纯本地 `reset`、资产确认、团队选择和无关资产操作不依赖该状态。这类团队的行为不同：
 
-- 所有 `mem:*task*` 命令自动走 TB，未传 `teambition.project_id` 时使用团队默认项目；`choices` 自动列出该项目的第一页任务（`teambition.tasks` 与 `tasks`），不查询本地任务列表。授权缺失或 TB 不可用时命令直接报错（`Teambition access rejected`），不会回落到本地任务，也不代表没有任务。
+- 所有 `mem:*task*` 命令自动走 TB，未传 `teambition.project_id` 时使用 Panel 返回的唯一默认项目；`choices` 自动列出该项目的第一页任务（`teambition.tasks` 与 `tasks`），不查询本地任务列表。授权缺失、status 不可用、配置损坏或 TB 异常时命令直接报错，不会回落到本地任务，也不代表没有任务。
 - `choices` 翻页只传 `teambition={page_token?,page_size?}`，`project_id` 自动取团队默认项目；`teambition={}` 仍列出已授权项目。
 - `initialize_defaults` 在未明确 `defer_task=true` 时会先查 TB 是否有任务，有则要求先选择任务。
 - 用户选定任务后不需要在网页手动关联。`select_agent_task(agent_id, expected_generation)` 接受三种选法：列表项 `teambition={project_id,external_id,updated}`（`project_id` 可省略）；TB 原始任务 ID `teambition={external_id}` 或 `task_id=<原始 ID>`，适配器先经 Panel 的 `teambition/task` 用本人授权实时读取 `updated` 再 `bind`；已关联的 `task-tb-` 内部 ID 或历史 `task-*` ID。绑定只建立本人 Agent 与任务的关联，不会 prepare/claim；原始 ID 不存在、未授权或跨项目时直接拒绝，不改用本地任务或新建替代任务。`mem:get-task` 传 `task_id=<原始 ID>` 按 `external_id` 读取，不改变绑定。

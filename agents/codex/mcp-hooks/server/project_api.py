@@ -26,8 +26,8 @@ for field in (
 ):
     if not isinstance(C.get(field), str) or not C[field].strip():
         raise ValueError("Missing Panel configuration: " + field)
-# A Teambition-integrated team names its one project here. The value belongs to
-# this configuration file's team_id only; it is never applied to another team.
+# Legacy client pin for this configuration file's team only. Panel status is the
+# task-source authority; a mismatch is rejected instead of routing by this value.
 if "teambition_project_id" in C:
     if not isinstance(C["teambition_project_id"], str) or not C[
         "teambition_project_id"
@@ -203,7 +203,7 @@ def business_message(code):
             "Teambition cross-project access rejected ("
             + code
             + "): the task belongs to another Teambition project. This team is "
-            "bound to its configured teambition_project_id; nothing was read or written."
+            "bound to its effective Panel default project; nothing was read or written."
         )
     return "Teambition request rejected (" + code + ")"
 

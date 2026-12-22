@@ -502,6 +502,11 @@ export interface TeambitionClaimRecord {
   teamId: string;
   agentId: string;
   userId: string;
+  /**
+   * Identity shared by every team that points at the same Teambition task.
+   * Absent on records written before cross-team claims were introduced.
+   */
+  scopeKey?: string;
   state: 'claimed' | 'released' | 'accepted';
   claimedAt: string;
   updatedAt: string;
@@ -695,7 +700,7 @@ export interface TeambitionAuthorizedAccess {
   assertAgentOwned(agentId: string): Promise<void>;
   readTask(taskId: string, expected?: TeambitionTaskSnapshot): Promise<TeambitionTaskDetail>;
   binding(taskId: string): import('./binding-store.js').TeambitionBindingRecord | null;
-  upsertBinding(input: import('./binding-store.js').TeambitionBindingUpsert): import('./binding-store.js').TeambitionBindingRecord;
+  upsertBinding(input: import('./binding-store.js').TeambitionBindingUpsert): Promise<import('./binding-store.js').TeambitionBindingRecord>;
   projectAllowed(projectId: string): void;
   grantIdentity(): TeambitionAuthorizationIdentity;
   /**

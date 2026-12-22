@@ -1163,7 +1163,7 @@ export class PanelTeambitionService {
     });
     this.assertGrantUnchanged(query.scope, query.authorization);
     const now = new Date(this.now()).toISOString();
-    const record = this.bindingStore.upsert({
+    const record = await this.bindingStore.upsert({
       instanceId: caller.instanceId,
       teamId: caller.teamId,
       organizationId: scope.organizationId,
@@ -1180,7 +1180,7 @@ export class PanelTeambitionService {
     );
     if (!link) throw new PanelTeambitionError('TB_BINDING_STORE_INVALID', 500);
     if (input.sessionId) {
-      this.collaboration.recordSession({
+      await this.collaboration.recordSession({
         taskId: record.taskId,
         teamId: record.teamId,
         userId: memhubUserId,
@@ -1229,7 +1229,7 @@ export class PanelTeambitionService {
     }
     this.assertGrantUnchanged(query.scope, query.authorization);
     if (input.sessionId) {
-      this.collaboration.recordSession({
+      await this.collaboration.recordSession({
         taskId: record.taskId,
         teamId: record.teamId,
         userId: memhubUserId,
@@ -1295,7 +1295,7 @@ export class PanelTeambitionService {
     }
     this.assertGrantUnchanged(query.scope, query.authorization);
     const now = new Date(this.now()).toISOString();
-    const record = this.bindingStore.upsert({
+    const record = await this.bindingStore.upsert({
       instanceId: caller.instanceId,
       teamId: caller.teamId,
       organizationId: query.scope.organizationId,
@@ -1312,7 +1312,7 @@ export class PanelTeambitionService {
       throw new PanelTeambitionError('TB_BINDING_STORE_INVALID', 500);
     }
     if (input.sessionId) {
-      this.collaboration.recordSession({
+      await this.collaboration.recordSession({
         taskId: record.taskId,
         teamId: record.teamId,
         userId: memhubUserId,

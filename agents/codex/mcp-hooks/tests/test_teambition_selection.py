@@ -47,6 +47,11 @@ class TeambitionFakeMixin:
         self.addCleanup(self.temp.cleanup)
         rt.DB = str(pathlib.Path(self.temp.name) / "runtime.sqlite3")
         self.tb_calls = []
+        self.status_calls = []
+        self.tb_status = {"configured": True, "connected": False}
+        self.tb_status_teams = {}
+        self.tb_status_responses = []
+        self.tb_status_error = None
         self.tb_configured = True
         self.tb_revoked = False
         self.tb_repeat_token = False
@@ -104,6 +109,18 @@ class TeambitionFakeMixin:
     # Fake Panel: local meta routes plus the shared Teambition contract.
     def api(self, path, body):
         if path.startswith("teambition/"):
+            if path == "teambition/status":
+                self.status_calls.append(dict(body))
+                if self.tb_status_error is not None:
+                    raise self.tb_status_error
+                if self.tb_status_responses:
+                    return dict(self.tb_status_responses.pop(0))
+                return dict(
+                    self.tb_status_teams.get(
+                        body.get("team_id"),
+                        self.tb_status,
+                    )
+                )
             self.tb_calls.append((path, dict(body)))
             if path != "teambition/trace" and not self.tb_configured:
                 raise FakePanelError(503)

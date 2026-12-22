@@ -58,7 +58,7 @@ install -m 0600 agents/codex/mcp-hooks/examples/project.server.json \
 | `base_url` | 本机可访问的 Panel HTTP(S) 根地址 |
 | `service_id`, `user_key` | 业务用户凭据，仅存于本机受保护文件中 |
 | `user_id`, `team_id`, `agent_id` | 真实用户、默认团队和默认 Agent ID |
-| `teambition_project_id`（可选） | 已接入 Teambition 的团队默认项目 ID，与 Panel 的 `defaultProjectId` 同值。只对该配置文件所属 `team_id` 生效，见下文“接入 Teambition” |
+| `teambition_project_id`（可选，兼容字段） | 旧客户端留下的项目 ID。任务来源以 Panel status 为准；该值只用于冲突校验，必须与当前 `default_project_id` 一致，否则命令拒绝执行。新配置无需填写 |
 | `panel_ca_file`（可选） | Panel 使用 HTTPS 且证书链不在本机系统信任库（自签或私有 CA）时，填写含该证书或 CA 的 PEM 文件**绝对路径**。只替换该 Panel 这一条 HTTPS 连接的信任库；证书链和主机名校验保持开启，不修改进程全局设置。仅 `base_url` 为 `https` 时可配置 |
 
 项目 key 是最长 64 字符的小写字母/数字/连字符，首字符不能是连字符；凭据文件名必须为 `<key>.json`，与本地项目映射一致。凭据不进入命令行、日志或 Git。不要用容器内部服务名配置本机无法解析的地址。
@@ -141,7 +141,11 @@ initialized → 正常读取资产、召回和归档
 
 Teambition（TB）任务是显式按需入口，默认不查询 TB，TB 未配置或用户未授权都不影响本地任务、独立任务和暂不绑定流程。每位用户使用自己的 TB 个人授权，Panel 按当前用户、团队和本人 Agent 核验，适配器不保存 TB 凭据。
 
-已接入 TB 的团队由本地项目配置 `teambition_project_id`（非空字符串，只对该配置所属 `team_id` 生效）识别，响应带 `task_source=teambition` 和 `teambition_project_id`。这类团队的所有 `mem:*task*` 命令自动走 TB 的默认项目，`choices` 自动列 TB 任务且不查本地列表（翻页只传 `page_token`/`page_size`，`project_id` 自动取团队默认项目），缺授权时直接报错、不回落本地任务。用户选定任务后**不需要在网页手动关联**：`select_agent_task` 直接为本人 Agent 建立 TB 任务链接并绑定会话，三种选法见下文第 2 条；绑定只建立关联，不会 `prepare` 或 `claim`。历史 `task-*` ID（`task_id`、`issue.parent_id`、`issue.blocked_by`、`parent_id` 筛选）先经 `POST /api/v1/teambition/resolve {team_id,task_id,agent_id}` 解析为 `{task_id, project_id, external_id, legacy_task_id}` 并建立个人授权链接，再按 TB 执行；项目与团队配置不一致时返回 `TB_CROSS_PROJECT`，已绑定的跨项目 `task-tb-` ID 在 `bind/context/get` 时同样拒绝。`complete` 返回 `teambition_writeback.synced`，仅 `applied` 为 `true`。详细规则见 [新版任务指令](TASK-COMMANDS.md)。
+每次任务命令及任务选择、上下文、召回注入和归档路由都会先调用 `POST /api/v1/teambition/status {team_id}`，以 Panel 返回的有效配置决定来源。`configured=true` 且 `default_project_id` 非空表示团队已接入 TB，响应带 `task_source=teambition` 和 `teambition_project_id`；所有 `mem:*task*` 命令自动走该唯一默认项目，`choices` 自动列 TB 任务且不查本地列表。`configured=true` 但没有默认项目时保留旧部署行为：原生任务仍是默认来源，用户可从显式 TB 入口选任务；`configured=false` 时使用原生任务。无需在客户端手填项目 ID，也不需要重启适配器。纯本地 `reset`、资产确认、团队选择和无关资产操作不依赖该状态，Panel 断网时仍可清理错误绑定。
+
+旧配置中的 `teambition_project_id` 只作为升级期冲突校验。它与 Panel 当前默认项目不一致时返回 `TB_CLIENT_CONFIG_CONFLICT`，命令在读取或写入任务前停止，需刷新或升级客户端配置。status 请求失败、响应损坏、个人授权失效或 TB 暂时不可用时同样不回退原生任务。团队解除接入后，旧 TB 绑定仅保留作历史，继续工作前必须重新选择任务或明确暂不绑定。
+
+用户选定任务后**不需要在网页手动关联**：`select_agent_task` 直接为本人 Agent 建立 TB 任务链接并绑定会话，三种选法见下文第 2 条；绑定只建立关联，不会 `prepare` 或 `claim`。历史 `task-*` ID（`task_id`、`issue.parent_id`、`issue.blocked_by`、`parent_id` 筛选）先经 `POST /api/v1/teambition/resolve {team_id,task_id,agent_id}` 解析为 `{task_id, project_id, external_id, legacy_task_id}` 并建立个人授权链接，再按 TB 执行；项目与团队有效配置不一致时返回 `TB_CROSS_PROJECT`，已绑定的跨项目 `task-tb-` ID 在 `bind/context/get` 时同样拒绝。`complete` 返回 `teambition_writeback.synced`，仅 `applied` 为 `true`。详细规则见 [新版任务指令](TASK-COMMANDS.md)。
 
 1. 用户要求从 TB 选任务时，调用 `project_session choices`。已接入团队不传参数即列出默认项目第一页，翻页只传 `teambition={page_token?,page_size?}`，`project_id` 自动取团队默认项目；`teambition={}` 仍列出已授权项目。未接入团队传 `teambition={}` 列出已授权项目，再传 `teambition={project_id,page_token?,page_size?}` 读取一页任务。两种团队的 `nextPageToken` 都原样回传直到 `complete=true`；分页令牌重复或项目混入时适配器直接报错，不把结果当成完整列表。
 2. 用户选定后调用 `select_agent_task(agent_id, expected_generation, ...)`，三种选法都由 Panel 的 `teambition/bind` 直接建立本人 Agent 与该 TB 任务的链接，不需要先在网页点“关联”：（a）从列表选定：`teambition={project_id,external_id,updated}`，三个字段分别取自列表项的 `projectId`、`id`、`updated`，已接入团队可省略 `project_id`；（b）用户直接给出 TB 原始任务 ID（从 TB 链接或任务详情复制）：`teambition={external_id}` 或 `task_id=<原始 ID>`，适配器先经 `POST /api/v1/teambition/task {team_id,task_id,project_id}` 用本人授权实时读取任务取得 `updated`，再 bind，Panel 绑定时仍会回读校验；（c）已关联过的 `task-tb-` 内部 ID 或历史 `task-*` ID 作为 `task_id` 传入，分别由 `teambition/context` 恢复或 `teambition/resolve` 解析。Panel 返回内部 `task_id`（`task-tb-` 加 32 位小写十六进制）、`agent_id`、`bound_at`、`remote_changed`；适配器核对团队、Agent、项目和外部任务 ID 一致后才持久化绑定。原始 ID 不存在（404）、未授权（401/403）或属于其他项目（`TB_TASK_PROJECT_MISMATCH`/`TB_CROSS_PROJECT`）时直接拒绝，不会当作本地任务或新建替代任务。未接入团队的显式入口仍要求三个字段齐全。
@@ -282,7 +286,7 @@ python3 agents/codex/mcp-hooks/migrate.py \
 
 后续升级先备份本地 `config.toml`、`hooks.json`、`projects.json`、私有 `config` 和每项目 `state`。运行中的数据库使用 SQLite backup API。安装器同步本地代码和 `runtime/`，保留已有项目映射、凭据、数据库和同名 MCP 的手动设置；新版本源码不会自动替换已启动进程，需重连 MCP。
 
-升级到 TB 团队自动关联版本（原始 TB ID 直接绑定、免 `project_id` 翻页、`panel_ca_file`）时，安装器会更新 `runtime/project_api.py`、`project_runtime.py`、`project_tasks.py`、`project_tools.py`、`server.py` 以及 `hook.py`、`task_commands.py`；`config.toml` 与 `hooks.json` 中的命令不变，无需改写。配置层面只需改已迁移团队的 `<key>.json`（加入 `teambition_project_id`，HTTPS 自签环境再加入 `panel_ca_file`），其他项目配置不动。重连 MCP 并重载 Hook 后生效；旧版已启动的 MCP 进程不会自动获得新契约。
+升级到 TB 团队自动关联版本（原始 TB ID 直接绑定、免 `project_id` 翻页、`panel_ca_file`）时，安装器会更新 `runtime/project_api.py`、`project_runtime.py`、`project_tasks.py`、`project_tools.py`、`server.py` 以及 `hook.py`、`task_commands.py`；`config.toml` 与 `hooks.json` 中的命令不变，无需改写。新版本从 Panel status 读取团队默认项目，`<key>.json` 无需加入 `teambition_project_id`；旧配置若保留该字段，必须与 Panel 当前默认项目一致，否则按 `TB_CLIENT_CONFIG_CONFLICT` 停止。HTTPS 自签环境再加入 `panel_ca_file`，其他项目配置不动。重连 MCP 并重载 Hook 后生效；旧版已启动的 MCP 进程不会自动获得新契约。
 
 切换安装目录前移除旧的本适配器 Hook 条目，避免双重采集，不影响其他扩展。升级任务适配器时 Panel/Core 必须有新版 `meta/issue` API。
 
