@@ -13,6 +13,7 @@ import { SkillsPage } from '@/pages/SkillsPage';
 import { ChatMemoryPage } from '@/pages/ChatMemoryPage';
 import { MembersPage } from '@/pages/MembersPage';
 import { AgentsPage } from '@/pages/AgentsPage';
+import { TaskSourcePage } from '@/pages/TaskSourcePage';
 import { ApiKeysPage } from '@/pages/ApiKeysPage';
 import { GuidePage } from '@/pages/GuidePage';
 import { AnalyticsPage } from '@/pages/AnalyticsPage';
@@ -33,6 +34,7 @@ export const routes: RouteObject[] = [
       { path: 'analytics', element: <AnalyticsPage /> },
       { path: 'team/members', element: <MembersPage /> },
       { path: 'team/agents', element: <AgentsPage /> },
+      { path: 'team/task-source', element: <TaskSourcePage /> },
       { path: 'team/api-keys', element: <ApiKeysPage /> },
       { path: 'guide', element: <GuidePage /> },
     ],

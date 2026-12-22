@@ -26,6 +26,7 @@ const PATH_TO_PAGE: Record<string, PageId> = {
   '/prototypes': 'prototypes',
   '/memory': 'chat_memory',
   '/analytics': 'analytics',
+  '/team/task-source': 'team_task_source',
   '/team/members': 'team_members',
   '/team/agents': 'team_agents',
   '/team/api-keys': 'api_keys',
@@ -46,6 +47,7 @@ function legacyHashToPath(): string | null {
   if (leaf === 'prototypes' || leaf === 'prototype') return '/prototypes';
   if (leaf === 'chat_memory' || leaf === 'memory' || leaf === 'chat-memory') return '/memory';
   if (leaf === 'agents' || leaf === 'team_agents') return '/team/agents';
+  if (leaf === 'task-source' || leaf === 'task_source') return '/team/task-source';
   if (leaf === 'team' || leaf === 'members' || leaf === 'team_members') return '/team/members';
   if (leaf === 'api_keys' || leaf === 'apikey' || leaf === 'api-keys') return '/team/api-keys';
   return null;
@@ -72,6 +74,16 @@ export function ConsoleLayout() {
       navigate(legacyPath, { replace: true });
     }
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    const params = new URLSearchParams(location.search);
+    if (location.pathname === '/' && params.get('teambition') === 'candidate') {
+      navigate(
+        { pathname: '/team/task-source', search: location.search },
+        { replace: true },
+      );
+    }
+  }, [location.pathname, location.search, navigate]);
 
   // 使用说明页为独立页（自带返回按钮与页头），不占用多标签页栏
   const isGuide = location.pathname === '/guide';
