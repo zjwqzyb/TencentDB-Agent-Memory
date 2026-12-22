@@ -341,6 +341,7 @@ def teambition_body(request, binding, operation, identifier=None):
     for key in (
         "request_id",
         "expected_revision",
+        "reason",
         "title",
         "description",
         "description_parts",
@@ -524,6 +525,16 @@ def teambition_write(request, binding, operation, external_issue, bound_task):
     ):
         raise TaskRequestRejected(
             "Teambition %s does not accept title, description, images or body" % operation
+        )
+    if "reason" in request and operation != "release":
+        raise TaskRequestRejected("TB_INVALID_REASON: reason is only accepted by release")
+    if "reason" in request and (
+        not isinstance(request["reason"], str)
+        or not request["reason"].strip()
+        or len(request["reason"]) > 500
+    ):
+        raise TaskRequestRejected(
+            "TB_INVALID_REASON: release reason must be 1-500 characters"
         )
     if operation == "create":
         title = request.get("title")

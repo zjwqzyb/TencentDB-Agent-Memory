@@ -459,7 +459,18 @@ export interface TeambitionIssueView {
   trace: {
     bound_at: string[];
     sessions: Array<{ session_id: string; bound_at: string; last_seen_at: string }>;
-    claims: Array<{ agent_id: string; state: string; at: string }>;
+    claims: Array<{
+      agent_id: string;
+      state: string;
+      at: string;
+      release?: {
+        user_id: string;
+        agent_id: string;
+        role: TeambitionClaimRelease['role'];
+        reason?: string;
+        request_id: string;
+      };
+    }>;
     acceptances: Array<{
       agent_id: string;
       at: string;
@@ -510,6 +521,17 @@ export interface TeambitionClaimRecord {
   state: 'claimed' | 'released' | 'accepted';
   claimedAt: string;
   updatedAt: string;
+  /** Who ended the claim and why. Present once the claim is no longer claimed. */
+  release?: TeambitionClaimRelease;
+}
+
+export interface TeambitionClaimRelease {
+  /** The claimant for a self release, else an owner or administrator of the claiming team. */
+  userId: string;
+  agentId: string;
+  role: 'claimant' | 'owner' | 'admin';
+  reason?: string;
+  requestId: string;
 }
 
 export interface TeambitionAcceptanceRecord {
@@ -703,11 +725,18 @@ export interface TeambitionAuthorizedAccess {
   upsertBinding(input: import('./binding-store.js').TeambitionBindingUpsert): Promise<import('./binding-store.js').TeambitionBindingRecord>;
   projectAllowed(projectId: string): void;
   grantIdentity(): TeambitionAuthorizationIdentity;
+  /** Live team and membership role of the caller, read again on every call. */
+  teamManagement(): Promise<TeambitionTeamManagement>;
   /**
     * Fails when the personal grant was removed or replaced after this access
     * was created, e.g. during a lock wait or a remote read-back.
     */
   assertGrantUnchanged(): void;
+}
+
+export interface TeambitionTeamManagement {
+  canManage: boolean;
+  role: 'owner' | 'admin' | 'member';
 }
 
 export interface TeambitionWriteResult {

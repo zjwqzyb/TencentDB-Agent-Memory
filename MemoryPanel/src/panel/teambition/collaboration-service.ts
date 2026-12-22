@@ -36,6 +36,7 @@ import {
   type TeambitionAuthorizedAccess,
   type TeambitionCaller,
   type TeambitionClaimRecord,
+  type TeambitionClaimRelease,
   type TeambitionCommentView,
   type TeambitionIssueList,
   type TeambitionIssueStage,
@@ -489,9 +490,7 @@ export class PanelTeambitionCollaborationService {
     access.assertGrantUnchanged();
     this.assertNoForeignClaim(target.record, request.agentId);
     const issue = request.issue!;
-    const existing = this.store.getWorkItem(target.record.taskId);
     const now = new Date(this.now()).toISOString();
-    const acceptance = mergeAcceptance(existing?.acceptance ?? [], issue.acceptance ?? []);
     const record = target.link
       ? target.record
       : await access.upsertBinding({
@@ -508,7 +507,9 @@ export class PanelTeambitionCollaborationService {
           now,
         });
     const link = this.linkFor(record, access, request.agentId, true);
-    const workItem: TeambitionWorkItemRecord = {
+    // Built from the latest record under the store lock, so a claim that landed
+    // during the remote read keeps its assignee and its revision stays unique.
+    await this.store.updateWorkItem(target.record.taskId, (existing) => ({
       taskId: target.record.taskId,
       teamId: target.record.teamId,
       kind: issue.kind ?? existing?.kind ?? 'enhancement',
@@ -517,7 +518,7 @@ export class PanelTeambitionCollaborationService {
       labels: issue.labels ?? existing?.labels ?? [],
       assigneeAgentId: existing?.assigneeAgentId ?? null,
       milestone: issue.milestone ?? existing?.milestone ?? '',
-      acceptance,
+      acceptance: mergeAcceptance(existing?.acceptance ?? [], issue.acceptance ?? []),
       // Known blockers are append-only here; removing one is not a prepare.
       blockedBy: [...new Set([...(existing?.blockedBy ?? []), ...(issue.blocked_by ?? [])])],
       revision: existing ? existing.revision + 1 : 0,
@@ -525,8 +526,7 @@ export class PanelTeambitionCollaborationService {
       createdByAgentId: existing?.createdByAgentId ?? request.agentId,
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,
-    };
-    await this.store.saveWorkItem(workItem);
+    }));
     access.assertGrantUnchanged();
     return this.buildView({
       access,
@@ -761,7 +761,6 @@ export class PanelTeambitionCollaborationService {
     const target = this.resolveTarget(access, request, {
       requireLink: true,
     });
-    const workItem = this.store.getWorkItem(target.record.taskId);
     const before = await access.readTask(target.record.externalId);
     access.assertGrantUnchanged();
     const expectedUpdated = request.updated;
@@ -904,13 +903,11 @@ export class PanelTeambitionCollaborationService {
       updated: after.updated ?? updated,
       now,
     });
-    if (workItem && request.issue?.stage) {
-      await this.store.saveWorkItem({
-        ...workItem,
-        stage: request.issue.stage,
-        revision: workItem.revision + 1,
-        updatedAt: now,
-      });
+    if (request.issue?.stage) {
+      const stage = request.issue.stage;
+      await this.store.updateWorkItem(target.record.taskId, (current) =>
+        current ? { ...current, stage, revision: current.revision + 1, updatedAt: now } : null,
+      );
     }
     receipt.resultRef = {
       taskId: record.taskId,
@@ -1123,16 +1120,17 @@ export class PanelTeambitionCollaborationService {
       }
     }
     access.assertGrantUnchanged();
-    const workItem = this.store.getWorkItem(target.record.taskId);
     const now = new Date(this.now()).toISOString();
-    if (workItem) {
-      await this.store.saveWorkItem({
-        ...workItem,
-        blockedBy: [...new Set([...workItem.blockedBy, ...blockers])],
-        revision: workItem.revision + 1,
-        updatedAt: now,
-      });
-    }
+    await this.store.updateWorkItem(target.record.taskId, (current) =>
+      current
+        ? {
+            ...current,
+            blockedBy: [...new Set([...current.blockedBy, ...blockers])],
+            revision: current.revision + 1,
+            updatedAt: now,
+          }
+        : null,
+    );
     const record = await access.upsertBinding({
       instanceId: access.caller.instanceId,
       teamId: access.caller.teamId,
@@ -1296,21 +1294,20 @@ export class PanelTeambitionCollaborationService {
     access: TeambitionAuthorizedAccess,
     request: TeambitionIssueRequest,
   ): Promise<TeambitionIssueView> {
+    // The operator needs no task link: an owner or administrator ends a claim
+    // on behalf of the team. Only their own grant reads the task.
     const target = this.resolveTarget(access, request, {
-      requireLink: true,
+      requireLink: false,
     });
     // Access is proven by the live read before the local claim changes.
     const detail = await access.readTask(target.record.externalId);
     access.assertGrantUnchanged();
-    if (!this.activeClaimFor(target.record, request.agentId)) {
-      throw new PanelTeambitionError('TB_NOT_CLAIMED', 409);
-    }
     const now = new Date(this.now()).toISOString();
     try {
       await this.store.withClaimLock(this.claimScopeKey(target.record), async () => {
         access.assertGrantUnchanged();
-        const currentActive = this.activeClaimFor(target.record, request.agentId);
-        if (!currentActive) throw new PanelTeambitionError('TB_NOT_CLAIMED', 409);
+        const currentActive = this.activeClaimFor(target.record);
+        const release = await this.authorizeRelease(access, request, currentActive);
         const workItem = this.store.getWorkItem(target.record.taskId);
         if (!workItem || workItem.revision !== request.expectedRevision) {
           throw new PanelTeambitionError('TB_REVISION_CONFLICT', 409, 'request_failed', {
@@ -1322,15 +1319,15 @@ export class PanelTeambitionCollaborationService {
         const index = claims.findIndex(
           (claim) =>
             claim.state === 'claimed' &&
-            claim.agentId === request.agentId &&
+            claim.agentId === currentActive!.agentId &&
             claim.teamId === target.record.teamId,
         );
         if (index < 0) throw new PanelTeambitionError('TB_NOT_CLAIMED', 409);
-        claims[index] = { ...claims[index]!, state: 'released', updatedAt: now };
+        claims[index] = { ...claims[index]!, state: 'released', updatedAt: now, release };
         await this.store.saveClaimWithWorkItem(
           target.record.taskId,
           claims,
-          workItem.assigneeAgentId === request.agentId
+          workItem.assigneeAgentId === currentActive!.agentId
             ? {
                 ...workItem,
                 assigneeAgentId: null,
@@ -1358,6 +1355,51 @@ export class PanelTeambitionCollaborationService {
       includeChildren: true,
       readinessMode: 'full',
     });
+  }
+
+  /**
+   * The claimant may end their own claim. Anyone else must be an effective
+   * owner or administrator of the claiming team, which is the caller's own
+   * team, and must state a reason. Another team's claim is never theirs to end.
+   */
+  private async authorizeRelease(
+    access: TeambitionAuthorizedAccess,
+    request: TeambitionIssueRequest,
+    active: TeambitionClaimRecord | null,
+  ): Promise<TeambitionClaimRelease> {
+    if (!active) throw new PanelTeambitionError('TB_NOT_CLAIMED', 409);
+    if (active.teamId !== access.caller.teamId) {
+      throw new PanelTeambitionError('TB_RELEASE_FORBIDDEN', 403, 'request_failed', {
+        reason: 'other_team',
+        agent_id: active.agentId,
+      });
+    }
+    const operator = {
+      userId: access.memhubUserId,
+      agentId: request.agentId,
+      requestId: request.requestId!,
+    };
+    if (active.agentId === request.agentId) {
+      return {
+        ...operator,
+        role: 'claimant',
+        ...(request.reason ? { reason: request.reason } : {}),
+      };
+    }
+    const management = await access.teamManagement();
+    if (!management.canManage) {
+      throw new PanelTeambitionError('TB_RELEASE_FORBIDDEN', 403, 'request_failed', {
+        reason: 'not_claimant_or_manager',
+      });
+    }
+    if (!request.reason) {
+      throw new PanelTeambitionError('TB_RELEASE_REASON_REQUIRED', 400);
+    }
+    return {
+      ...operator,
+      role: management.role === 'owner' ? 'owner' : 'admin',
+      reason: request.reason,
+    };
   }
 
   private async completeIssue(
@@ -1955,14 +1997,18 @@ export class PanelTeambitionCollaborationService {
       this.assertAttachmentsSettled(record.taskId, receipt, this.store.getAttachments(record.taskId));
       // A stage change is mirrored into the local work item in the direct
       // path; a confirmed retry must leave the same local state behind.
-      const workItem = this.store.getWorkItem(record.taskId);
-      if (workItem && request.issue?.stage && workItem.stage !== request.issue.stage) {
-        await this.store.saveWorkItem({
-          ...workItem,
-          stage: request.issue.stage,
-          revision: workItem.revision + 1,
-          updatedAt: new Date(this.now()).toISOString(),
-        });
+      const stage = request.issue?.stage;
+      if (stage) {
+        await this.store.updateWorkItem(record.taskId, (current) =>
+          current && current.stage !== stage
+            ? {
+                ...current,
+                stage,
+                revision: current.revision + 1,
+                updatedAt: new Date(this.now()).toISOString(),
+              }
+            : null,
+        );
       }
       await this.store.saveOperation({
         ...receipt,
@@ -3093,6 +3139,17 @@ export class PanelTeambitionCollaborationService {
         agent_id: claim.agentId,
         state: claim.state,
         at: claim.updatedAt,
+        ...(claim.release
+          ? {
+              release: {
+                user_id: claim.release.userId,
+                agent_id: claim.release.agentId,
+                role: claim.release.role,
+                ...(claim.release.reason ? { reason: claim.release.reason } : {}),
+                request_id: claim.release.requestId,
+              },
+            }
+          : {}),
       })),
       acceptances: acceptances
         .filter(
@@ -3845,6 +3902,7 @@ export class PanelTeambitionCollaborationService {
             externalId: request.externalId,
             updated: request.updated,
             expectedRevision: request.expectedRevision,
+            reason: request.reason,
             title: request.title,
             description: request.description,
             body: request.body,

@@ -51,6 +51,7 @@ Teambition（TB）任务由 TB 维护内容与业务状态，Memhub 只保存内
 7. `complete` 只把 Memhub 本地 `work_item.stage` 置为 `done` 并回写验收摘要，TB 业务状态不变，阻塞也不会因此解除；需要解除阻塞时由业务人员在 TB 实际关闭任务。返回视图的 `issue.parent_id` 是父任务的内部 `task-tb-` ID。
 8. 写开关关闭时 `prepare/claim/release/complete` 仍记录本地状态，`create/update/comment` 和回写返回 `TB_WRITE_DISABLED`，不得伪装成功。TB 的 `create/update` 支持 `images` + `description_parts`；`attachments.remote[].state=disabled` 表示图片仅保存在 Memhub，未上传 TB。TB 的 `comment` 支持 `body` + `images`，图片仅在 `PANEL_TEAMBITION_ATTACHMENT_WRITE_ENABLED=true` 且当前用户具有 TB 个人写授权时作为评论附件上传，不接受 `description_parts`；带图请求最长等待 60 秒。评论回读活动中的 `files` 可能只有 `id`；最终以 `attachments.remote` 状态为准，结果不明时用同一 `request_id` 对账，普通评论视图不保证有 `files`。
 9. 返回 `Teambition access rejected` 表示授权缺失、已撤销或任务未关联本人 Agent：告知用户在 Panel 重新授权后重试，或用 `mem:session-reset` 解除绑定；不要猜测任务内容，也不要改用本地任务。本地任务仍不得把 TB 任务作为 `parent_id/blocked_by`。
+10. `operation=release` 结束本人 Agent 的领取。替其他 Agent 释放时，调用者必须是领取方团队的有效所有者或管理员，并传 `reason`（1–500 字）；Panel 在 `trace.claims[].release` 记录操作者、角色、原因、时间和 `request_id`。其他团队管理员返回 `TB_RELEASE_FORBIDDEN`，缺少原因返回 `TB_RELEASE_REASON_REQUIRED`，`expected_revision` 过期返回 `TB_REVISION_CONFLICT`，旧释放不会解除后来产生的新领取。`reason` 在其他操作上一律拒绝。释放不改变任务完成状态，也不借用他人授权。
 
 ## 创建和更新时插入图片
 

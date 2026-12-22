@@ -217,6 +217,73 @@ describe('cross-process Teambition claims', () => {
     expect(claimResult.body!.message).toBe('TB_ALREADY_CLAIMED');
   }, 30_000);
 
+  it('keeps the claimant on the work item when another process updates it from a stale snapshot', async () => {
+    const sharedStoreDirectory = mkdtempSync(join(tmpdir(), 'tb64-cross-process-stale-'));
+    directories.push(sharedStoreDirectory);
+    const claimant = await startWorker({
+      teamId: 'team-a',
+      agentId: 'agent-a',
+      user: 'a',
+      sharedStoreDirectory,
+    });
+    const updater = await startWorker({
+      teamId: 'team-a',
+      agentId: 'agent-b',
+      user: 'b',
+      sharedStoreDirectory,
+      prepare: false,
+    });
+    const bound = nextMessage<WorkerResponse & { type: 'bind-result' }>(
+      updater.child,
+      'bind-result',
+    );
+    updater.child.send({ type: 'bind', externalId: 'task-cross-team-process' });
+    expect((await bound).status).toBe(200);
+
+    // The updater reads work item revision 0 and then waits before the remote read.
+    const paused = nextMessage(updater.child, 'paused');
+    const updated = nextMessage<WorkerResponse & { type: 'update-result' }>(
+      updater.child,
+      'update-result',
+    );
+    updater.child.send({
+      type: 'update',
+      requestId: 'update-from-stale-snapshot',
+      stage: 'in_progress',
+      pauseBeforeWrite: true,
+    });
+    await paused;
+
+    const claimed = nextMessage<WorkerResponse & { type: 'claim-result' }>(
+      claimant.child,
+      'claim-result',
+    );
+    claimant.child.send({ type: 'claim', requestId: 'claim-before-stale-update' });
+    expect((await claimed).status).toBe(200);
+
+    updater.child.send({ type: 'resume' });
+    const result = await updated;
+    expect(result.status).toBe(200);
+    expect(result.body!.data!.work_item).toMatchObject({
+      stage: 'in_progress',
+      assignee_agent_id: 'agent-a',
+      revision: 2,
+    });
+
+    const observed = nextMessage<WorkerResponse & { type: 'get-result' }>(
+      claimant.child,
+      'get-result',
+    );
+    claimant.child.send({ type: 'get' });
+    const view = (await observed).body!.data!;
+    expect(view.claim).toMatchObject({ agent_id: 'agent-a', state: 'claimed' });
+    expect(view.work_item).toMatchObject({
+      stage: 'in_progress',
+      assignee_agent_id: 'agent-a',
+      revision: 2,
+    });
+  }, 30_000);
+
   it('preserves two task bindings committed from stale snapshots in different Panel processes', async () => {
     const sharedStoreDirectory = mkdtempSync(join(tmpdir(), 'tb64-binding-process-'));
     directories.push(sharedStoreDirectory);

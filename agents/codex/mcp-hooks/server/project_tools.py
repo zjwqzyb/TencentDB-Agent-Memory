@@ -208,6 +208,7 @@ TOOLS = [
         "For attachments.remote[].state=disabled, reason=attachment_write_disabled means stored only in Memhub and not uploaded to Teambition; any other reason, including TB_ATTACHMENT_UPLOAD_REJECTED or TB_ATTACHMENT_NOT_APPLIED, is an upload failure or not-applied outcome and must not be described as local-only or uploaded. "
         "On TB_ATTACHMENT_INDETERMINATE or attachments.remote[].state=indeterminate, automatically reconcile read-only with get or operation=trace. Report success only if reconciliation confirms every current image applied; if still unknown, say so and retain the original request_id. Never rotate request_id or resend as a new write. "
         "Teambition writes may be disabled by deployment: prepare/claim/release/complete still record local state, while create/update/comment and writeback return TB_WRITE_DISABLED and must not be reported as synced. "
+        "operation=release ends the caller's own claim; to end another agent's claim the caller must be an effective owner or administrator of the claiming team and must pass reason (1-500 characters), which Panel records with the operator, time and request_id in trace.claims[].release. Another team's administrator is refused with TB_RELEASE_FORBIDDEN, a missing reason with TB_RELEASE_REASON_REQUIRED, and a stale expected_revision with TB_REVISION_CONFLICT, so an old release never ends a later claim. reason is rejected on every other operation. "
         "Add Teambition blockers with operation=dependency: pass issue.blocked_by (internal task-tb- IDs), teambition.updated copied from the latest read, request_id and the expected_revision returned by that read. create/update reject issue.blocked_by with TB_DEPENDENCY_REQUIRES_OPERATION. Handle TB_REMOTE_VERSION_REQUIRED, TB_REMOTE_CHANGED, TB_REVISION_CONFLICT, TB_DEPENDENCY_CYCLE and TB_GRAPH_INCOMPLETE by re-reading; never retry a stale version automatically. "
         "Create links the current Agent without changing the session binding. "
         "For create/update, place uploaded images anywhere in Markdown using description_parts. "
@@ -295,6 +296,12 @@ TOOLS = [
                 "minLength": 1,
                 "maxLength": 20000,
                 "description": "Comment body. A Teambition comment accepts body plus images; description_parts is not accepted.",
+            },
+            "reason": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 500,
+                "description": "Release only. Required when an owner or administrator ends another agent's claim; recorded as the audit reason. Rejected by every other operation.",
             },
             "status": {
                 **enum("running", "completed", *STAGES),

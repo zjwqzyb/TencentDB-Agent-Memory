@@ -1225,6 +1225,71 @@ class TeambitionSelectionTests(TeambitionFakeMixin, unittest.TestCase):
         self.assertEqual(claim_body["expected_revision"], 0)
         self.assertEqual(claim_body["task_id"], bound)
 
+    def test_release_forwards_reason_and_rejects_it_on_other_operations(self):
+        self.select_stage()
+        bound = self.bind()["task"]["task_id"]
+        rt.run(
+            {
+                "action": "task",
+                "operation": "prepare",
+                "session_id": "tb-test",
+                "request_id": "prepare-1",
+                "issue": {
+                    "kind": "enhancement",
+                    "triage": "ready-for-agent",
+                    "stage": "todo",
+                    "acceptance": [{"text": "验收通过", "done": False}],
+                },
+            }
+        )
+        rt.run(
+            {
+                "action": "task",
+                "operation": "claim",
+                "session_id": "tb-test",
+                "request_id": "claim-1",
+                "expected_revision": 0,
+            }
+        )
+        with self.assertRaisesRegex(TaskRequestRejected, "TB_INVALID_REASON"):
+            rt.run(
+                {
+                    "action": "task",
+                    "operation": "claim",
+                    "session_id": "tb-test",
+                    "request_id": "claim-2",
+                    "expected_revision": 1,
+                    "reason": "not allowed here",
+                }
+            )
+        with self.assertRaisesRegex(TaskRequestRejected, "TB_INVALID_REASON"):
+            rt.run(
+                {
+                    "action": "task",
+                    "operation": "release",
+                    "session_id": "tb-test",
+                    "request_id": "release-0",
+                    "expected_revision": 1,
+                    "reason": "   ",
+                }
+            )
+        released = rt.run(
+            {
+                "action": "task",
+                "operation": "release",
+                "session_id": "tb-test",
+                "request_id": "release-1",
+                "expected_revision": 1,
+                "reason": "原领取者已离职，交接给其他 Agent",
+            }
+        )
+        self.assertIsNone(released["claim"])
+        release_body = [body for op, body in self.tb_operations if op == "release"][-1]
+        self.assertEqual(release_body["reason"], "原领取者已离职，交接给其他 Agent")
+        self.assertEqual(release_body["task_id"], bound)
+        # Both refused requests were rejected before any Panel call.
+        self.assertEqual([op for op, _ in self.tb_operations].count("release"), 1)
+
     def test_create_subtask_then_add_dependency_with_latest_revision(self):
         self.select_stage()
         bound = self.bind()["task"]["task_id"]
