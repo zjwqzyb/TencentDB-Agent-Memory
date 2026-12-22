@@ -45,6 +45,51 @@ describe('Teambition candidate project verification', () => {
     expect(ORG).toBe('org-a');
   });
 
+  it('keeps deployment management and the default project visible for an integrated team', async () => {
+    const h = harness({
+      scopes: [{
+        teamId: 'team-a',
+        organizationId: ORG,
+        projectIds: [PROJECT],
+        defaultProjectId: PROJECT,
+      }],
+    });
+
+    const result = await h.post('admin/status', 'a', {});
+
+    expect(result.body.data).toEqual({
+      configured: true,
+      connected: false,
+      oauth_available: true,
+      can_manage: true,
+      management_source: 'deployment',
+      default_project_id: PROJECT,
+      candidate: null,
+    });
+    expect((await h.post('status', 'a', {})).body.data).toEqual({
+      configured: true,
+      connected: false,
+      default_project_id: PROJECT,
+    });
+  });
+
+  it('lets an ordinary member read management status without exposing a candidate', async () => {
+    const h = harness({ scopes: [] });
+    const pending = await h.startCandidate('a', PROJECT, { organizationId: ORG });
+    h.memberRoles.set('usr-b', 'member');
+
+    const result = await h.post('admin/status', 'b', {});
+
+    expect(result.response.status).toBe(200);
+    expect(result.body.data).toMatchObject({
+      configured: false,
+      oauth_available: true,
+      can_manage: false,
+      candidate: null,
+    });
+    expect(JSON.stringify(result.body.data)).not.toContain(pending.candidateId);
+  });
+
   it('starts candidate OAuth without a preset team and keeps candidate access out of task routes', async () => {
     const h = harness({ scopes: [], writeEnabled: true });
 
