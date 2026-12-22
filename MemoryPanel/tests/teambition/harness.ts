@@ -349,7 +349,12 @@ export interface TeambitionHarness {
     project: string,
     options?: { teamId?: string; organizationId?: string },
   ): Promise<PendingCandidateAuthorization>;
-  callback(pending: PendingAuthorization, overrides?: { cookie?: string; state?: string; returnTo?: string }): Promise<Response>;
+  callback(pending: PendingAuthorization, overrides?: {
+    cookie?: string;
+    state?: string;
+    returnTo?: string;
+    error?: string;
+  }): Promise<Response>;
   post(
     path: string,
     user: HarnessUser,
@@ -1554,6 +1559,7 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
     },
     async callback(pending, overrides = {}) {
       const query = new URLSearchParams({ code: pending.code, state: overrides.state ?? pending.state });
+      if (overrides.error) query.set('error', overrides.error);
       if (overrides.returnTo) query.set('return_to', overrides.returnTo);
       const cookie = overrides.cookie === '' ? undefined : (overrides.cookie ?? pending.cookie);
       return app.request(`${API_PREFIX}/teambition/callback?${query}`, {

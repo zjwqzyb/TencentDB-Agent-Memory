@@ -443,6 +443,18 @@ describe('Teambition candidate project verification', () => {
     expect((await h.post('admin/candidates/current', 'a', {})).body.data).toBeNull();
   });
 
+  it('records an OAuth denial for a candidate callback that has no authorization code', async () => {
+    const h = harness({ scopes: [] });
+    const pending = await h.startCandidate('a', PROJECT, { organizationId: ORG });
+
+    const callback = await h.callback(pending, { error: 'access_denied' });
+
+    expect(callback.headers.get('location')).toContain('outcome=failed&reason=AUTHORIZATION_DENIED');
+    expect(h.tokenBodies).toHaveLength(0);
+    expect((await h.post('admin/candidates/current', 'a', {})).body.data)
+      .toMatchObject({ candidate_id: pending.candidateId, status: 'failed' });
+  });
+
   it('uses the exact project id when two projects have the same name', async () => {
     const h = harness({ scopes: [] });
     h.projects.set(PROJECT, { name: '同名项目', isArchived: false, isSuspended: false });

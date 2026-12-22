@@ -486,12 +486,22 @@ export class PanelTeambitionService {
     if (record.version !== input.version) {
       throw new PanelTeambitionError('TB_CANDIDATE_CHANGED', 409, 'authorization_changed');
     }
+    if (record.expiresAt <= this.now()) {
+      const failure = { code: 'AUTHORIZATION_CHANGED', message: '候选已过期，请重新发起验证' };
+      this.failCandidateRecord(record, failure);
+      throw new PanelTeambitionError(
+        'TB_CANDIDATE_VALIDATION_FAILED',
+        409,
+        'request_failed',
+        { ...failure },
+      );
+    }
     if (record.status === 'confirmed') return this.candidateView(record);
     if (record.status !== 'validated') {
       throw new PanelTeambitionError('TB_CANDIDATE_CHANGED', 409, 'authorization_changed');
     }
-    if (record.expiresAt <= this.now() || !record.tokenSet || !record.tbUserId) {
-      const failure = { code: 'AUTHORIZATION_CHANGED', message: '候选已过期，请重新发起验证' };
+    if (!record.tokenSet || !record.tbUserId) {
+      const failure = { code: 'AUTHORIZATION_CHANGED', message: '候选凭据已失效，请重新发起验证' };
       this.failCandidateRecord(record, failure);
       throw new PanelTeambitionError(
         'TB_CANDIDATE_VALIDATION_FAILED',
@@ -851,27 +861,32 @@ export class PanelTeambitionService {
     try {
       if (!this.resolvedConfig || !this.config.enabled) throw requestError('disabled');
       phase = 'request';
+      const stateKey = validOpaqueValue(input.state, 256)
+        ? hashToken(input.state)
+        : null;
+      if (
+        stateKey &&
+        (this.candidatePending.has(stateKey) || this.candidateStateIndex.has(stateKey))
+      ) {
+        return this.completeCandidateCallback(input, stateKey);
+      }
       if (input.error) throw requestError('authorization_denied');
       if (!validOpaqueValue(input.state, 256) || !validOpaqueValue(input.code, 8192)) {
         throw requestError('invalid_callback');
       }
       phase = 'browser_binding';
-      const stateKey = hashToken(input.state!);
-      if (this.candidatePending.has(stateKey) || this.candidateStateIndex.has(stateKey)) {
-        return this.completeCandidateCallback(input, stateKey);
-      }
-      const pending = this.pending.get(stateKey);
+      const pending = this.pending.get(stateKey!);
       if (
         !pending ||
         pending.expiresAt <= this.now() ||
         !input.browserToken ||
         !hashesEqual(pending.browserHash, hashToken(input.browserToken))
       ) {
-        this.pending.delete(stateKey);
+        this.pending.delete(stateKey!);
         throw requestError('browser_binding_required');
       }
       // Consume before any network call. A failed exchange requires a fresh start.
-      this.pending.delete(stateKey);
+      this.pending.delete(stateKey!);
       phase = 'issuer';
       if (input.iss !== undefined && input.iss !== this.resolvedConfig.issuer) {
         throw requestError('issuer_mismatch');
