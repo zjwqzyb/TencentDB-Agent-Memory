@@ -98,6 +98,13 @@ import {
   type TeambitionStatusMappingContext,
 } from './status-mapping-service.js';
 
+interface ManagementMigrationProjectCheckState {
+  check: TeambitionManagementMigrationProjectCheck;
+  stateDigest: string;
+  claimDigest: string;
+  pendingDigest: string;
+}
+
 const BROWSER_COOKIE_NAME = 'tdai_tb_oauth';
 const WORKBENCH_PATH = '/#/';
 const MAX_PENDING = 1000;
@@ -574,7 +581,10 @@ export class PanelTeambitionService {
     }
     const target = await this.verifyChangeTarget(caller, memhubUserId, { targetProjectId });
     const removedProjectIds = deployment.projectIds.filter((projectId) => projectId !== targetProjectId);
-    const projectChecks = await this.managementMigrationProjectChecks(caller, removedProjectIds);
+    const projectChecks = (await this.managementMigrationProjectCheckStates(
+      caller,
+      removedProjectIds,
+    )).map(({ check }) => check);
     const statusMapping = await this.managementMigrationStatusMapping(
       caller,
       deployment,
@@ -608,11 +618,23 @@ export class PanelTeambitionService {
     },
   ): Promise<TeambitionManagementMigrationResult> {
     const memhubUserId = await this.authenticateTeamMember(caller);
+    const pendingWriteAudit: TeambitionManagementMigrationPendingWriteAudit[] = [];
     try {
-      return await this.managementMigrationCommitInternal(caller, input, memhubUserId);
+      return await this.managementMigrationCommitInternal(
+        caller,
+        input,
+        memhubUserId,
+        pendingWriteAudit,
+      );
     } catch (err) {
       if (err instanceof PanelTeambitionError) {
-        this.appendManagementMigrationFailure(caller, input, memhubUserId, err.code);
+        this.appendManagementMigrationFailure(
+          caller,
+          input,
+          memhubUserId,
+          err.code,
+          pendingWriteAudit,
+        );
       }
       throw err;
     }
@@ -631,6 +653,7 @@ export class PanelTeambitionService {
       pendingWriteReason?: string;
     },
     memhubUserId: string,
+    pendingWriteAudit: TeambitionManagementMigrationPendingWriteAudit[],
   ): Promise<TeambitionManagementMigrationResult> {
     await this.requireTeamManager(caller, memhubUserId);
     const replay = await this.managementMigrationReplay(caller, input);
@@ -669,7 +692,12 @@ export class PanelTeambitionService {
       projectId: input.targetProjectId,
       expectedRevision: input.expectedStatusMappingRevision,
     });
-    const projectChecks = await this.managementMigrationProjectChecks(caller, removedProjectIds);
+    const projectCheckStates = await this.managementMigrationProjectCheckStates(
+      caller,
+      removedProjectIds,
+    );
+    const projectChecks = projectCheckStates.map(({ check }) => check);
+    this.setMigrationPendingWriteAudit(pendingWriteAudit, projectCheckStates, input);
     this.assertMigrationProjectChecks(projectChecks);
     this.assertMigrationPendingWriteConfirmations(projectChecks, input);
 
@@ -699,6 +727,8 @@ export class PanelTeambitionService {
           userId: memhubUserId,
           requestId: input.requestId,
           now,
+          pendingWriteConfirmations: pendingWriteAudit,
+          pendingWriteReason: input.pendingWriteReason,
           beforeCommit: async () => {
             await this.requireTeamManager(caller, memhubUserId);
             const currentDeployment = this.requireDeploymentScopeForMigration(caller);
@@ -730,10 +760,12 @@ export class PanelTeambitionService {
             if (mapping.revision !== initialMapping.revision) {
               throw new PanelTeambitionError('TB_STATUS_MAPPING_CHANGED', 409, 'request_failed');
             }
-            const checks = await this.managementMigrationProjectChecks(
+            const checkStates = await this.managementMigrationProjectCheckStates(
               caller,
               currentDeployment.projectIds.filter((projectId) => projectId !== input.targetProjectId),
             );
+            const checks = checkStates.map(({ check }) => check);
+            this.setMigrationPendingWriteAudit(pendingWriteAudit, checkStates, input);
             this.assertMigrationProjectChecks(checks);
             this.assertMigrationPendingWriteConfirmations(checks, input);
           },
@@ -849,41 +881,46 @@ export class PanelTeambitionService {
     return scope;
   }
 
-  private async managementMigrationProjectChecks(
+  private async managementMigrationProjectCheckStates(
     caller: TeambitionCaller,
     removedProjectIds: string[],
-  ): Promise<TeambitionManagementMigrationProjectCheck[]> {
-    const checks: TeambitionManagementMigrationProjectCheck[] = [];
+  ): Promise<ManagementMigrationProjectCheckState[]> {
+    const checks: ManagementMigrationProjectCheckState[] = [];
     for (const projectId of removedProjectIds) {
       const preview = await this.collaboration.changeImpactPreview(caller, { projectId });
       checks.push({
-        project_id: projectId,
-        active_claims: preview.claims.items.map((claim) => ({
-          task_id: claim.task_id,
-          external_id: claim.external_id,
-          agent_id: claim.agent_id,
-          user_id: claim.user_id,
-          state: 'claimed' as const,
-          claimed_at: claim.claimed_at,
-          updated_at: claim.updated_at,
-        })),
-        pending_writes: preview.pending_operations.items
-          .filter((operation) => operation.state === 'pending' || operation.state === 'indeterminate')
-          .map((operation) => ({
-            confirmation_id: preview.confirmation.id,
-            request_id: operation.request_id,
-            operation: operation.operation,
-            task_id: operation.task_id,
-            agent_id: operation.agent_id,
-            user_id: operation.user_id,
-            state: operation.state as 'pending' | 'indeterminate',
-            updated_at: operation.updated_at,
-            reconciliation: { ...operation.reconciliation },
+        stateDigest: preview.confirmation.state_digest,
+        claimDigest: preview.confirmation.claim_digest,
+        pendingDigest: preview.confirmation.pending_digest,
+        check: {
+          project_id: projectId,
+          active_claims: preview.claims.items.map((claim) => ({
+            task_id: claim.task_id,
+            external_id: claim.external_id,
+            agent_id: claim.agent_id,
+            user_id: claim.user_id,
+            state: 'claimed' as const,
+            claimed_at: claim.claimed_at,
+            updated_at: claim.updated_at,
           })),
-        old_session_count: preview.tasks.items.reduce(
-          (total, task) => total + task.sessions.length,
-          0,
-        ),
+          pending_writes: preview.pending_operations.items
+            .filter((operation) => operation.state === 'pending' || operation.state === 'indeterminate')
+            .map((operation) => ({
+              confirmation_id: preview.confirmation.id,
+              request_id: operation.request_id,
+              operation: operation.operation,
+              task_id: operation.task_id,
+              agent_id: operation.agent_id,
+              user_id: operation.user_id,
+              state: operation.state as 'pending' | 'indeterminate',
+              updated_at: operation.updated_at,
+              reconciliation: { ...operation.reconciliation },
+            })),
+          old_session_count: preview.tasks.items.reduce(
+            (total, task) => total + task.sessions.length,
+            0,
+          ),
+        },
       });
     }
     return checks;
@@ -953,11 +990,43 @@ export class PanelTeambitionService {
     }
   }
 
+  private setMigrationPendingWriteAudit(
+    target: TeambitionManagementMigrationPendingWriteAudit[],
+    states: ManagementMigrationProjectCheckState[],
+    input: { requestId: string; pendingWriteReason?: string },
+  ): void {
+    const reason = input.pendingWriteReason?.trim() || null;
+    const confirmedAt = new Date(this.now()).toISOString();
+    const audits = states
+      .filter(({ check }) => check.pending_writes.length > 0)
+      .map(({ check, stateDigest, claimDigest, pendingDigest }) => ({
+        project_id: check.project_id,
+        confirmation_id: check.pending_writes[0]!.confirmation_id,
+        confirmation_request_id: input.requestId,
+        reason,
+        state_digest: stateDigest,
+        claim_digest: claimDigest,
+        pending_digest: pendingDigest,
+        confirmed_at: confirmedAt,
+        pending_writes: check.pending_writes.map((write) => ({
+          ...write,
+          reconciliation: { ...write.reconciliation },
+        })),
+      }));
+    target.length = 0;
+    target.push(...audits);
+  }
+
   private appendManagementMigrationFailure(
     caller: TeambitionCaller,
-    input: { targetProjectId: string; requestId: string },
+    input: {
+      targetProjectId: string;
+      requestId: string;
+      pendingWriteReason?: string;
+    },
     memhubUserId: string,
     errorCode: string,
+    pendingWriteAudit: TeambitionManagementMigrationPendingWriteAudit[],
   ): void {
     let organizationId = '';
     try {
@@ -977,6 +1046,8 @@ export class PanelTeambitionService {
       requestId: input.requestId,
       now: new Date(this.now()).toISOString(),
       action: 'migrate_management',
+      pendingWriteConfirmations: pendingWriteAudit,
+      pendingWriteReason: input.pendingWriteReason,
     });
   }
 

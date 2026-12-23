@@ -354,6 +354,8 @@ export class FileTeambitionTeamConfigurationStore {
     userId: string;
     requestId: string;
     now: string;
+    pendingWriteConfirmations?: TeambitionManagementMigrationPendingWriteAudit[];
+    pendingWriteReason?: string;
     beforeCommit?: () => Promise<void>;
   }): Promise<TeambitionTeamConfigurationRecord> {
     return withStoreFileLock(this.filePath, `${this.filePath}.lock`, async () => {
@@ -410,6 +412,20 @@ export class FileTeambitionTeamConfigurationStore {
         beforeRevision: 0,
         afterRevision: record.revision,
         result: 'applied',
+        ...(input.pendingWriteConfirmations
+          ? {
+              pendingWriteConfirmations: input.pendingWriteConfirmations.map((item) => ({
+                ...item,
+                pending_writes: item.pending_writes.map((write) => ({
+                  ...write,
+                  reconciliation: { ...write.reconciliation },
+                })),
+              })),
+            }
+          : {}),
+        ...(input.pendingWriteReason === undefined
+          ? {}
+          : { pendingWriteReason: input.pendingWriteReason }),
         createdAt: input.now,
       };
       const previous = this.fileSnapshot();
