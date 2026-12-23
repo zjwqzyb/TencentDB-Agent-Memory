@@ -1,4 +1,4 @@
-import { readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Hono } from 'hono';
@@ -386,6 +386,17 @@ describe('Teambition change impact preview', () => {
     });
     expect(missingReason.response.status).toBe(400);
     expect(missingReason.body.message).toBe('TB_CHANGE_REASON_REQUIRED');
+
+    const credentialReason = await created.post('admin/change/confirm', 'a', {
+      project_id: PROJECT,
+      confirmation_id: confirmationId,
+      reason: 'Authorization: Bearer tb-access-value',
+    });
+    expect(credentialReason.response.status).toBe(400);
+    expect(credentialReason.body.message).toBe('INVALID_REASON');
+    expect(JSON.stringify(credentialReason.body)).not.toContain('tb-access-value');
+    expect(existsSync(join(created.directory, 'collaboration.change-confirmations.json')))
+      .toBe(false);
 
     const confirmed = await created.post('admin/change/confirm', 'a', {
       project_id: PROJECT,
