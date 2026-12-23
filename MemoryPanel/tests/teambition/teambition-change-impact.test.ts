@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { Hono } from 'hono';
 import type { PanelDeps } from '../../src/panel/panel-deps.js';
 import { buildPanelApp } from '../../src/panel/http/app.js';
+import { teambitionOperationKey } from '../../src/panel/teambition/collaboration-store.js';
 import { API_PREFIX, DEFAULT_UPDATED, ORG, PROJECT, TEAM, createTeambitionHarness, taskFixture, type TeambitionHarness } from './harness.js';
 import { registerTeambitionChangePreviewRoutes } from '../../src/panel/http/routes/teambition-change-preview.js';
 
@@ -87,12 +88,55 @@ function seedUnknownOperation(
   const stored = JSON.parse(readFileSync(storePath, 'utf8')) as {
     operations: Array<Record<string, unknown>>;
   };
+  const key = teambitionOperationKey({
+    instanceId: 'instance-a',
+    teamId: TEAM,
+    userId: 'usr-a',
+    agentId: 'agent-a',
+    requestId,
+  });
   stored.operations.push({
-    key: `op-${requestId}`,
+    key,
     requestId,
     operation: 'comment',
     taskId,
     projectId,
+    teamId: TEAM,
+    userId: 'usr-a',
+    agentId: 'agent-a',
+    tbUserId: 'tb-a',
+    digest: 'a'.repeat(64),
+    state: 'indeterminate',
+    createdAt: '2026-12-22T00:00:00.000Z',
+    updatedAt: '2026-12-22T00:00:00.000Z',
+  });
+  writeFileSync(storePath, JSON.stringify(stored, null, 2));
+}
+
+function seedScopedOperation(input: {
+  instanceId: string;
+  requestId: string;
+  taskId?: string;
+  projectId?: string;
+}): void {
+  const created = harnesses[harnesses.length - 1]!;
+  const storePath = join(created.directory, 'collaboration.json');
+  const stored = JSON.parse(readFileSync(storePath, 'utf8')) as {
+    operations: Array<Record<string, unknown>>;
+  };
+  const key = teambitionOperationKey({
+    instanceId: input.instanceId,
+    teamId: TEAM,
+    userId: 'usr-a',
+    agentId: 'agent-a',
+    requestId: input.requestId,
+  });
+  stored.operations.push({
+    key,
+    requestId: input.requestId,
+    operation: 'comment',
+    ...(input.taskId === undefined ? {} : { taskId: input.taskId }),
+    ...(input.projectId === undefined ? {} : { projectId: input.projectId }),
     teamId: TEAM,
     userId: 'usr-a',
     agentId: 'agent-a',
@@ -323,6 +367,63 @@ describe('Teambition change impact preview', () => {
     expect(stale.body.message).toBe('TB_CHANGE_STATE_CHANGED');
     expect((await created.post('admin/status', 'a', {})).body.data).toMatchObject({
       configured: true,
+    });
+  });
+
+  it('scopes pending operations to the current instance and project', async () => {
+    const created = harness();
+    await connect(created);
+    const taskId = await boundTask(created);
+    const otherProjectTask = await created.post('bind', 'a', {
+      agent_id: 'agent-a',
+      project_id: OTHER_PROJECT,
+      external_id: 'task-other-project',
+      updated: DEFAULT_UPDATED,
+    });
+    expect(otherProjectTask.response.status).toBe(200);
+
+    seedScopedOperation({
+      instanceId: 'instance-a',
+      requestId: 'own-task-operation',
+      taskId,
+    });
+    seedScopedOperation({
+      instanceId: 'instance-b',
+      requestId: 'other-instance-no-task',
+      projectId: PROJECT,
+    });
+    seedScopedOperation({
+      instanceId: 'instance-b',
+      requestId: 'other-instance-task',
+      taskId,
+      projectId: PROJECT,
+    });
+    seedScopedOperation({
+      instanceId: 'instance-a',
+      requestId: 'other-project-operation',
+      taskId: otherProjectTask.body.data!.task_id as string,
+    });
+
+    const preview = await created.post('admin/change/preview', 'a', {
+      project_id: PROJECT,
+    });
+    expect(preview.response.status).toBe(200);
+    expect(preview.body.data).toMatchObject({
+      pending_operations: {
+        total: 1,
+        items: [{ request_id: 'own-task-operation' }],
+      },
+    });
+
+    const otherProjectPreview = await created.post('admin/change/preview', 'a', {
+      project_id: OTHER_PROJECT,
+    });
+    expect(otherProjectPreview.response.status).toBe(200);
+    expect(otherProjectPreview.body.data).toMatchObject({
+      pending_operations: {
+        total: 1,
+        items: [{ request_id: 'other-project-operation' }],
+      },
     });
   });
 });

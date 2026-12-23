@@ -94,6 +94,26 @@ export function teambitionClaimScopeKey(identity: {
     .slice(0, 32)}`;
 }
 
+export function teambitionOperationKey(input: {
+  instanceId: string;
+  teamId: string;
+  userId: string;
+  agentId: string;
+  requestId: string;
+}): string {
+  return createHash('sha256')
+    .update(
+      JSON.stringify([
+        input.instanceId,
+        input.teamId,
+        input.userId,
+        input.agentId,
+        input.requestId,
+      ]),
+    )
+    .digest('hex');
+}
+
 /**
  * Memhub-side collaboration records for Teambition tasks.
  *
@@ -303,9 +323,19 @@ export class FileTeambitionCollaborationStore {
   }
 
   /** All operation receipts of one team, including an unbound create still being reconciled. */
-  listOperationsForTeam(teamId: string): TeambitionOperationReceipt[] {
+  listOperationsForTeam(instanceId: string, teamId: string): TeambitionOperationReceipt[] {
     return [...this.operations.values()]
       .filter((receipt) => receipt.teamId === teamId)
+      // The receipt key is the durable instance scope, including legacy records.
+      .filter((receipt) =>
+        receipt.key === teambitionOperationKey({
+          instanceId,
+          teamId: receipt.teamId,
+          userId: receipt.userId,
+          agentId: receipt.agentId,
+          requestId: receipt.requestId,
+        }),
+      )
       .map((receipt) => ({ ...receipt }))
       .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
   }
