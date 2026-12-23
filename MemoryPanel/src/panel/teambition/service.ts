@@ -45,6 +45,7 @@ import {
   type TeambitionResolvedTaskView,
   type TeambitionTaskDetail,
   type TeambitionTaskSnapshot,
+  type TeambitionTaskSourceSnapshot,
   type TeambitionTokenScopeStatus,
   type TeambitionWriteServiceFactory,
 } from './contracts.js';
@@ -437,7 +438,6 @@ export class PanelTeambitionService {
       configured: true,
       ...generationFields,
       ...(scope.defaultProjectId ? { default_project_id: scope.defaultProjectId } : {}),
-      allowed_project_ids: [...scope.projectIds],
     };
     const loaded = this.readStoredGrant(scope);
     if (!loaded) return { ...view, connected: false };
@@ -448,6 +448,44 @@ export class PanelTeambitionService {
       ...(!connected || !this.config.writeEnabled || this.grantCanWrite(loaded.secret)
         ? {}
         : { write_reauthorization_required: true as const }),
+    };
+  }
+
+  /** Server-side task routing view. This is not returned by the status route. */
+  async currentTaskSource(caller: TeambitionCaller): Promise<TeambitionTaskSourceSnapshot> {
+    const disabledScope = this.teamScope(caller.teamId, '', caller.instanceId);
+    const record = this.configurationStore.get(caller.instanceId, caller.teamId);
+    const generationFields = record
+      ? {
+          associationGeneration: associationGeneration(record),
+          configurationRevision: record.revision,
+        }
+      : {};
+    if (!disabledScope) {
+      return {
+        taskSource: 'native',
+        projectId: null,
+        allowedProjectIds: [],
+        ...generationFields,
+      };
+    }
+
+    const memhubUserId = await this.authenticateTeamMember(caller);
+    const scope = this.teamScope(caller.teamId, memhubUserId, caller.instanceId);
+    if (!scope) {
+      return {
+        taskSource: 'native',
+        projectId: null,
+        allowedProjectIds: [],
+        ...generationFields,
+      };
+    }
+
+    return {
+      taskSource: 'teambition',
+      projectId: scope.defaultProjectId ?? null,
+      allowedProjectIds: [...scope.projectIds],
+      ...generationFields,
     };
   }
 

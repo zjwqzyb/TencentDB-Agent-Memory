@@ -221,8 +221,6 @@ export interface TeambitionConnectionView {
   connected: boolean;
   /** The team's default Teambition project, when the team is integrated. */
   default_project_id?: string;
-  /** Projects this deployment-configured team may explicitly select. */
-  allowed_project_ids?: string[];
   /** Current page-managed configuration version, including disconnected records. */
   configuration_revision?: number;
   /** Stable association generation used by clients to invalidate old bindings. */
@@ -234,6 +232,18 @@ export interface TeambitionConnectionView {
    * write; reads keep working.
    */
   write_reauthorization_required?: true;
+}
+
+/**
+ * In-process task-source contract. Unlike the connection view, it deliberately
+ * carries the full project scope for server-side authorization.
+ */
+export interface TeambitionTaskSourceSnapshot {
+  taskSource: 'native' | 'teambition';
+  projectId: string | null;
+  allowedProjectIds: string[];
+  associationGeneration?: number;
+  configurationRevision?: number;
 }
 
 export type TeambitionManagementSource = 'deployment' | 'page' | 'none';
