@@ -75,6 +75,6 @@ npx vitest run tests/teambition/teambition-workflow-fixture.test.ts
 | 管理权限矩阵 | PASS | 仅双权发布成功，其余场景保持原映射 |
 | 状态映射、默认值、歧义与取消依赖 | PASS | 3 个测试用例全部通过 |
 | 真实 66 行导出 | NOT_RUN | 仍受两个环境变量控制，缺失时保持既有跳过行为 |
-| 外网、真实租户或生产验证 | NOT_RUN | 本轮明确禁止 |
+| 真实租户和生产验证 | NOT_RUN | 本次使用隔离环境和合成数据 |
 
 实测输出：1 个测试文件、3 个测试用例全部通过。
