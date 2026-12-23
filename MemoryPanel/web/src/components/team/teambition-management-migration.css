@@ -100,12 +100,11 @@
 .tb-management-migration-project-copy code,
 .tb-management-migration-target code,
 .tb-management-migration-check code,
-.tb-management-migration-writes code,
 .tb-management-migration-mapping code {
   color: var(--tea-color-text-primary);
   font-family: var(--font-mono);
   overflow-wrap: anywhere;
-  word-break: break-all;
+  word-break: normal;
 }
 
 .tb-management-migration-project-copy > span {
@@ -143,6 +142,18 @@
   color: var(--tea-color-text-primary);
   font-size: 13px;
   overflow-wrap: anywhere;
+}
+
+.tb-management-migration-target-project {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  min-width: 0;
+}
+
+.tb-management-migration-target-project code {
+  max-width: 100%;
 }
 
 .tb-management-migration-checks {
@@ -183,19 +194,10 @@
   line-height: 20px;
 }
 
-.tb-management-migration-writes {
-  margin: 0;
-  padding: 0;
-  border-top: 1px solid var(--tea-color-border-secondary-default);
-  list-style: none;
-}
-
-.tb-management-migration-writes li {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
-  gap: 12px;
-  padding: 8px 0;
-  border-bottom: 1px solid var(--tea-color-border-secondary-default);
+.tb-management-migration-confirmations {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
   color: var(--tea-color-text-secondary);
   font-size: 12px;
 }
@@ -244,11 +246,6 @@
   .tb-management-migration-target dl,
   .tb-management-migration-check > dl {
     grid-template-columns: minmax(0, 1fr);
-  }
-
-  .tb-management-migration-writes li {
-    grid-template-columns: minmax(0, 1fr);
-    gap: 4px;
   }
 
   ._memory-status-mapping-list-header.tb-management-migration-mapping-row,

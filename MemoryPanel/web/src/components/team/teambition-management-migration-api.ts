@@ -2,6 +2,7 @@ import { ApiError, request, unwrapEnvelope } from '@/lib/api/base';
 import type { MetaEnvelope } from '@/lib/api/types';
 import { getPanelSession } from '@/lib/panelSession';
 import type { TeambitionIssueStage } from '@/pages/WorkbenchPage/components/teambition-connection-api';
+import type { TeambitionChangeOperation } from './teambition-change-impact-api';
 import { STATUS_MAPPING_STAGES, type TeambitionStatusMap } from './teambition-status-mapping-api';
 
 export interface TeambitionMigrationClaim {
@@ -9,9 +10,8 @@ export interface TeambitionMigrationClaim {
   agent_id: string | null;
 }
 
-export interface TeambitionMigrationPendingWrite {
+export interface TeambitionMigrationPendingWrite extends TeambitionChangeOperation {
   confirmation_id: string;
-  request_id: string;
   state: 'pending' | 'indeterminate';
 }
 
@@ -152,6 +152,10 @@ function stringArray(value: unknown, label: string): string[] {
   return value.map((item, index) => stringValue(item, `${label}[${index}]`));
 }
 
+function nullableStringValue(value: unknown, label: string): string | null {
+  return value === null ? null : stringValue(value, label);
+}
+
 function objectArray(value: unknown, label: string): Record<string, unknown>[] {
   if (!Array.isArray(value)) throw new Error(`Invalid Teambition migration response field: ${label}`);
   return value.map((item, index) => objectValue(item, `${label}[${index}]`));
@@ -273,7 +277,40 @@ function parsePreview(value: unknown, expectedProjectIds: string[]): TeambitionM
               write.request_id,
               `project_checks[${index}].pending_writes[${writeIndex}].request_id`,
             ),
+            operation: stringValue(
+              write.operation,
+              `project_checks[${index}].pending_writes[${writeIndex}].operation`,
+            ),
+            task_id: nullableStringValue(
+              write.task_id,
+              `project_checks[${index}].pending_writes[${writeIndex}].task_id`,
+            ),
+            agent_id: stringValue(
+              write.agent_id,
+              `project_checks[${index}].pending_writes[${writeIndex}].agent_id`,
+            ),
+            user_id: stringValue(
+              write.user_id,
+              `project_checks[${index}].pending_writes[${writeIndex}].user_id`,
+            ),
             state: write.state,
+            updated_at: stringValue(
+              write.updated_at,
+              `project_checks[${index}].pending_writes[${writeIndex}].updated_at`,
+            ),
+            reconciliation: (() => {
+              const label = `project_checks[${index}].pending_writes[${writeIndex}].reconciliation`;
+              const reconciliation = objectValue(write.reconciliation, label);
+              if (!['verified', 'unknown', 'not_attempted'].includes(String(reconciliation.state))) {
+                throw new Error(`Invalid Teambition migration response field: ${label}.state`);
+              }
+              return {
+                state: reconciliation.state as TeambitionChangeOperation['reconciliation']['state'],
+                ...(reconciliation.reason === undefined
+                  ? {}
+                  : { reason: stringValue(reconciliation.reason, `${label}.reason`) }),
+              };
+            })(),
           };
         },
       ),
