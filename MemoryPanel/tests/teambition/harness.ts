@@ -21,8 +21,10 @@ import { Hono } from 'hono';
 import { serve } from '@hono/node-server';
 import { createUserTbQueryService } from '../../../MemoryCore/src/task-source/teambition/query-service.js';
 import { InstanceRegistry } from '../../src/panel/config/instance-registry.js';
+import { FileMemorySessionBindingStore } from '../../src/panel/teambition/memory-session-binding-store.js';
 import type { PanelTeambitionConfig, PanelTeambitionTeamScope } from '../../src/panel/config/panel-config.js';
 import { respondEnvelope } from '../../src/panel/http/envelope.js';
+import { registerChatMemoryRoutes } from '../../src/panel/http/routes/chat-memory.js';
 import { registerTaskRoutes } from '../../src/panel/http/routes/task.js';
 import { registerTaskAttachmentRoutes } from '../../src/panel/http/routes/task-attachments.js';
 import { registerMetaProxyRoutes } from '../../src/panel/http/routes/meta/proxy.js';
@@ -1521,6 +1523,9 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
   });
   let server: HarnessServer | undefined;
   let httpServer: ReturnType<typeof serve> | undefined;
+  const memorySessionBindings = new FileMemorySessionBindingStore(
+    join(directory, 'memory-session-bindings.json'),
+  );
   let app = buildApp();
 
   function deps(): PanelDeps {
@@ -1532,6 +1537,7 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
       },
       instanceRegistry,
       metaKernel,
+      memorySessionBindings,
       teambition,
       logger,
     } as unknown as PanelDeps;
@@ -1553,6 +1559,7 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
     for (const path of ['/knowledge/agent-fixed', '/chat-memory/agent-fixed', '/skill/list']) {
       api.post(path, validatePanelMetaHeaders(panelDeps), emptyAssetPage);
     }
+    registerChatMemoryRoutes(api, panelDeps);
     root.route(API_PREFIX, api);
     root.onError((err, c) =>
       c.json({ code: 500, message: 'INTERNAL', request_id: c.get('reqId') ?? '', data: null }, 500));
