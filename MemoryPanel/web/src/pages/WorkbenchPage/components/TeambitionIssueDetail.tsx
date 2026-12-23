@@ -14,10 +14,12 @@ import {
   ListChecks,
   MessageSquare,
   RefreshCw,
+  UserX,
 } from 'lucide-react';
 import { ApiError } from '@/lib/api/base';
 import {
   safeTeambitionTaskUrl,
+  teambitionAdminApi,
   teambitionConnectionApi,
   type TeambitionIssueStage,
   type TeambitionIssueView,
@@ -26,6 +28,7 @@ import type { TeambitionAgentOption } from './TeambitionTaskBrowser';
 import { TaskDescriptionBody } from './TaskDescription';
 import { TaskAttachments } from './TaskAttachments';
 import TeambitionComments from './TeambitionComments';
+import TeambitionReleaseDialog from './TeambitionReleaseDialog';
 import { tbCriteriaProgress } from '../utils/tb-criteria';
 import '../styles/teambition-execution.css';
 
@@ -110,6 +113,16 @@ const ERROR_TEXT: Record<string, LocalizedText> = {
   TB_REMOTE_CHANGED: [
     'TB 任务已被修改，请刷新后重试',
     'The Teambition task changed. Refresh and retry.',
+  ],
+  TB_RELEASE_FORBIDDEN: ['当前身份不能释放该领取', 'This identity cannot release the claim'],
+  TB_RELEASE_REASON_REQUIRED: [
+    '强制释放必须填写原因',
+    'A reason is required for forced release',
+  ],
+  TB_NOT_CLAIMED: ['任务当前没有有效领取', 'The task has no active claim'],
+  TB_REVISION_CONFLICT: [
+    '任务版本已变化，请刷新后重试',
+    'The task revision changed. Refresh and retry.',
   ],
   TB_SCOPE_NOT_AUTHORIZED: [
     '当前 TB 授权范围不足',
@@ -208,8 +221,17 @@ export default function TeambitionIssueDetail({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [liveError, setLiveError] = useState('');
+  const [canManage, setCanManage] = useState<boolean | null>(null);
+  const [managementError, setManagementError] = useState('');
+  const [releaseOpen, setReleaseOpen] = useState(false);
+  const [releaseReason, setReleaseReason] = useState('');
+  const [releasePending, setReleasePending] = useState(false);
+  const [releaseError, setReleaseError] = useState('');
+  const [releaseNotice, setReleaseNotice] = useState('');
   const sequence = useRef(0);
   const activeRequest = useRef<AbortController | null>(null);
+  const releaseRequest = useRef<AbortController | null>(null);
+  const releaseRequestId = useRef('');
 
   const load = useCallback(async () => {
     const current = ++sequence.current;
@@ -220,6 +242,20 @@ export default function TeambitionIssueDetail({
     setTask(null);
     setError('');
     setLiveError('');
+    setCanManage(null);
+    setManagementError('');
+    setReleaseOpen(false);
+    setReleaseNotice('');
+    releaseRequest.current?.abort();
+    void teambitionAdminApi.status(teamId, controller.signal).then((result) => {
+      if (current === sequence.current && !controller.signal.aborted) {
+        setCanManage(result.can_manage);
+      }
+    }).catch((requestError) => {
+      if (current === sequence.current && !controller.signal.aborted) {
+        setManagementError(requestErrorText(requestError, zh));
+      }
+    });
     try {
       const result = await teambitionConnectionApi.getIssue(
         teamId,
@@ -265,8 +301,52 @@ export default function TeambitionIssueDetail({
     return () => {
       sequence.current += 1;
       activeRequest.current?.abort();
+      releaseRequest.current?.abort();
     };
   }, [load]);
+
+  function openReleaseDialog() {
+    releaseRequestId.current = `web-release-${crypto.randomUUID()}`;
+    setReleaseReason('');
+    setReleaseError('');
+    setReleaseNotice('');
+    setReleaseOpen(true);
+  }
+
+  async function releaseClaim(forced: boolean) {
+    if (!task?.claim || !task.work_item || releasePending) return;
+    const reason = releaseReason.trim();
+    if (forced && !reason) return;
+    const controller = new AbortController();
+    releaseRequest.current?.abort();
+    releaseRequest.current = controller;
+    setReleasePending(true);
+    setReleaseError('');
+    try {
+      const result = await teambitionConnectionApi.releaseIssue(
+        teamId,
+        agentId,
+        {
+          task_id: task.task_id,
+          expected_revision: task.work_item.revision,
+          request_id: releaseRequestId.current,
+          ...(forced ? { reason } : {}),
+        },
+        controller.signal,
+      );
+      if (controller.signal.aborted) return;
+      setTask(result);
+      setReleaseOpen(false);
+      setReleaseReason('');
+      setReleaseNotice(
+        w('领取已释放，TB 任务完成状态未改变。', 'Claim released. The Teambition completion state is unchanged.'),
+      );
+    } catch (requestError) {
+      if (!controller.signal.aborted) setReleaseError(requestErrorText(requestError, zh));
+    } finally {
+      if (!controller.signal.aborted) setReleasePending(false);
+    }
+  }
 
   const agentName = useCallback(
     (id: string) => agents.find((agent) => agent.id === id)?.name ?? id,
@@ -441,12 +521,18 @@ export default function TeambitionIssueDetail({
       key: `claim-${entry.agent_id}-${entry.at}`,
       at: entry.at,
       label: `${agentName(entry.agent_id)} · ${operationStateLabel(entry.state, zh)}`,
+      detail: entry.release
+        ? `${w('释放操作', 'Released by')} ${agentName(entry.release.agent_id)} · ${entry.release.role} · ${entry.release.request_id}`
+        : null,
+      releaseReason: entry.release?.reason ?? null,
       state: entry.state,
     })),
     ...task.trace.operations.map((entry, index) => ({
       key: `operation-${entry.operation}-${entry.at}-${index}`,
       at: entry.at,
       label: operationLabel(entry.operation, zh),
+      detail: null,
+      releaseReason: null,
       state: entry.state,
     })),
   ].sort((left, right) => right.at.localeCompare(left.at));
@@ -454,6 +540,9 @@ export default function TeambitionIssueDetail({
   const indeterminateOperations = task.trace.operations.filter(
     (entry) => entry.state === 'indeterminate',
   ).length;
+  const selfRelease = task.claim?.agent_id === agentId;
+  const forcedRelease = task.claim !== null && !selfRelease && canManage === true;
+  const releaseUnavailable = task.claim !== null && !selfRelease && canManage !== true;
 
   return (
     <div className="tb-execution-detail">
@@ -491,6 +580,7 @@ export default function TeambitionIssueDetail({
       </div>
 
       {error && <Alert type="error">{error}</Alert>}
+      {releaseNotice && <Alert type="success">{releaseNotice}</Alert>}
       {localOnly && (
         <Alert type="warning">
           {w(
@@ -530,7 +620,23 @@ export default function TeambitionIssueDetail({
                 <Bot size={15} /> {w('当前领取', 'Active claim')}
               </dt>
               <dd>
-                {agentName(task.claim.agent_id)} · {displayTime(task.claim.claimed_at, zh)}
+                <div className="tb-execution-claim-line">
+                  <span>
+                    {agentName(task.claim.agent_id)} · {displayTime(task.claim.claimed_at, zh)}
+                  </span>
+                  {(selfRelease || forcedRelease) && (
+                    <Button
+                      type={forcedRelease ? 'error' : 'primary'}
+                      disabled={!task.work_item || releasePending}
+                      onClick={openReleaseDialog}
+                    >
+                      <UserX size={15} />
+                      {forcedRelease
+                        ? w('强制释放领取', 'Force release claim')
+                        : w('释放我的领取', 'Release my claim')}
+                    </Button>
+                  )}
+                </div>
               </dd>
             </div>
           )}
@@ -563,6 +669,15 @@ export default function TeambitionIssueDetail({
             </div>
           )}
         </dl>
+      )}
+
+      {releaseUnavailable && (
+        <Alert type="info">
+          {managementError || w(
+            '只有原领取者或领取方团队所有者、管理员可以释放。',
+            'Only the claimant or an owner or administrator of the claiming team can release it.',
+          )}
+        </Alert>
       )}
 
       {!teambitionDone && !task.ready && !task.claim && !task.acceptance && (
@@ -753,7 +868,15 @@ export default function TeambitionIssueDetail({
           <ul className="tb-execution-records">
             {executionEvents.map((event) => (
               <li key={event.key}>
-                <span>{event.label}</span>
+                <span>
+                  {event.label}
+                  {event.detail && (
+                    <small className="tb-execution-event-detail">{event.detail}</small>
+                  )}
+                  {event.releaseReason && (
+                    <small className="tb-execution-release-reason">{event.releaseReason}</small>
+                  )}
+                </span>
                 <span className={`tb-operation-state tb-operation-state--${event.state}`}>
                   {operationStateLabel(event.state, zh)}
                 </span>
@@ -762,6 +885,23 @@ export default function TeambitionIssueDetail({
             ))}
           </ul>
         </section>
+      )}
+
+      {task.claim && (
+        <TeambitionReleaseDialog
+          visible={releaseOpen}
+          forced={forcedRelease}
+          claimantName={agentName(task.claim.agent_id)}
+          operatorName={agentName(agentId)}
+          reason={releaseReason}
+          pending={releasePending}
+          error={releaseError}
+          onReasonChange={setReleaseReason}
+          onClose={() => {
+            if (!releasePending) setReleaseOpen(false);
+          }}
+          onConfirm={() => void releaseClaim(forcedRelease)}
+        />
       )}
     </div>
   );
