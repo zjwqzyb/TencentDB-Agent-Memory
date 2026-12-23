@@ -4,7 +4,6 @@ import {
   chmodSync,
   closeSync,
   existsSync,
-  fstatSync,
   mkdirSync,
   openSync,
   readFileSync,
@@ -48,9 +47,17 @@ export interface TeambitionConfigurationAuditRecord {
 }
 
 interface ConfigurationFile {
-  version: 1;
+  version: 1 | 2;
+  commitState?: 'committed';
   configurations: TeambitionTeamConfigurationRecord[];
   audits: TeambitionConfigurationAuditRecord[];
+}
+
+interface ConfigurationTransaction {
+  version: 1;
+  state: 'prepared' | 'committed';
+  previous: ConfigurationFile;
+  next: ConfigurationFile;
 }
 
 /** Page-managed team associations and their audit trail, shared by Panel processes on one host. */
@@ -63,10 +70,12 @@ export class FileTeambitionTeamConfigurationStore {
   private degraded = false;
   private readonly backupPath: string;
   private readonly failurePath: string;
+  private readonly transactionPath: string;
 
   constructor(private readonly filePath: string) {
     this.backupPath = `${filePath}.last-good.json`;
     this.failurePath = `${filePath}.failures.jsonl`;
+    this.transactionPath = `${filePath}.transaction.json`;
     this.reload();
     this.reloadFailureAudits();
   }
@@ -215,10 +224,12 @@ export class FileTeambitionTeamConfigurationStore {
         result: 'applied',
         createdAt: input.now,
       };
+      const previous = this.fileSnapshot();
       this.configurations.set(key(input.instanceId, input.teamId), record);
       this.audits.push(audit);
+      const next = this.fileSnapshot();
       try {
-        this.writeCurrentFile();
+        this.commitFile(previous, next);
       } catch (error) {
         this.reload();
         throw new PanelTeambitionError('TB_CONFIGURATION_WRITE_FAILED', 409, 'request_failed', {
@@ -235,38 +246,8 @@ export class FileTeambitionTeamConfigurationStore {
     }
   }
 
-  private writeCurrentFile(): void {
-    const file: ConfigurationFile = {
-      version: 1,
-      configurations: [...this.configurations.values()],
-      audits: this.audits,
-    };
-    validateFile(file);
-    mkdirSync(dirname(this.filePath), { recursive: true, mode: 0o700 });
-    const primaryTemporary = `${this.filePath}.${process.pid}.${randomUUID()}.tmp`;
-    const backupTemporary = `${this.backupPath}.${process.pid}.${randomUUID()}.tmp`;
-    try {
-      writeFileSync(primaryTemporary, JSON.stringify(file, null, 2), { encoding: 'utf8', mode: 0o600 });
-      writeFileSync(backupTemporary, JSON.stringify(file, null, 2), { encoding: 'utf8', mode: 0o600 });
-      chmodSync(primaryTemporary, 0o600);
-      chmodSync(backupTemporary, 0o600);
-      renameSync(backupTemporary, this.backupPath);
-      renameSync(primaryTemporary, this.filePath);
-    } finally {
-      if (existsSync(primaryTemporary)) requireUnlink(primaryTemporary);
-      if (existsSync(backupTemporary)) requireUnlink(backupTemporary);
-    }
-  }
-
   private refresh(): void {
-    let state: string;
-    try {
-      const stats = statSync(this.filePath, { bigint: true });
-      state = `${stats.ino}:${stats.size}:${stats.mtimeNs}`;
-    } catch {
-      state = 'missing';
-    }
-    if (state !== this.fileState) this.reload();
+    if (this.stateToken() !== this.fileState) this.reload();
   }
 
   private reload(): void {
@@ -274,14 +255,25 @@ export class FileTeambitionTeamConfigurationStore {
     this.audits = [];
     this.unavailable = false;
     this.degraded = false;
+    if (existsSync(this.transactionPath)) {
+      try {
+        const transaction = this.readTransaction();
+        this.applyFile(transaction.state === 'committed' ? transaction.next : transaction.previous);
+        this.degraded = transaction.state === 'prepared' || !this.primaryIsReadable();
+      } catch {
+        this.unavailable = true;
+      }
+      this.fileState = this.stateToken();
+      return;
+    }
     if (!existsSync(this.filePath) && !existsSync(this.backupPath)) {
-      this.fileState = 'missing';
+      this.fileState = this.stateToken();
       return;
     }
     let loaded = false;
     if (existsSync(this.filePath)) {
       try {
-        this.loadFile(this.filePath, false);
+        this.applyFile(this.readConfigurationFile(this.filePath));
         loaded = true;
       } catch {
         this.degraded = true;
@@ -293,13 +285,16 @@ export class FileTeambitionTeamConfigurationStore {
       this.configurations.clear();
       this.audits = [];
       try {
-        this.loadFile(this.backupPath, true);
+        const backup = this.readConfigurationFile(this.backupPath);
+        if (!isCommittedBackup(backup)) throw new Error('backup is not commit-confirmed');
+        this.applyFile(backup);
         loaded = true;
       } catch {
         this.unavailable = true;
       }
     }
     if (!loaded) this.unavailable = true;
+    this.fileState = this.stateToken();
   }
 
   private reloadFailureAudits(): void {
@@ -321,24 +316,116 @@ export class FileTeambitionTeamConfigurationStore {
     }
   }
 
-  private loadFile(path: string, fromBackup: boolean): void {
+  private commitFile(previous: ConfigurationFile, next: ConfigurationFile): void {
+    mkdirSync(dirname(this.filePath), { recursive: true, mode: 0o700 });
+    this.writeTransaction({
+      version: 1,
+      state: 'prepared',
+      previous,
+      next,
+    });
+    this.writeAtomic(this.filePath, next);
+    this.writeTransaction({
+      version: 1,
+      state: 'committed',
+      previous,
+      next,
+    });
+    try {
+      this.writeAtomic(this.backupPath, next);
+      requireUnlink(this.transactionPath);
+    } catch {
+      // The committed transaction remains and is authoritative if the backup cannot be updated.
+    }
+    this.reload();
+  }
+
+  private fileSnapshot(): ConfigurationFile {
+    return {
+      version: 2,
+      commitState: 'committed',
+      configurations: [...this.configurations.values()].map((record) => ({
+        ...record,
+        statusMap: { ...record.statusMap },
+      })),
+      audits: this.audits.map((audit) => ({ ...audit })),
+    };
+  }
+
+  private writeTransaction(transaction: ConfigurationTransaction): void {
+    validateTransaction(transaction);
+    this.writeAtomic(this.transactionPath, transaction);
+  }
+
+  private writeAtomic(path: string, value: unknown): void {
+    const temporary = `${path}.${process.pid}.${randomUUID()}.tmp`;
+    try {
+      writeFileSync(temporary, JSON.stringify(value, null, 2), {
+        encoding: 'utf8',
+        mode: 0o600,
+      });
+      chmodSync(temporary, 0o600);
+      renameSync(temporary, path);
+    } finally {
+      if (existsSync(temporary)) requireUnlink(temporary);
+    }
+  }
+
+  private stateToken(): string {
+    return `${fileToken(this.filePath)}|${fileToken(this.transactionPath)}`;
+  }
+
+  private primaryIsReadable(): boolean {
+    try {
+      validateFile(this.readConfigurationFile(this.filePath));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private readTransaction(): ConfigurationTransaction {
+    const transaction = JSON.parse(readFileSync(this.transactionPath, 'utf8')) as ConfigurationTransaction;
+    validateTransaction(transaction);
+    return transaction;
+  }
+
+  private readConfigurationFile(path: string): ConfigurationFile {
     const descriptor = openSync(path, 'r');
     let parsed: ConfigurationFile;
     try {
-      const stats = fstatSync(descriptor, { bigint: true });
       parsed = JSON.parse(readFileSync(descriptor, 'utf8')) as ConfigurationFile;
-      this.fileState = fromBackup ? `backup:${stats.ino}:${stats.size}:${stats.mtimeNs}` : `${stats.ino}:${stats.size}:${stats.mtimeNs}`;
     } catch {
       throw new Error('invalid Teambition team configuration store');
     } finally {
       closeSync(descriptor);
     }
     validateFile(parsed);
-    for (const record of parsed.configurations) {
-      this.configurations.set(key(record.instanceId, record.teamId), record);
-    }
-    this.audits = [...parsed.audits];
+    return parsed;
   }
+
+  private applyFile(file: ConfigurationFile): void {
+    validateFile(file);
+    this.configurations.clear();
+    this.audits = [];
+    for (const record of file.configurations) {
+      this.configurations.set(key(record.instanceId, record.teamId), { ...record });
+    }
+    this.audits = file.audits.map((audit) => ({ ...audit }));
+  }
+}
+
+function fileToken(path: string): string {
+  try {
+    const stats = statSync(path, { bigint: true });
+    return `${stats.ino}:${stats.size}:${stats.mtimeNs}`;
+  } catch {
+    return 'missing';
+  }
+}
+
+function isCommittedBackup(file: ConfigurationFile): boolean {
+  return file.version === 2 && file.commitState === 'committed';
 }
 
 function key(instanceId: string, teamId: string): string {
@@ -346,7 +433,13 @@ function key(instanceId: string, teamId: string): string {
 }
 
 function validateFile(file: ConfigurationFile): void {
-  if (!file || file.version !== 1 || !Array.isArray(file.configurations) || !Array.isArray(file.audits)) {
+  if (
+    !file ||
+    (file.version !== 1 && file.version !== 2) ||
+    (file.commitState !== undefined && file.commitState !== 'committed') ||
+    !Array.isArray(file.configurations) ||
+    !Array.isArray(file.audits)
+  ) {
     throw new Error('invalid Teambition team configuration store');
   }
   for (const record of file.configurations) {
@@ -369,6 +462,18 @@ function validateFile(file: ConfigurationFile): void {
       throw new Error('invalid Teambition team configuration record');
     }
   }
+}
+
+function validateTransaction(transaction: ConfigurationTransaction): void {
+  if (
+    !transaction ||
+    transaction.version !== 1 ||
+    (transaction.state !== 'prepared' && transaction.state !== 'committed')
+  ) {
+    throw new Error('invalid Teambition team configuration transaction');
+  }
+  validateFile(transaction.previous);
+  validateFile(transaction.next);
 }
 
 function validateAudit(audit: TeambitionConfigurationAuditRecord): boolean {

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   ORG,
@@ -8,8 +8,30 @@ import {
   type HarnessUser,
   type TeambitionHarness,
 } from './harness.js';
+import { FileTeambitionTeamConfigurationStore } from '../../src/panel/teambition/team-configuration-store.js';
 
 const harnesses: TeambitionHarness[] = [];
+
+function activeConfiguration(projectId = PROJECT) {
+  return {
+    version: 1,
+    configurations: [{
+      instanceId: 'instance-a',
+      teamId: 'team-a',
+      revision: 1,
+      managementSource: 'page',
+      state: 'active',
+      organizationId: ORG,
+      projectId,
+      projectName: `Project ${projectId}`,
+      uniqueIdPrefix: 'P',
+      statusMap: {},
+      updatedByUserId: 'usr-a',
+      updatedAt: '2026-12-22T00:00:00Z',
+    }],
+    audits: [],
+  };
+}
 
 function harness(): TeambitionHarness {
   const created = createTeambitionHarness({ scopes: [], writeEnabled: true });
@@ -277,43 +299,78 @@ describe('Teambition team project activation', () => {
     );
   });
 
-  it('keeps the previous configuration when persistence fails', async () => {
+  it('keeps the previous configuration when the transaction cannot be written', async () => {
+    const h = harness();
+    const configurationPath = join(h.directory, 'team-configuration.json');
+    const transactionPath = `${configurationPath}.transaction.json`;
+    const store = new FileTeambitionTeamConfigurationStore(configurationPath);
+
+    await expect(store.activate({
+      instanceId: 'instance-a',
+      teamId: 'team-a',
+      expectedRevision: 0,
+      organizationId: ORG,
+      project: {
+        id: PROJECT,
+        organization_id: ORG,
+        name: '业务设计工作台',
+        unique_id_prefix: 'P',
+      },
+      userId: 'usr-a',
+      requestId: 'write-failure',
+      now: '2026-12-22T00:00:00Z',
+      beforeCommit: () => {
+        mkdirSync(transactionPath);
+      },
+    })).rejects.toMatchObject({ code: 'TB_CONFIGURATION_WRITE_FAILED' });
+
+    rmSync(transactionPath, { recursive: true, force: true });
+    expect(store.get('instance-a', 'team-a')).toBeNull();
+  });
+
+  it('rolls back when the primary file rename fails after preparing the transaction', async () => {
+    const h = harness();
+    const configurationPath = join(h.directory, 'team-configuration.json');
+    const store = new FileTeambitionTeamConfigurationStore(configurationPath);
+
+    await expect(store.activate({
+      instanceId: 'instance-a',
+      teamId: 'team-a',
+      expectedRevision: 0,
+      organizationId: ORG,
+      project: {
+        id: PROJECT,
+        organization_id: ORG,
+        name: '业务设计工作台',
+        unique_id_prefix: 'P',
+      },
+      userId: 'usr-a',
+      requestId: 'primary-rename-failure',
+      now: '2026-12-22T00:00:00Z',
+      beforeCommit: () => {
+        mkdirSync(configurationPath);
+      },
+    })).rejects.toMatchObject({ code: 'TB_CONFIGURATION_WRITE_FAILED' });
+
+    expect(store.get('instance-a', 'team-a')).toBeNull();
+  });
+
+  it('keeps a committed activation when the backup cannot be updated', async () => {
     const h = harness();
     const candidate = await confirmedCandidate(h);
-    writeFileSync(
-      join(h.directory, 'team-configuration.json'),
-      JSON.stringify({ version: 1, configurations: [], audits: [] }),
-    );
+    await h.post('admin/status', 'a', {});
     mkdirSync(join(h.directory, 'team-configuration.json.last-good.json'));
 
-    const failed = await h.post('admin/activation/activate', 'a', {
+    const committed = await h.post('admin/activation/activate', 'a', {
       candidate_id: candidate.candidateId,
       version: candidate.version,
       expected_revision: 0,
     });
-    expect(failed.response.status).toBe(409);
-    expect(failed.body.message).toBe('TB_CONFIGURATION_WRITE_FAILED');
+    expect(committed.response.status).toBe(200);
     expect((await h.post('admin/status', 'a', {})).body.data).toMatchObject({
-      configured: false,
-      management_source: 'none',
-    });
-
-    const audit = await h.post('admin/activation/audit', 'a', {
-      request_id: failed.body.data?.request_id,
-    });
-    expect(audit.body.data).toMatchObject({
-      items: [{
-        result: 'failed',
-        error_code: 'TB_CONFIGURATION_WRITE_FAILED',
-        before_revision: 0,
-        after_revision: 0,
-      }],
-    });
-
-    h.restart();
-    expect((await h.post('admin/status', 'a', {})).body.data).toMatchObject({
-      configured: false,
-      management_source: 'none',
+      configured: true,
+      management_source: 'page',
+      configuration_revision: 1,
     });
   });
 
@@ -421,6 +478,70 @@ describe('Teambition team project activation', () => {
     expect((await h.post('admin/status', 'a', {})).body.data).toMatchObject({
       management_source: 'deployment',
       default_project_id: null,
+    });
+  });
+
+  it('does not recover a candidate from an uncommitted last-good file', async () => {
+    const h = harness();
+    writeFileSync(
+      join(h.directory, 'team-configuration.json.last-good.json'),
+      JSON.stringify(activeConfiguration('project-uncommitted')),
+    );
+
+    const status = await h.post('admin/status', 'a', {});
+    expect(status.response.status).toBe(503);
+    expect(status.body.message).toBe('TB_CONFIGURATION_UNAVAILABLE');
+  });
+
+  it('rolls back a primary rename that did not reach the commit marker', async () => {
+    const h = harness();
+    const previous = activeConfiguration('project-previous');
+    const next = activeConfiguration('project-uncommitted');
+    writeFileSync(
+      join(h.directory, 'team-configuration.json'),
+      JSON.stringify(next),
+    );
+    writeFileSync(
+      join(h.directory, 'team-configuration.json.transaction.json'),
+      JSON.stringify({
+        version: 1,
+        state: 'prepared',
+        previous,
+        next,
+      }),
+    );
+
+    const status = await h.post('admin/status', 'a', {});
+    expect(status.response.status).toBe(200);
+    expect(status.body.data).toMatchObject({
+      configured: true,
+      management_source: 'page',
+      default_project_id: 'project-previous',
+    });
+  });
+
+  it('uses a committed transaction when the primary file is damaged', async () => {
+    const h = harness();
+    const previous = activeConfiguration('project-previous');
+    const next = activeConfiguration(PROJECT);
+    writeFileSync(join(h.directory, 'team-configuration.json'), 'not-json');
+    writeFileSync(
+      join(h.directory, 'team-configuration.json.transaction.json'),
+      JSON.stringify({
+        version: 1,
+        state: 'committed',
+        previous,
+        next,
+      }),
+    );
+
+    const status = await h.post('admin/status', 'a', {});
+    expect(status.response.status).toBe(200);
+    expect(status.body.data).toMatchObject({
+      configured: true,
+      management_source: 'page',
+      configuration_revision: 1,
+      default_project_id: PROJECT,
     });
   });
 });
