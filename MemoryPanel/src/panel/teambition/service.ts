@@ -700,24 +700,34 @@ export class PanelTeambitionService {
   ): Promise<TeambitionDisconnectResult> {
     const memhubUserId = await this.authenticateTeamMember(caller);
     let removedGrants: TeambitionGrantRecord[] = [];
-    let committed = false;
     try {
       await this.confirmChangeImpactForSubmit(caller, input, memhubUserId);
-      const record = await this.configurationStore.disconnect({
-        instanceId: caller.instanceId,
-        teamId: caller.teamId,
-        expectedRevision: input.expectedRevision,
-        userId: memhubUserId,
-        requestId: input.requestId,
-        now: new Date(this.now()).toISOString(),
-        beforeCommit: async () => {
-          const current = await this.requireTeamManager(caller, memhubUserId);
-          void current;
-          await this.assertChangeImpactCurrent(caller, input);
-          removedGrants = await this.grantStore.removeForTeam(caller.instanceId, caller.teamId);
-        },
+      const record = await this.configurationStore.withNativeWriteLock(async () => {
+        const committedRecord = await this.configurationStore.disconnect({
+          instanceId: caller.instanceId,
+          teamId: caller.teamId,
+          expectedRevision: input.expectedRevision,
+          userId: memhubUserId,
+          requestId: input.requestId,
+          now: new Date(this.now()).toISOString(),
+          beforeCommit: async () => {
+            const current = await this.requireTeamManager(caller, memhubUserId);
+            void current;
+            await this.assertChangeImpactCurrent(caller, input);
+          },
+        });
+        try {
+          removedGrants = await this.grantStore.removeForTeam(
+            caller.instanceId,
+            caller.teamId,
+          );
+        } catch (err) {
+          throw new PanelTeambitionError('TB_GRANT_CLEANUP_FAILED', 500, 'request_failed', {
+            reason: err instanceof Error ? err.name : 'cleanup_failed',
+          });
+        }
+        return committedRecord;
       });
-      committed = true;
       return {
         configuration_revision: record.revision,
         previous_revision: record.revision - 1,
@@ -738,13 +748,6 @@ export class PanelTeambitionService {
         )[0]!),
       };
     } catch (err) {
-      if (!committed && removedGrants.length > 0) {
-        try {
-          await this.grantStore.restoreRecords(removedGrants);
-        } catch {
-          throw new PanelTeambitionError('TB_GRANT_RESTORE_FAILED', 500);
-        }
-      }
       if (err instanceof PanelTeambitionError) {
         this.appendAssociationFailure(caller, memhubUserId, 'disconnect', err.code, input.requestId);
       }
@@ -2865,10 +2868,30 @@ export class PanelTeambitionService {
     ) {
       throw new PanelTeambitionError('NOT_TEAM_MEMBER', 403);
     }
+    await this.recoverDisconnectedTeamGrants(caller.instanceId);
     return {
       userId,
       role: typeof member.role === 'string' ? member.role : 'member',
     };
+  }
+
+  /**
+   * A disconnect may commit its configuration before the process dies between
+   * the two file writes. Recover that state before any authenticated access so
+   * a reconnect cannot revive grants from the previous association.
+   */
+  private async recoverDisconnectedTeamGrants(instanceId: string): Promise<void> {
+    const disconnected = this.configurationStore.list(instanceId).filter(
+      (record) => record.managementSource === 'page' && record.state === 'disconnected',
+    );
+    if (disconnected.length === 0) return;
+    await this.configurationStore.withNativeWriteLock(async () => {
+      for (const record of disconnected) {
+        const current = this.configurationStore.get(instanceId, record.teamId);
+        if (current?.managementSource !== 'page' || current.state !== 'disconnected') continue;
+        await this.grantStore.removeForTeam(instanceId, record.teamId);
+      }
+    });
   }
 
   /** Re-reads the live team and membership so a stale role cannot authorize a candidate. */
