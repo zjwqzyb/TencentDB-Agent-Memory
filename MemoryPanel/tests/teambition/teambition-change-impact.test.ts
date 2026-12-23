@@ -44,7 +44,7 @@ function pageHarness(options: {
     grantStorePath: options.grantStorePath,
     projectManagers: { 'tb-a': [PROJECT] },
     sharedTasks: [
-      taskFixture({ id: 'task-page', projectId: PROJECT, tfsId: 'start' }),
+      taskFixture({ id: 'task-leave', projectId: PROJECT, tfsId: 'start' }),
     ],
   });
   harnesses.push(created);
@@ -114,8 +114,9 @@ async function activatePageAssociation(
   created: TeambitionHarness,
   project = PROJECT,
   organizationId?: string,
+  teamId = TEAM,
 ): Promise<void> {
-  const pending = await created.startCandidate('a', project, { organizationId });
+  const pending = await created.startCandidate('a', project, { organizationId, teamId });
   await created.callback(pending);
   const confirmed = await created.post('admin/candidates/confirm', 'a', {
     candidate_id: pending.candidateId,
@@ -806,6 +807,169 @@ describe('Teambition change impact preview', () => {
       default_project_id: PROJECT,
       configuration_revision: 3,
       association_generation: 3,
+    });
+  });
+
+  it('allows disconnect when only another team holds the shared claim', async () => {
+    const created = pageHarness();
+    await activatePageAssociation(created);
+    await connect(created);
+    const taskId = await boundTask(created);
+    created.setAvailableStatuses('task-tb-a', ['start', 'done', 'cancelled']);
+    created.setAvailableStatuses('task-leave', ['start', 'done', 'cancelled']);
+    const published = await created.post('admin/status-mapping/publish', 'a', {
+      expected_revision: 0,
+      request_id: 'status-mapping-current-team',
+      status_map: { start: 'todo', done: 'done', cancelled: 'cancelled' },
+    });
+    expect(published.response.status).toBe(200);
+    const currentTask = await created.post('issue', 'a', {
+      operation: 'get',
+      agent_id: 'agent-a',
+      task_id: taskId,
+    });
+    expect(currentTask.response.status).toBe(200);
+
+    const ownClaim = await created.post('issue', 'a', {
+      operation: 'claim',
+      agent_id: 'agent-a',
+      task_id: taskId,
+      expected_revision: currentTask.body.data!.work_item!.revision as number,
+      request_id: 'claim-current-team',
+    });
+    expect(ownClaim.response.status).toBe(200);
+    const blocked = await created.post('admin/change/preview', 'a', { project_id: PROJECT });
+    expect(blocked.response.status).toBe(200);
+    expect(blocked.body.data).toMatchObject({
+      claims: {
+        blocking: true,
+        items: [{ task_id: taskId, state: 'claimed' }],
+      },
+      confirmation: { allowed: false },
+    });
+
+    const released = await created.post('issue', 'a', {
+      operation: 'release',
+      agent_id: 'agent-a',
+      task_id: taskId,
+      expected_revision: ownClaim.body.data!.work_item!.revision as number,
+      request_id: 'release-current-team',
+    });
+    expect(released.response.status).toBe(200);
+
+    const otherTeam = createTeambitionHarness({
+      writeEnabled: true,
+      scopes: [],
+      teamId: OTHER_TEAM,
+      configurationStorePath: created.config.configurationStorePath,
+      grantStorePath: created.grantPath,
+      sharedStoreDirectory: created.directory,
+      projectManagers: { 'tb-a': [PROJECT] },
+      sharedTasks: [
+        taskFixture({ id: 'task-leave', projectId: PROJECT, tfsId: 'start' }),
+      ],
+    });
+    harnesses.push(otherTeam);
+    await activatePageAssociation(otherTeam, PROJECT, undefined, OTHER_TEAM);
+    await connect(otherTeam);
+    otherTeam.setAvailableStatuses('task-tb-a', ['start', 'done', 'cancelled']);
+    otherTeam.setAvailableStatuses('task-leave', ['start', 'done', 'cancelled']);
+    const otherBound = await otherTeam.post('bind', 'a', {
+      agent_id: 'agent-a',
+      project_id: PROJECT,
+      external_id: 'task-leave',
+      updated: DEFAULT_UPDATED,
+    });
+    expect(otherBound.response.status).toBe(200);
+    const otherTaskId = otherBound.body.data!.task_id as string;
+    const otherPrepared = await otherTeam.post('issue', 'a', {
+      operation: 'prepare',
+      agent_id: 'agent-a',
+      task_id: otherTaskId,
+      issue: {
+        kind: 'enhancement',
+        triage: 'ready-for-agent',
+        stage: 'todo',
+        acceptance: [{ text: 'Shared claim impact', done: false }],
+      },
+      request_id: 'prepare-other-team-task',
+    });
+    expect(otherPrepared.response.status).toBe(200);
+    const otherCurrentTask = await otherTeam.post('issue', 'a', {
+      operation: 'get',
+      agent_id: 'agent-a',
+      task_id: otherTaskId,
+    });
+    expect(otherCurrentTask.response.status).toBe(200);
+    const otherClaim = await otherTeam.post('issue', 'a', {
+      operation: 'claim',
+      agent_id: 'agent-a',
+      task_id: otherTaskId,
+      expected_revision: otherCurrentTask.body.data!.work_item!.revision as number,
+      request_id: 'claim-other-team',
+    });
+    expect(otherClaim.response.status).toBe(200);
+
+    const preview = await created.post('admin/change/preview', 'a', { project_id: PROJECT });
+    expect(preview.response.status).toBe(200);
+    expect(preview.body.data).toMatchObject({
+      claims: {
+        blocking: false,
+        other_team_active_count: 1,
+      },
+      pending_operations: { total: 0 },
+      confirmation: { allowed: true },
+    });
+    const confirmationId = await confirmationForCurrentProject(created);
+
+    const disconnected = await created.post('admin/change/disconnect', 'a', {
+      project_id: PROJECT,
+      confirmation_id: confirmationId,
+      expected_revision: 1,
+    });
+    expect(disconnected.response.status).toBe(200);
+    expect(disconnected.body.data).toMatchObject({
+      task_source: 'native',
+      grants_removed: 1,
+      session_handoff: {
+        historical_context_available: true,
+      },
+    });
+
+    const audit = await created.post('admin/change/audit', 'a', {});
+    expect(audit.response.status).toBe(200);
+    const auditItems = audit.body.data!.items as Array<{
+      request_id: string;
+      team_id: string;
+      project_id: string;
+      action: string;
+      before_revision: number;
+      after_revision: number;
+      result: string;
+    }>;
+    const disconnectAudit = auditItems.find(
+      (item) => item.team_id === TEAM && item.action === 'disconnect',
+    );
+    expect(disconnectAudit).toMatchObject({
+      project_id: PROJECT,
+      before_revision: 1,
+      after_revision: 2,
+      result: 'applied',
+    });
+    expect(disconnectAudit?.request_id.length ?? 0).toBeGreaterThan(0);
+
+    expect(storedGrantTeams(created)).toEqual([OTHER_TEAM]);
+    const otherTask = await otherTeam.post('issue', 'a', {
+      operation: 'get',
+      agent_id: 'agent-a',
+      task_id: otherTaskId,
+    });
+    expect(otherTask.response.status).toBe(200);
+    expect(otherTask.body.data).toMatchObject({
+      claim: {
+        agent_id: 'agent-a',
+        state: 'claimed',
+      },
     });
   });
 
