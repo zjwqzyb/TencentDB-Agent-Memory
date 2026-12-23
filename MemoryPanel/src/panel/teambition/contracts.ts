@@ -221,6 +221,8 @@ export interface TeambitionConnectionView {
   connected: boolean;
   /** The team's default Teambition project, when the team is integrated. */
   default_project_id?: string;
+  /** Projects this deployment-configured team may explicitly select. */
+  allowed_project_ids?: string[];
   /** Current page-managed configuration version, including disconnected records. */
   configuration_revision?: number;
   /** Stable association generation used by clients to invalidate old bindings. */

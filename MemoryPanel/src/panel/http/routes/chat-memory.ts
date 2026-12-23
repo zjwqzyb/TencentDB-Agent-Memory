@@ -528,9 +528,10 @@ export function registerChatMemoryRoutes(api: Hono, deps: PanelDeps): void {
         if (typeof traceProjectId !== "string" || !traceProjectId) {
           return respondControlError(c, 500, "TB_TASK_SOURCE_INVALID");
         }
-        if (traceProjectId !== source.projectId) {
+        if (!isTeambitionProjectAllowed(source, traceProjectId)) {
           return respondControlError(c, 403, "TB_CROSS_PROJECT");
         }
+        source = { ...source, projectId: traceProjectId };
       }
 
       const now = new Date().toISOString();
@@ -2199,8 +2200,16 @@ type MemoryTaskAuthorization =
 interface MemoryTaskSourceSnapshot {
   taskSource: "native" | "teambition";
   projectId: string | null;
+  allowedProjectIds: string[] | null;
   associationGeneration?: number;
   configurationRevision?: number;
+}
+
+function isTeambitionProjectAllowed(
+  source: MemoryTaskSourceSnapshot,
+  projectId: string,
+): boolean {
+  return source.allowedProjectIds?.includes(projectId) ?? true;
 }
 
 async function readCurrentMemoryTaskSource(
@@ -2209,18 +2218,47 @@ async function readCurrentMemoryTaskSource(
   teamId: string,
 ): Promise<MemoryTaskSourceSnapshot> {
   if (!deps.teambition) {
-    return { taskSource: "native", projectId: null };
+    return { taskSource: "native", projectId: null, allowedProjectIds: null };
   }
   const status = await deps.teambition.status({
     instanceId: ctx.instanceId,
     userKey: ctx.userKey ?? "",
     teamId,
   });
-  const projectId = status.default_project_id ?? null;
-  if (status.configured && (typeof projectId !== "string" || !projectId)) {
+  const rawProjectId = status.default_project_id;
+  const projectId = typeof rawProjectId === "string" && rawProjectId ? rawProjectId : null;
+  if (rawProjectId !== undefined && projectId === null) {
     throw new PanelTeambitionError("TB_TASK_SOURCE_INVALID", 500);
   }
   if (!status.configured && status.default_project_id !== undefined) {
+    throw new PanelTeambitionError("TB_TASK_SOURCE_INVALID", 500);
+  }
+  let allowedProjectIds: string[] | null;
+  if (status.allowed_project_ids === undefined) {
+    allowedProjectIds = projectId ? [projectId] : null;
+  } else {
+    if (
+      !Array.isArray(status.allowed_project_ids) ||
+      status.allowed_project_ids.length === 0 ||
+      status.allowed_project_ids.some((id) => typeof id !== "string" || !id) ||
+      new Set(status.allowed_project_ids).size !== status.allowed_project_ids.length
+    ) {
+      throw new PanelTeambitionError("TB_TASK_SOURCE_INVALID", 500);
+    }
+    allowedProjectIds = [...status.allowed_project_ids];
+  }
+  if (
+    !status.configured &&
+    (status.allowed_project_ids !== undefined || allowedProjectIds !== null)
+  ) {
+    throw new PanelTeambitionError("TB_TASK_SOURCE_INVALID", 500);
+  }
+  if (
+    status.configured &&
+    projectId &&
+    allowedProjectIds &&
+    !allowedProjectIds.includes(projectId)
+  ) {
     throw new PanelTeambitionError("TB_TASK_SOURCE_INVALID", 500);
   }
   const hasValidGeneration =
@@ -2236,6 +2274,7 @@ async function readCurrentMemoryTaskSource(
     return {
       taskSource: "teambition",
       projectId,
+      allowedProjectIds,
       associationGeneration: status.association_generation,
       configurationRevision: status.configuration_revision,
     };
@@ -2243,6 +2282,7 @@ async function readCurrentMemoryTaskSource(
   return {
     taskSource: "native",
     projectId: null,
+    allowedProjectIds: null,
     associationGeneration: status.association_generation,
     configurationRevision: status.configuration_revision,
   };
@@ -2271,6 +2311,25 @@ async function authorizeMemoryImportTask(
   const isTeambitionTask = input.taskId.startsWith("task-tb-");
   if (source.taskSource === "teambition" !== isTeambitionTask) {
     return { ok: false, status: 409, code: "TB_TASK_SOURCE_CHANGED" };
+  }
+  const auth = await authorizeMemoryTask(deps, ctx, {
+    teamId: input.teamId,
+    agentId: input.agentId,
+    taskId: input.taskId,
+  });
+  if (!auth.ok) return auth;
+  if (source.taskSource === "teambition") {
+    const traceProjectId = auth.trace?.external?.project_id;
+    if (typeof traceProjectId !== "string" || !traceProjectId) {
+      return { ok: false, status: 500, code: "TB_TASK_SOURCE_INVALID" };
+    }
+    if (!isTeambitionProjectAllowed(source, traceProjectId)) {
+      return { ok: false, status: 403, code: "TB_CROSS_PROJECT" };
+    }
+    source = { ...source, projectId: traceProjectId };
+  }
+  if (source.associationGeneration !== undefined && !input.bindingSessionId) {
+    return { ok: false, status: 409, code: "TB_ASSOCIATION_GENERATION_CHANGED" };
   }
   let binding: MemorySessionBindingRecord | null = null;
   if (input.bindingSessionId) {
@@ -2302,21 +2361,6 @@ async function authorizeMemoryImportTask(
     binding?.associationGeneration !== source.associationGeneration
   ) {
     return { ok: false, status: 409, code: "TB_ASSOCIATION_GENERATION_CHANGED" };
-  }
-  const auth = await authorizeMemoryTask(deps, ctx, {
-    teamId: input.teamId,
-    agentId: input.agentId,
-    taskId: input.taskId,
-  });
-  if (!auth.ok) return auth;
-  if (source.taskSource === "teambition") {
-    const traceProjectId = auth.trace?.external?.project_id;
-    if (typeof traceProjectId !== "string" || !traceProjectId) {
-      return { ok: false, status: 500, code: "TB_TASK_SOURCE_INVALID" };
-    }
-    if (traceProjectId !== source.projectId) {
-      return { ok: false, status: 403, code: "TB_CROSS_PROJECT" };
-    }
   }
   return auth;
 }
