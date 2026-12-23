@@ -6,7 +6,14 @@ import type {
 } from './contracts.js';
 import { PanelTeambitionError } from './contracts.js';
 import { unwrapTeambitionToolResult } from './official-mcp.js';
-import { availableStatusIds } from './status-target.js';
+import {
+  availableStatusIds,
+  type TeambitionStatusMapping,
+} from './status-target.js';
+import {
+  statusDefaultImpact,
+  statusMappingDiff,
+} from './status-mapping-migration.js';
 import type { FileTeambitionStatusMappingStore } from './status-mapping-store.js';
 
 const STAGES = new Set(['backlog', 'todo', 'in_progress', 'in_review', 'done', 'cancelled']);
@@ -57,6 +64,35 @@ export interface TeambitionStatusMappingAuditView {
   result: 'applied' | 'failed';
   error_code?: string;
   created_at: string;
+}
+
+export interface TeambitionStatusMappingMigrationDifference {
+  status_id: string;
+  deployment_stage: TeambitionIssueStage | null;
+  shared_stage: TeambitionIssueStage | null;
+}
+
+export interface TeambitionStatusMappingMigrationInvalidDefault {
+  stage: TeambitionIssueStage;
+  status_id: string;
+  reason: 'status_not_in_shared_mapping' | 'stage_changed';
+}
+
+export interface TeambitionStatusMappingMigrationView {
+  state: 'published' | 'draft' | 'unpublished';
+  revision: number;
+  status_map: Record<string, TeambitionIssueStage>;
+  draft_status_map: Record<string, TeambitionIssueStage> | null;
+  deployment_status_map: Record<string, TeambitionIssueStage>;
+  differences: TeambitionStatusMappingMigrationDifference[];
+  invalid_defaults: TeambitionStatusMappingMigrationInvalidDefault[];
+}
+
+export interface TeambitionStatusMappingMigrationValidation {
+  state: 'published' | 'draft' | 'unpublished';
+  revision: number;
+  status_map: Record<string, TeambitionIssueStage>;
+  draft_status_map: Record<string, TeambitionIssueStage> | null;
 }
 
 /** View and publication of the status mapping shared by page-managed teams. */
@@ -121,6 +157,134 @@ export class PanelTeambitionStatusMappingService {
       published: !!record,
       revision: record?.revision ?? 0,
       status_map: record?.statusMap ?? {},
+    };
+  }
+
+  async viewForMigration(input: {
+    instanceId: string;
+    teamId: string;
+    organizationId: string;
+    projectId: string;
+    deploymentStatusMap: TeambitionStatusMapping;
+    teamDefaults?: Partial<Record<TeambitionIssueStage, string>>;
+  }): Promise<TeambitionStatusMappingMigrationView> {
+    const published = this.deps.store.get(
+      input.instanceId,
+      input.organizationId,
+      input.projectId,
+    );
+    const draft = this.deps.store.getDraft(
+      input.instanceId,
+      input.teamId,
+      input.organizationId,
+      input.projectId,
+    );
+    const state = published ? 'published' : draft ? 'draft' : 'unpublished';
+    const statusMap = published?.statusMap ?? {};
+    const draftStatusMap = published ? null : draft?.statusMap ?? null;
+    const deploymentStatusMap = normalizeStatusMap(input.deploymentStatusMap);
+    const effectiveMapping = state === 'published' ? statusMap : draftStatusMap ?? {};
+    const differences = state === 'published'
+      ? statusMappingDiff(deploymentStatusMap, statusMap).map((entry) => ({
+          status_id: entry.statusId,
+          deployment_stage: entry.legacyStage,
+          shared_stage: entry.sharedStage,
+        }))
+      : [];
+    const invalidDefaults = state === 'unpublished'
+      ? []
+      : statusDefaultImpact(
+          deploymentStatusMap,
+          effectiveMapping,
+          input.teamDefaults ?? {},
+        ).map((entry): TeambitionStatusMappingMigrationInvalidDefault => ({
+          stage: entry.stage,
+          status_id: entry.statusId,
+          reason: entry.state === 'missing_in_shared'
+            ? 'status_not_in_shared_mapping'
+            : 'stage_changed',
+        }));
+
+    return {
+      state,
+      revision: published?.revision ?? 0,
+      status_map: statusMap,
+      draft_status_map: draftStatusMap,
+      deployment_status_map: deploymentStatusMap,
+      differences,
+      invalid_defaults: invalidDefaults,
+    };
+  }
+
+  async stageMigrationDraft(input: {
+    instanceId: string;
+    teamId: string;
+    organizationId: string;
+    projectId: string;
+    deploymentStatusMap: TeambitionStatusMapping;
+    requestId: string;
+    teamDefaults?: Partial<Record<TeambitionIssueStage, string>>;
+  }): Promise<TeambitionStatusMappingMigrationView> {
+    await this.deps.store.stageDraft({
+      instanceId: input.instanceId,
+      teamId: input.teamId,
+      organizationId: input.organizationId,
+      projectId: input.projectId,
+      statusMap: normalizeStatusMap(input.deploymentStatusMap),
+      requestId: input.requestId,
+      now: this.nowIso(),
+    });
+    return this.viewForMigration({
+      instanceId: input.instanceId,
+      teamId: input.teamId,
+      organizationId: input.organizationId,
+      projectId: input.projectId,
+      deploymentStatusMap: input.deploymentStatusMap,
+      teamDefaults: input.teamDefaults,
+    });
+  }
+
+  async validateMigrationCommit(input: {
+    instanceId: string;
+    teamId: string;
+    organizationId: string;
+    projectId: string;
+    expectedRevision: number;
+  }): Promise<TeambitionStatusMappingMigrationValidation> {
+    const published = this.deps.store.get(
+      input.instanceId,
+      input.organizationId,
+      input.projectId,
+    );
+    if (published) {
+      if (published.revision !== input.expectedRevision) {
+        throw new PanelTeambitionError('TB_STATUS_MAPPING_CHANGED', 409, 'request_failed', {
+          current_revision: published.revision,
+        });
+      }
+      return {
+        state: 'published',
+        revision: published.revision,
+        status_map: { ...published.statusMap },
+        draft_status_map: null,
+      };
+    }
+    if (input.expectedRevision !== 0) {
+      throw new PanelTeambitionError('TB_STATUS_MAPPING_CHANGED', 409, 'request_failed', {
+        current_revision: 0,
+      });
+    }
+    const draft = this.deps.store.getDraft(
+      input.instanceId,
+      input.teamId,
+      input.organizationId,
+      input.projectId,
+    );
+    return {
+      state: draft ? 'draft' : 'unpublished',
+      revision: 0,
+      status_map: {},
+      draft_status_map: draft ? { ...draft.statusMap } : null,
     };
   }
 

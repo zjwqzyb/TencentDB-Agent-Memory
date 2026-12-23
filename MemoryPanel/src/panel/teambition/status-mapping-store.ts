@@ -90,6 +90,37 @@ interface StatusMappingFile {
   records: TeambitionStatusMappingRecord[];
   audits: TeambitionStatusMappingAuditRecord[];
   requests: TeambitionStatusMappingRequestRecord[];
+  drafts?: TeambitionStatusMappingDraftRecord[];
+  draftRequests?: TeambitionStatusMappingDraftRequestRecord[];
+}
+
+export interface TeambitionStatusMappingDraftRecord {
+  instanceId: string;
+  teamId: string;
+  organizationId: string;
+  projectId: string;
+  statusMap: Record<string, TeambitionIssueStage>;
+  requestId: string;
+  revision: number;
+  updatedAt: string;
+}
+
+export interface TeambitionStatusMappingDraftStoreResult {
+  state: 'draft' | 'published';
+  record: TeambitionStatusMappingRecord | TeambitionStatusMappingDraftRecord;
+}
+
+interface TeambitionStatusMappingDraftRequestRecord {
+  requestId: string;
+  instanceId: string;
+  teamId: string;
+  organizationId: string;
+  projectId: string;
+  statusMap: Record<string, TeambitionIssueStage>;
+  result: 'draft';
+  record: TeambitionStatusMappingDraftRecord;
+  revision: number;
+  createdAt: string;
 }
 
 /**
@@ -100,6 +131,8 @@ export class FileTeambitionStatusMappingStore {
   private records = new Map<string, TeambitionStatusMappingRecord>();
   private audits: TeambitionStatusMappingAuditRecord[] = [];
   private requests = new Map<string, TeambitionStatusMappingRequestRecord>();
+  private drafts = new Map<string, TeambitionStatusMappingDraftRecord>();
+  private draftRequests = new Map<string, TeambitionStatusMappingDraftRequestRecord>();
   private fileState = 'missing';
   private readonly lockPath: string;
 
@@ -136,6 +169,97 @@ export class FileTeambitionStatusMappingStore {
       ))
       .sort((left, right) => right.createdAt.localeCompare(left.createdAt))
       .map((audit) => ({ ...audit }));
+  }
+
+  getDraft(
+    instanceId: string,
+    teamId: string,
+    organizationId: string,
+    projectId: string,
+  ): TeambitionStatusMappingDraftRecord | null {
+    this.refresh();
+    const record = this.drafts.get(draftKey(instanceId, teamId, organizationId, projectId));
+    return record ? { ...record, statusMap: { ...record.statusMap } } : null;
+  }
+
+  async stageDraft(input: {
+    instanceId: string;
+    teamId: string;
+    organizationId: string;
+    projectId: string;
+    statusMap: Record<string, TeambitionIssueStage>;
+    requestId: string;
+    now: string;
+  }): Promise<TeambitionStatusMappingDraftStoreResult> {
+    return this.commit(() => {
+      const target = draftKey(
+        input.instanceId,
+        input.teamId,
+        input.organizationId,
+        input.projectId,
+      );
+      const published = this.records.get(
+        key(input.instanceId, input.organizationId, input.projectId),
+      );
+      if (published) {
+        return {
+          state: 'published',
+          record: { ...published, statusMap: { ...published.statusMap } },
+        };
+      }
+
+      const existingRequest = this.draftRequests.get(input.requestId);
+      if (existingRequest) {
+        if (!draftRequestMatches(existingRequest, input)) {
+          throw new PanelTeambitionError('TB_REQUEST_CONFLICT', 409, 'request_failed');
+        }
+        return {
+          state: 'draft',
+          record: {
+            ...existingRequest.record,
+            statusMap: { ...existingRequest.record.statusMap },
+          },
+        };
+      }
+
+      const existingDraft = this.drafts.get(target) ?? null;
+      const record: TeambitionStatusMappingDraftRecord = existingDraft
+        ? {
+            ...existingDraft,
+            statusMap: { ...input.statusMap },
+            requestId: input.requestId,
+            updatedAt: input.now,
+          }
+        : {
+            instanceId: input.instanceId,
+            teamId: input.teamId,
+            organizationId: input.organizationId,
+            projectId: input.projectId,
+            statusMap: { ...input.statusMap },
+            requestId: input.requestId,
+            revision: 1,
+            updatedAt: input.now,
+          };
+      const request: TeambitionStatusMappingDraftRequestRecord = {
+        requestId: input.requestId,
+        instanceId: input.instanceId,
+        teamId: input.teamId,
+        organizationId: input.organizationId,
+        projectId: input.projectId,
+        statusMap: { ...input.statusMap },
+        result: 'draft',
+        record,
+        revision: record.revision,
+        createdAt: input.now,
+      };
+
+      this.drafts.set(target, record);
+      this.draftRequests.set(input.requestId, request);
+      return {
+        state: 'draft',
+        record: { ...record, statusMap: { ...record.statusMap } },
+      };
+    });
   }
 
   async publish(input: {
@@ -321,6 +445,8 @@ export class FileTeambitionStatusMappingStore {
       const previousRecords = new Map(this.records);
       const previousAudits = [...this.audits];
       const previousRequests = new Map(this.requests);
+      const previousDrafts = new Map(this.drafts);
+      const previousDraftRequests = new Map(this.draftRequests);
       try {
         const result = await change();
         const file: StatusMappingFile = {
@@ -338,6 +464,15 @@ export class FileTeambitionStatusMappingStore {
             statusMap: { ...request.statusMap },
             ...(request.errorDetails === undefined ? {} : { errorDetails: { ...request.errorDetails } }),
           })),
+          drafts: [...this.drafts.values()].map((record) => ({
+            ...record,
+            statusMap: { ...record.statusMap },
+          })),
+          draftRequests: [...this.draftRequests.values()].map((request) => ({
+            ...request,
+            record: { ...request.record, statusMap: { ...request.record.statusMap } },
+            statusMap: { ...request.statusMap },
+          })),
         };
         validateFile(file);
         const temporaryPath = `${this.filePath}.${process.pid}.${randomUUID()}.tmp`;
@@ -353,6 +488,8 @@ export class FileTeambitionStatusMappingStore {
         this.records = previousRecords;
         this.audits = previousAudits;
         this.requests = previousRequests;
+        this.drafts = previousDrafts;
+        this.draftRequests = previousDraftRequests;
         throw err;
       }
     });
@@ -373,6 +510,8 @@ export class FileTeambitionStatusMappingStore {
     this.records.clear();
     this.audits = [];
     this.requests.clear();
+    this.drafts.clear();
+    this.draftRequests.clear();
     if (!existsSync(this.filePath)) {
       this.fileState = 'missing';
       return;
@@ -397,12 +536,30 @@ export class FileTeambitionStatusMappingStore {
     for (const request of parsed.requests) {
       this.requests.set(request.requestId, request);
     }
+    for (const draft of parsed.drafts ?? []) {
+      this.drafts.set(
+        draftKey(draft.instanceId, draft.teamId, draft.organizationId, draft.projectId),
+        draft,
+      );
+    }
+    for (const request of parsed.draftRequests ?? []) {
+      this.draftRequests.set(request.requestId, request);
+    }
     this.fileState = nextState;
   }
 }
 
 function key(instanceId: string, organizationId: string, projectId: string): string {
   return JSON.stringify([instanceId, organizationId, projectId]);
+}
+
+function draftKey(
+  instanceId: string,
+  teamId: string,
+  organizationId: string,
+  projectId: string,
+): string {
+  return JSON.stringify([instanceId, teamId, organizationId, projectId]);
 }
 
 function validateFile(file: StatusMappingFile): void {
@@ -439,6 +596,77 @@ function validateFile(file: StatusMappingFile): void {
     if (!validateAudit(audit)) {
       throw new Error('invalid Teambition status mapping audit');
     }
+  }
+  const draftKeys = new Set<string>();
+  for (const draft of file.drafts ?? []) {
+    if (
+      !draft ||
+      !ID.test(draft.instanceId) ||
+      !ID.test(draft.teamId) ||
+      !ID.test(draft.organizationId) ||
+      !ID.test(draft.projectId) ||
+      !ID.test(draft.requestId) ||
+      !Number.isInteger(draft.revision) ||
+      draft.revision < 1 ||
+      !draft.statusMap ||
+      typeof draft.statusMap !== 'object' ||
+      Array.isArray(draft.statusMap) ||
+      !TIME.test(draft.updatedAt)
+    ) {
+      throw new Error('invalid Teambition status mapping draft');
+    }
+    for (const [statusId, stage] of Object.entries(draft.statusMap)) {
+      if (!ID.test(statusId) || !STAGES.has(stage)) {
+        throw new Error('invalid Teambition status mapping draft');
+      }
+    }
+    const currentDraftKey = draftKey(
+      draft.instanceId,
+      draft.teamId,
+      draft.organizationId,
+      draft.projectId,
+    );
+    if (draftKeys.has(currentDraftKey)) {
+      throw new Error('duplicate Teambition status mapping draft');
+    }
+    draftKeys.add(currentDraftKey);
+  }
+  const draftRequestIds = new Set<string>();
+  for (const request of file.draftRequests ?? []) {
+    if (
+      !request ||
+      !ID.test(request.requestId) ||
+      !ID.test(request.instanceId) ||
+      !ID.test(request.teamId) ||
+      !ID.test(request.organizationId) ||
+      !ID.test(request.projectId) ||
+      !request.statusMap ||
+      typeof request.statusMap !== 'object' ||
+      Array.isArray(request.statusMap) ||
+      !Number.isInteger(request.revision) ||
+      request.revision < 1 ||
+      !TIME.test(request.createdAt) ||
+      request.result !== 'draft' ||
+      !request.record ||
+      request.record.revision !== request.revision ||
+      request.record.instanceId !== request.instanceId ||
+      request.record.teamId !== request.teamId ||
+      request.record.requestId !== request.requestId ||
+      request.record.organizationId !== request.organizationId ||
+      request.record.projectId !== request.projectId ||
+      !sameStatusMap(request.record.statusMap, request.statusMap)
+    ) {
+      throw new Error('invalid Teambition status mapping draft request');
+    }
+    for (const [statusId, stage] of Object.entries(request.statusMap)) {
+      if (!ID.test(statusId) || !STAGES.has(stage)) {
+        throw new Error('invalid Teambition status mapping draft request');
+      }
+    }
+    if (draftRequestIds.has(request.requestId)) {
+      throw new Error('duplicate Teambition status mapping draft request');
+    }
+    draftRequestIds.add(request.requestId);
   }
   const requestIds = new Set<string>();
   for (const request of file.requests) {
@@ -543,6 +771,25 @@ function requestMatches(
     request.projectId === input.projectId &&
     request.memhubUserId === input.memhubUserId &&
     request.expectedRevision === input.expectedRevision &&
+    sameStatusMap(request.statusMap, input.statusMap)
+  );
+}
+
+function draftRequestMatches(
+  request: TeambitionStatusMappingDraftRequestRecord,
+  input: {
+    instanceId: string;
+    teamId: string;
+    organizationId: string;
+    projectId: string;
+    statusMap: Record<string, TeambitionIssueStage>;
+  },
+): boolean {
+  return (
+    request.instanceId === input.instanceId &&
+    request.teamId === input.teamId &&
+    request.organizationId === input.organizationId &&
+    request.projectId === input.projectId &&
     sameStatusMap(request.statusMap, input.statusMap)
   );
 }
