@@ -2366,6 +2366,16 @@ export class PanelTeambitionCollaborationService {
           reconciliation: 'not_found',
         });
       }
+      if (
+        receipt.intent?.statusId !== undefined &&
+        receipt.intent.stage === undefined &&
+        request.issue?.stage === undefined
+      ) {
+        throw new PanelTeambitionError('TB_WRITE_INDETERMINATE', 409, 'request_failed', {
+          reconciliation: 'partial',
+          pending: ['stage'],
+        });
+      }
       const link =
         this.linkFor(record, access, request.agentId, true);
       await this.reconcileAttachmentComment(access, record, receipt);

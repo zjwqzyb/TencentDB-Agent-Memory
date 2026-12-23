@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -552,6 +552,53 @@ describe('Teambition writeback status targets', () => {
     const after = await get(h, taskId);
     expect(after.external.tfs_id).toBe('joint');
     expect(after.work_item!.stage).toBe('in_progress');
+  });
+
+  it('keeps a legacy status-only receipt unknown when its derived stage was not persisted', async () => {
+    const h = await connected();
+    const created = await createTask(h, 'Legacy status receipt');
+    const taskId = created.task_id as string;
+    const before = await get(h, taskId);
+    const body = {
+      operation: 'update',
+      agent_id: 'agent-a',
+      task_id: taskId,
+      expected_revision: before.work_item.revision,
+      teambition: { updated: before.external.updated },
+      issue: { status_id: 'joint' },
+      request_id: 'legacy-status-only-receipt',
+    };
+    const updated = await h.post('issue', 'a', body);
+    expect(updated.response.status).toBe(200);
+
+    const stored = JSON.parse(readFileSync(h.config.collaborationStorePath, 'utf8')) as {
+      operations: Array<{
+        requestId: string;
+        state: string;
+        intent?: { stage?: string };
+        reconciliation?: unknown;
+        resultRef?: unknown;
+      }>;
+      workItems: Array<{ taskId: string; stage: string }>;
+    };
+    const receipt = stored.operations.find(
+      (item) => item.requestId === 'legacy-status-only-receipt',
+    )!;
+    receipt.state = 'pending';
+    delete receipt.reconciliation;
+    delete receipt.resultRef;
+    delete receipt.intent?.stage;
+    stored.workItems.find((item) => item.taskId === taskId)!.stage = 'todo';
+    writeFileSync(h.config.collaborationStorePath, JSON.stringify(stored));
+    h.restart();
+
+    const retry = await h.post('issue', 'a', body);
+    expect(retry.response.status).toBe(409);
+    expect(retry.body.message).toBe('TB_WRITE_INDETERMINATE');
+    expect(retry.body.data).toMatchObject({ pending: ['stage'] });
+    const after = await get(h, taskId);
+    expect(after.external.tfs_id).toBe('joint');
+    expect(after.work_item!.stage).toBe('todo');
   });
 
   it('refuses an ambiguous create before a task exists and retries a partial status write once', async () => {
