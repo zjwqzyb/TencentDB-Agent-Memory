@@ -484,12 +484,83 @@ export interface TeambitionManagementMigrationResult {
   audit: TeambitionConfigurationAuditView;
 }
 
+export interface TeambitionManagementRollbackDefaultStatusChange {
+  stage: string;
+  previous_status_id: string | null;
+  next_status_id: string | null;
+  reason: 'deployment_default_changed' | 'shared_mapping_changed' | 'target_changed';
+}
+
+export interface TeambitionManagementRollbackNativeTaskCheck {
+  claimed: Array<{
+    task_id: string;
+    title: string;
+    stage: string;
+    assignee_agent_id: string;
+  }>;
+  unclaimed_bound_count: number;
+  session_count: number;
+}
+
+export interface TeambitionManagementRollbackPreview {
+  management_source: 'page';
+  page_state: 'active' | 'disconnected';
+  configuration_revision: number;
+  association_generation: number;
+  page_project_id: string;
+  page_project_in_deployment_scope: boolean;
+  leaving_project_ids: string[];
+  migration_marker: TeambitionManagementMigrationMarkerView;
+  deployment: {
+    organization_id: string;
+    project_ids: string[];
+    default_project_id: string | null;
+    status_mapping_revision: number;
+    status_map: Record<string, string>;
+  };
+  project_checks: TeambitionManagementMigrationProjectCheck[];
+  native_task_checks: TeambitionManagementRollbackNativeTaskCheck;
+  default_status_changes: TeambitionManagementRollbackDefaultStatusChange[];
+  history: {
+    configuration_audit_count: number;
+    old_sessions_preserved: true;
+  };
+  rollback_available: boolean;
+  blocking: {
+    active_claims: boolean;
+    unconfirmed_pending_writes: boolean;
+    configuration_changed: boolean;
+    deployment_scope_changed: boolean;
+    status_mapping_changed: boolean;
+  };
+}
+
+export interface TeambitionManagementRollbackResult {
+  management_source: 'deployment';
+  task_source: 'teambition';
+  configuration_revision: number;
+  previous_revision: number;
+  association_generation: number;
+  invalidated_association_generation: number;
+  organization_id: string;
+  project_ids: string[];
+  default_project_id: string | null;
+  grants_removed: number;
+  session_handoff: TeambitionAssociationSessionHandoff;
+  audit: TeambitionConfigurationAuditView;
+}
+
 export interface TeambitionConfigurationAuditView {
   request_id: string;
   instance_id: string;
   team_id: string;
   memhub_user_id: string;
-  action: 'activate' | 'change_project' | 'disconnect' | 'migrate_management';
+  action:
+    | 'activate'
+    | 'change_project'
+    | 'disconnect'
+    | 'migrate_management'
+    | 'rollback_management';
   organization_id: string;
   project_id: string;
   before_revision: number;

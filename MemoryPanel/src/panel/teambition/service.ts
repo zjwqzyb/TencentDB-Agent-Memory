@@ -44,6 +44,10 @@ import {
   type TeambitionManagementMigrationPendingWriteAudit,
   type TeambitionManagementMigrationResult,
   type TeambitionManagementMigrationStatusMappingView,
+  type TeambitionManagementRollbackDefaultStatusChange,
+  type TeambitionManagementRollbackNativeTaskCheck,
+  type TeambitionManagementRollbackPreview,
+  type TeambitionManagementRollbackResult,
   type TeambitionQueryGrant,
   type TeambitionQueryScope,
   type TeambitionQueryService,
@@ -387,11 +391,7 @@ export class PanelTeambitionService {
     const management = await this.readTeamManagement(caller, memhubUserId);
     const scope = this.teamScope(caller.teamId, memhubUserId, caller.instanceId);
     const record = this.configurationStore.get(caller.instanceId, caller.teamId);
-    const managementSource: TeambitionManagementSource = record
-      ? 'page'
-      : this.resolvedConfig.teamScopes.has(caller.teamId)
-        ? 'deployment'
-        : 'none';
+    const managementSource = this.managementSourceFor(record, caller.teamId);
     return {
       memhubUserId,
       canManage: management.canManage,
@@ -520,11 +520,7 @@ export class PanelTeambitionService {
     const management = await this.readTeamManagement(caller, memhubUserId);
     const scope = this.teamScope(caller.teamId, memhubUserId, caller.instanceId);
     const record = this.configurationStore.get(caller.instanceId, caller.teamId);
-    const managementSource: TeambitionManagementSource = record
-      ? 'page'
-      : this.resolvedConfig.teamScopes.has(caller.teamId)
-        ? 'deployment'
-        : 'none';
+    const managementSource = this.managementSourceFor(record, caller.teamId);
     const configured = !!scope;
     const candidate = management.canManage
       ? this.currentCandidateRecord(caller, memhubUserId)
@@ -856,6 +852,321 @@ export class PanelTeambitionService {
       },
       audit: this.auditView(audit),
     };
+  }
+
+  /** Read-only rollback preview for a page-managed migrated team. */
+  async managementRollbackPreview(
+    caller: TeambitionCaller,
+  ): Promise<TeambitionManagementRollbackPreview> {
+    if (!this.resolvedConfig || !this.config.enabled) {
+      throw new PanelTeambitionError('TB_OAUTH_DISABLED', 503);
+    }
+    const memhubUserId = await this.requireTeamManager(caller);
+    if (this.configurationStore.isDegraded()) {
+      throw new PanelTeambitionError('TB_CONFIGURATION_STORE_INVALID', 503);
+    }
+    const record = this.configurationStore.get(caller.instanceId, caller.teamId);
+    const marker = record?.managementMigration;
+    if (
+      !record ||
+      record.managementSource !== 'page' ||
+      record.state === 'deployment_rollback' ||
+      !marker
+    ) {
+      throw new PanelTeambitionError('TB_MIGRATION_MARKER_REQUIRED', 409, 'request_failed');
+    }
+    const deployment = this.resolvedConfig.teamScopes.get(caller.teamId);
+    if (!deployment) {
+      throw new PanelTeambitionError('TB_DEPLOYMENT_SCOPE_UNAVAILABLE', 409, 'request_failed');
+    }
+
+    const pageProjectId = record.projectId;
+    const leavingProjectIds = [pageProjectId];
+    const checkedProjectIds = [...new Set([...deployment.projectIds, pageProjectId])];
+    const projectChecks = await this.collaboration.rollbackImpactPreview(
+      caller,
+      checkedProjectIds,
+    );
+    const nativeImpact = await this.nativeActivationImpact(caller);
+    const defaultStatusChanges = this.rollbackDefaultStatusChanges(
+      caller,
+      record,
+      deployment,
+    );
+    const defaultProjectId = deployment.defaultProjectId ?? null;
+    const statusMapping = defaultProjectId
+      ? this.statusMappingStore.get(caller.instanceId, deployment.organizationId, defaultProjectId)
+      : null;
+    return {
+      management_source: 'page',
+      page_state: record.state,
+      configuration_revision: record.revision,
+      association_generation: associationGeneration(record),
+      page_project_id: pageProjectId,
+      page_project_in_deployment_scope: deployment.projectIds.includes(pageProjectId),
+      leaving_project_ids: leavingProjectIds,
+      migration_marker: {
+        source: marker.source,
+        from_project_ids: [...marker.fromProjectIds],
+        request_id: marker.requestId,
+      },
+      deployment: {
+        organization_id: deployment.organizationId,
+        project_ids: [...deployment.projectIds],
+        default_project_id: defaultProjectId,
+        status_mapping_revision: statusMapping?.revision ?? 0,
+        status_map: { ...(deployment.statusMap ?? {}) },
+      },
+      project_checks: projectChecks,
+      native_task_checks: {
+        claimed: nativeImpact.native_tasks.claimed.map((task) => ({
+          task_id: task.task_id,
+          title: task.title,
+          stage: task.stage,
+          assignee_agent_id: task.assignee_agent_id!,
+        })),
+        unclaimed_bound_count: nativeImpact.native_tasks.unclaimed_bound.length,
+        session_count: nativeImpact.sessions.total,
+      },
+      default_status_changes: defaultStatusChanges,
+      history: {
+        configuration_audit_count: this.configurationStore.auditsFor(
+          caller.instanceId,
+          caller.teamId,
+        ).length,
+        old_sessions_preserved: true,
+      },
+      rollback_available: nativeImpact.native_tasks.claimed.length === 0 &&
+        projectChecks.every((check) =>
+          check.active_claims.length === 0 && check.pending_writes.length === 0),
+      blocking: {
+        active_claims: nativeImpact.native_tasks.claimed.length > 0 ||
+          projectChecks.some((check) => check.active_claims.length > 0),
+        unconfirmed_pending_writes: projectChecks.some(
+          (check) => check.pending_writes.length > 0,
+        ),
+        configuration_changed: false,
+        deployment_scope_changed: false,
+        status_mapping_changed: defaultStatusChanges.length > 0,
+      },
+    };
+  }
+
+  /** Explicitly returns a migrated team to deployment management. */
+  async managementRollbackCommit(
+    caller: TeambitionCaller,
+    input: {
+      requestId: string;
+      expectedRevision: number;
+      expectedMigrationRequestId: string;
+      expectedOrganizationId: string;
+      expectedProjectIds: string[];
+      expectedDefaultProjectId: string | null;
+      expectedStatusMap: Record<string, string>;
+      confirmedProjectIds: string[];
+      pendingWriteConfirmationIds: string[];
+      pendingWriteReason?: string;
+    },
+  ): Promise<TeambitionManagementRollbackResult> {
+    const memhubUserId = await this.authenticateTeamMember(caller);
+    try {
+      const replay = await this.managementRollbackReplay(caller, input);
+      if (replay) return replay;
+      const deployment = this.requireDeploymentScopeForRollback(caller);
+      if (
+        input.expectedOrganizationId !== deployment.organizationId ||
+        !sameStrings(input.expectedProjectIds, deployment.projectIds) ||
+        input.expectedDefaultProjectId !== (deployment.defaultProjectId ?? null)
+      ) {
+        throw new PanelTeambitionError('TB_DEPLOYMENT_SCOPE_CHANGED', 409, 'request_failed', {
+          organization_id: deployment.organizationId,
+          project_ids: [...deployment.projectIds],
+          default_project_id: deployment.defaultProjectId ?? null,
+        });
+      }
+      if (!sameStatusMaps(input.expectedStatusMap, deployment.statusMap ?? {})) {
+        throw new PanelTeambitionError('TB_STATUS_MAPPING_CHANGED', 409, 'request_failed');
+      }
+      const confirmedProjectIds = [...new Set([
+        ...deployment.projectIds,
+        this.rollbackPageProjectId(caller),
+      ])];
+      if (!sameStrings(input.confirmedProjectIds, confirmedProjectIds)) {
+        throw new PanelTeambitionError('TB_ROLLBACK_PROJECTS_UNCONFIRMED', 409, 'request_failed', {
+          project_ids: confirmedProjectIds,
+        });
+      }
+      const record = await this.collaboration.withTeamSourceLock(caller, () =>
+        this.configurationStore.withNativeWriteLock(async () =>
+          this.configurationStore.rollbackToDeployment({
+            instanceId: caller.instanceId,
+            teamId: caller.teamId,
+            expectedRevision: input.expectedRevision,
+            expectedMigrationRequestId: input.expectedMigrationRequestId,
+            organizationId: deployment.organizationId,
+            projectId: deployment.defaultProjectId ?? deployment.projectIds[0]!,
+            userId: memhubUserId,
+            requestId: input.requestId,
+            now: new Date(this.now()).toISOString(),
+            beforeCommit: async () => {
+              await this.requireTeamManager(caller, memhubUserId);
+              const currentDeployment = this.requireDeploymentScopeForRollback(caller);
+              if (
+                currentDeployment.organizationId !== deployment.organizationId ||
+                !sameStrings(currentDeployment.projectIds, deployment.projectIds) ||
+                currentDeployment.defaultProjectId !== deployment.defaultProjectId ||
+                !sameStatusMaps(input.expectedStatusMap, currentDeployment.statusMap ?? {})
+              ) {
+                throw new PanelTeambitionError('TB_DEPLOYMENT_SCOPE_CHANGED', 409);
+              }
+              const checks = await this.collaboration.rollbackImpactPreview(
+                caller,
+                confirmedProjectIds,
+              );
+              this.assertMigrationProjectChecks(checks);
+              this.assertMigrationPendingWriteConfirmations(checks, input);
+              await this.assertNoNativeClaims(caller);
+            },
+          }),
+        ),
+      );
+      return {
+        management_source: 'deployment',
+        task_source: 'teambition',
+        configuration_revision: record.revision,
+        previous_revision: record.revision - 1,
+        association_generation: associationGeneration(record),
+        invalidated_association_generation: associationGeneration(record) - 1,
+        organization_id: deployment.organizationId,
+        project_ids: [...deployment.projectIds],
+        default_project_id: deployment.defaultProjectId ?? null,
+        grants_removed: 0,
+        session_handoff: sessionHandoff('rebind_required'),
+        audit: this.auditView(this.configurationStore.auditsFor(
+          caller.instanceId,
+          caller.teamId,
+          input.requestId,
+        )[0]!),
+      };
+    } catch (err) {
+      if (err instanceof PanelTeambitionError) {
+        this.appendRollbackFailure(caller, input, memhubUserId, err.code);
+      }
+      throw err;
+    }
+  }
+
+  private async managementRollbackReplay(
+    caller: TeambitionCaller,
+    input: { requestId: string },
+  ): Promise<TeambitionManagementRollbackResult | null> {
+    const record = this.configurationStore.get(caller.instanceId, caller.teamId);
+    if (!record || record.state !== 'deployment_rollback') return null;
+    const audit = this.configurationStore.auditsFor(
+      caller.instanceId,
+      caller.teamId,
+      input.requestId,
+    ).find((item) => item.action === 'rollback_management' && item.result === 'applied');
+    if (!audit) return null;
+    const deployment = this.requireDeploymentScopeForRollback(caller);
+    return {
+      management_source: 'deployment',
+      task_source: 'teambition',
+      configuration_revision: record.revision,
+      previous_revision: audit.beforeRevision,
+      association_generation: associationGeneration(record),
+      invalidated_association_generation: associationGeneration(record) - 1,
+      organization_id: deployment.organizationId,
+      project_ids: [...deployment.projectIds],
+      default_project_id: deployment.defaultProjectId ?? null,
+      grants_removed: 0,
+      session_handoff: sessionHandoff('rebind_required'),
+      audit: this.auditView(audit),
+    };
+  }
+
+  private requireDeploymentScopeForRollback(caller: TeambitionCaller): PanelTeambitionTeamScope {
+    if (!this.resolvedConfig || !this.config.enabled) {
+      throw new PanelTeambitionError('TB_OAUTH_DISABLED', 503);
+    }
+    if (this.configurationStore.isDegraded()) {
+      throw new PanelTeambitionError('TB_CONFIGURATION_STORE_INVALID', 503);
+    }
+    const scope = this.resolvedConfig.teamScopes.get(caller.teamId);
+    if (!scope) {
+      throw new PanelTeambitionError('TB_DEPLOYMENT_SCOPE_UNAVAILABLE', 409, 'request_failed');
+    }
+    return scope;
+  }
+
+  private rollbackPageProjectId(caller: TeambitionCaller): string {
+    const record = this.configurationStore.get(caller.instanceId, caller.teamId);
+    if (!record) {
+      throw new PanelTeambitionError('TB_MIGRATION_MARKER_REQUIRED', 409, 'request_failed');
+    }
+    return record.projectId;
+  }
+
+  private rollbackDefaultStatusChanges(
+    caller: TeambitionCaller,
+    record: TeambitionTeamConfigurationRecord,
+    deployment: PanelTeambitionTeamScope,
+  ): TeambitionManagementRollbackDefaultStatusChange[] {
+    const previous = this.statusDefaultsStore.get(caller.instanceId, caller.teamId)?.defaults ?? {};
+    const nextMap = { ...(deployment.statusMap ?? {}) };
+    const stages = new Set([...Object.keys(previous), ...Object.values(nextMap)]);
+    const changes: TeambitionManagementRollbackDefaultStatusChange[] = [];
+    for (const stage of stages) {
+      const previousStatusId = previous[stage as TeambitionIssueStage] ?? null;
+      const candidates = Object.entries(nextMap)
+        .filter(([, mappedStage]) => mappedStage === stage)
+        .map(([statusId]) => statusId);
+      const nextStatusId = candidates.length === 1 ? candidates[0]! : null;
+      if (previousStatusId === nextStatusId) continue;
+      const targetChanged = record.projectId !== (deployment.defaultProjectId ?? deployment.projectIds[0]);
+      changes.push({
+        stage,
+        previous_status_id: previousStatusId,
+        next_status_id: nextStatusId,
+        reason: targetChanged
+          ? 'target_changed'
+          : this.statusMappingStore.get(caller.instanceId, deployment.organizationId, record.projectId)
+            ? 'shared_mapping_changed'
+            : 'deployment_default_changed',
+      });
+    }
+    return changes;
+  }
+
+  private appendRollbackFailure(
+    caller: TeambitionCaller,
+    input: { requestId: string },
+    memhubUserId: string,
+    errorCode: string,
+  ): void {
+    let organizationId = '';
+    let projectId = '';
+    try {
+      const deployment = this.requireDeploymentScopeForRollback(caller);
+      organizationId = deployment.organizationId;
+      projectId = deployment.defaultProjectId ?? deployment.projectIds[0]!;
+    } catch {
+      organizationId = '';
+      projectId = '';
+    }
+    this.configurationStore.appendFailure({
+      instanceId: caller.instanceId,
+      teamId: caller.teamId,
+      memhubUserId,
+      organizationId,
+      projectId,
+      beforeRevision: 0,
+      afterRevision: 0,
+      errorCode,
+      requestId: input.requestId,
+      now: new Date(this.now()).toISOString(),
+      action: 'rollback_management',
+    });
   }
 
   private requireDeploymentScopeForMigration(caller: TeambitionCaller): PanelTeambitionTeamScope {
@@ -3527,7 +3838,20 @@ export class PanelTeambitionService {
   private teamScope(teamId: string, memhubUserId: string, instanceId: string): PanelTeambitionScope | null {
     const record = this.configurationStore.get(instanceId, teamId);
     if (record) {
-      if (record.state !== 'active') return null;
+      if (record.state === 'disconnected') return null;
+      if (record.state === 'deployment_rollback') {
+        const configured = this.resolvedConfig?.teamScopes.get(teamId);
+        if (!configured) return null;
+        return {
+          instanceId,
+          teamId,
+          memhubUserId,
+          organizationId: configured.organizationId,
+          projectIds: [...configured.projectIds],
+          ...(configured.defaultProjectId ? { defaultProjectId: configured.defaultProjectId } : {}),
+          ...(configured.statusMap ? { statusMap: { ...configured.statusMap } } : {}),
+        };
+      }
       const shared = this.statusMappingStore.get(
         instanceId,
         record.organizationId,
@@ -3556,9 +3880,20 @@ export class PanelTeambitionService {
     };
   }
 
+  private managementSourceFor(
+    record: TeambitionTeamConfigurationRecord | null,
+    teamId: string,
+  ): TeambitionManagementSource {
+    if (record?.state === 'deployment_rollback') return 'deployment';
+    return record ? 'page' : this.resolvedConfig?.teamScopes.has(teamId) ? 'deployment' : 'none';
+  }
+
   private effectiveTeamScopes(instanceId: string): Map<string, PanelTeambitionTeamScope> {
     const scopes = new Map(this.resolvedConfig?.teamScopes ?? []);
     for (const record of this.configurationStore.list(instanceId)) {
+      if (record.state === 'deployment_rollback') {
+        continue;
+      }
       if (record.state !== 'active') {
         scopes.delete(record.teamId);
         continue;
@@ -4028,6 +4363,17 @@ function validOpaqueValue(value: unknown, maxLength: number): value is string {
 
 function sameStrings(left: readonly string[], right: readonly string[]): boolean {
   return left.length === right.length && left.every((value, index) => value === right[index]);
+}
+
+function sameStatusMaps(
+  left: Record<string, string>,
+  right: Record<string, string>,
+): boolean {
+  const leftEntries = Object.entries(left);
+  return (
+    leftEntries.length === Object.keys(right).length &&
+    leftEntries.every(([statusId, stage]) => right[statusId] === stage)
+  );
 }
 
 function associationGeneration(record: TeambitionTeamConfigurationRecord): number {

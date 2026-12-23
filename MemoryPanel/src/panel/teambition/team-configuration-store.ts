@@ -25,7 +25,7 @@ export interface TeambitionTeamConfigurationRecord {
   revision: number;
   associationGeneration?: number;
   managementSource: 'page';
-  state: 'active' | 'disconnected';
+  state: 'active' | 'disconnected' | 'deployment_rollback';
   organizationId: string;
   projectId: string;
   projectName: string;
@@ -48,7 +48,12 @@ export interface TeambitionConfigurationAuditRecord {
   instanceId: string;
   teamId: string;
   memhubUserId: string;
-  action: 'activate' | 'change_project' | 'disconnect' | 'migrate_management';
+  action:
+    | 'activate'
+    | 'change_project'
+    | 'disconnect'
+    | 'migrate_management'
+    | 'rollback_management';
   organizationId: string;
   projectId: string;
   beforeRevision: number;
@@ -175,7 +180,12 @@ export class FileTeambitionTeamConfigurationStore {
     errorCode: string;
     requestId: string;
     now: string;
-    action?: 'activate' | 'change_project' | 'disconnect' | 'migrate_management';
+    action?:
+      | 'activate'
+      | 'change_project'
+      | 'disconnect'
+      | 'migrate_management'
+      | 'rollback_management';
     pendingWriteConfirmations?: TeambitionManagementMigrationPendingWriteAudit[];
     pendingWriteReason?: string;
   }): void {
@@ -336,6 +346,82 @@ export class FileTeambitionTeamConfigurationStore {
         name: current.projectName,
         unique_id_prefix: current.uniqueIdPrefix,
       },
+    });
+  }
+
+  async rollbackToDeployment(input: {
+    instanceId: string;
+    teamId: string;
+    expectedRevision: number;
+    expectedMigrationRequestId: string;
+    organizationId: string;
+    projectId: string;
+    userId: string;
+    requestId: string;
+    now: string;
+    beforeCommit?: () => Promise<void>;
+  }): Promise<TeambitionTeamConfigurationRecord> {
+    return withStoreFileLock(this.filePath, `${this.filePath}.lock`, async () => {
+      this.refresh();
+      this.assertReadable();
+      if (this.degraded) {
+        throw new PanelTeambitionError('TB_CONFIGURATION_STORE_INVALID', 503);
+      }
+      const current = this.configurations.get(key(input.instanceId, input.teamId));
+      if (
+        !current ||
+        current.managementSource !== 'page' ||
+        !current.managementMigration ||
+        current.managementMigration.requestId !== input.expectedMigrationRequestId
+      ) {
+        throw new PanelTeambitionError('TB_MIGRATION_MARKER_REQUIRED', 409, 'request_failed');
+      }
+      if (current.state === 'deployment_rollback') {
+        throw new PanelTeambitionError('TB_ROLLBACK_ALREADY_APPLIED', 409, 'request_failed', {
+          current_revision: current.revision,
+        });
+      }
+      if (current.revision !== input.expectedRevision) {
+        throw new PanelTeambitionError('TB_CONFIGURATION_CHANGED', 409, 'request_failed', {
+          current_revision: current.revision,
+        });
+      }
+      await input.beforeCommit?.();
+      const record: TeambitionTeamConfigurationRecord = {
+        ...current,
+        revision: current.revision + 1,
+        associationGeneration: (current.associationGeneration ?? current.revision) + 1,
+        state: 'deployment_rollback',
+        statusMap: {},
+        updatedByUserId: input.userId,
+        updatedAt: input.now,
+      };
+      const audit: TeambitionConfigurationAuditRecord = {
+        requestId: input.requestId,
+        instanceId: input.instanceId,
+        teamId: input.teamId,
+        memhubUserId: input.userId,
+        action: 'rollback_management',
+        organizationId: input.organizationId,
+        projectId: input.projectId,
+        beforeRevision: current.revision,
+        afterRevision: record.revision,
+        result: 'applied',
+        createdAt: input.now,
+      };
+      const previous = this.fileSnapshot();
+      this.configurations.set(key(input.instanceId, input.teamId), record);
+      this.audits.push(audit);
+      const next = this.fileSnapshot();
+      try {
+        this.commitFile(previous, next);
+      } catch (error) {
+        this.reload();
+        throw new PanelTeambitionError('TB_CONFIGURATION_WRITE_FAILED', 409, 'request_failed', {
+          reason: error instanceof Error ? error.name : 'write_failed',
+        });
+      }
+      return { ...record, statusMap: {} };
     });
   }
 
@@ -750,7 +836,7 @@ function validateFile(file: ConfigurationFile): void {
         (!Number.isInteger(record.associationGeneration) ||
           record.associationGeneration < 1)) ||
       record.managementSource !== 'page' ||
-      !['active', 'disconnected'].includes(record.state) ||
+      !['active', 'disconnected', 'deployment_rollback'].includes(record.state) ||
       typeof record.organizationId !== 'string' ||
       !record.organizationId ||
       typeof record.projectId !== 'string' ||
@@ -829,6 +915,7 @@ function validateAudit(audit: TeambitionConfigurationAuditRecord): boolean {
       'change_project',
       'disconnect',
       'migrate_management',
+      'rollback_management',
     ].includes(audit.action) &&
     typeof audit.organizationId === 'string' &&
     !!audit.organizationId &&

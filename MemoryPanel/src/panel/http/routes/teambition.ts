@@ -97,6 +97,12 @@ function optionalReason(body: Record<string, unknown>): string | undefined {
   return value;
 }
 
+function requiredNullableId(body: Record<string, unknown>, key: string): string | null {
+  const value = body[key];
+  if (value === null) return null;
+  return requiredId(body, key);
+}
+
 function managementMigrationRequestId(c: Context, body: Record<string, unknown>): string {
   if (body.request_id !== undefined) return requiredId(body, 'request_id');
   const requestId = c.req.header('x-request-id');
@@ -146,8 +152,11 @@ function requiredStage(body: Record<string, unknown>): string {
   return value;
 }
 
-function requiredStatusMap(body: Record<string, unknown>): Record<string, string> {
-  const value = body.status_map;
+function requiredStatusMap(
+  body: Record<string, unknown>,
+  key = 'status_map',
+): Record<string, string> {
+  const value = body[key];
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     throw new PanelTeambitionError('MISSING_STATUS_MAP', 400);
   }
@@ -221,6 +230,31 @@ export function registerTeambitionRoutes(api: Hono, deps: PanelDeps): void {
         expectedProjectIds: requiredStringArray(body, 'expected_project_ids'),
         confirmedRemovedProjectIds: requiredStringArray(body, 'confirmed_removed_project_ids'),
         expectedStatusMappingRevision: requiredRevisionForKey(body, 'expected_status_mapping_revision'),
+        pendingWriteConfirmationIds: optionalStringArray(body, 'pending_write_confirmation_ids'),
+        ...(optionalReason(body) === undefined ? {} : { pendingWriteReason: optionalReason(body) }),
+      }),
+    );
+  });
+
+  api.post('/teambition/admin/management-rollback/preview', auth, async (c) => {
+    const body = await readBody(c);
+    return run(c, deps, async () =>
+      deps.teambition!.managementRollbackPreview(callerFrom(c, body)),
+    );
+  });
+
+  api.post('/teambition/admin/management-rollback', auth, async (c) => {
+    const body = await readBody(c);
+    return run(c, deps, async () =>
+      deps.teambition!.managementRollbackCommit(callerFrom(c, body), {
+        requestId: managementMigrationRequestId(c, body),
+        expectedRevision: requiredExpectedRevision(body),
+        expectedMigrationRequestId: requiredId(body, 'expected_migration_request_id'),
+        expectedOrganizationId: requiredId(body, 'expected_organization_id'),
+        expectedProjectIds: requiredStringArray(body, 'expected_project_ids'),
+        expectedDefaultProjectId: requiredNullableId(body, 'expected_default_project_id'),
+        expectedStatusMap: requiredStatusMap(body, 'expected_status_map'),
+        confirmedProjectIds: requiredStringArray(body, 'confirmed_project_ids'),
         pendingWriteConfirmationIds: optionalStringArray(body, 'pending_write_confirmation_ids'),
         ...(optionalReason(body) === undefined ? {} : { pendingWriteReason: optionalReason(body) }),
       }),

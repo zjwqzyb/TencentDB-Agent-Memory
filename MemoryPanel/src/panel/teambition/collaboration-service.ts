@@ -62,6 +62,7 @@ import {
   type TeambitionIssueStage,
   type TeambitionIssueView,
   type TeambitionLocalDescription,
+  type TeambitionManagementMigrationProjectCheck,
   type TeambitionOperationReceipt,
   type TeambitionSessionRecord,
   type TeambitionSummaryTimesState,
@@ -591,6 +592,71 @@ export class PanelTeambitionCollaborationService {
       };
     } catch {
       throw new PanelTeambitionError('TB_CHANGE_CONFIRMATION_STORE_INVALID', 500);
+    }
+  }
+
+  /**
+   * Local, fail-closed impact for management rollback. Unlike a project
+   * change, this may inspect a page project that is no longer in the current
+   * deployment scope without borrowing any member's Teambition grant.
+   */
+  async rollbackImpactPreview(
+    caller: TeambitionCaller,
+    projectIds: string[],
+  ): Promise<TeambitionManagementMigrationProjectCheck[]> {
+    try {
+      this.store.refresh();
+      const records = this.bindingStore.list().filter((record) =>
+        record.instanceId === caller.instanceId &&
+        record.teamId === caller.teamId
+      );
+      const operations = this.store
+        .listOperationsForTeam(caller.instanceId, caller.teamId)
+        .filter((operation) => operation.state === 'pending' || operation.state === 'indeterminate');
+      return projectIds.map((projectId) => {
+        const projectRecords = records.filter((record) => record.projectId === projectId);
+        const projectOperations = operations.filter((operation) => {
+          const explicitProjectId = (operation as { projectId?: string }).projectId;
+          if (explicitProjectId !== undefined) return explicitProjectId === projectId;
+          if (!operation.taskId) return true;
+          const binding = this.bindingStore.get(operation.taskId);
+          return binding ? binding.projectId === projectId : true;
+        });
+        return {
+          project_id: projectId,
+          active_claims: projectRecords.flatMap((record) =>
+            this.effectiveClaims(record)
+              .filter((claim) => claim.teamId === caller.teamId && claim.state === 'claimed')
+              .map((claim) => ({
+                task_id: record.taskId,
+                external_id: record.externalId,
+                agent_id: claim.agentId,
+                user_id: claim.userId,
+                state: 'claimed' as const,
+                claimed_at: claim.claimedAt,
+                updated_at: claim.updatedAt,
+              })),
+          ),
+          pending_writes: projectOperations.map((operation) => ({
+            confirmation_id: operation.requestId,
+            request_id: operation.requestId,
+            operation: operation.operation,
+            task_id: operation.taskId ?? null,
+            agent_id: operation.agentId,
+            user_id: operation.userId,
+            state: operation.state as 'pending' | 'indeterminate',
+            updated_at: operation.updatedAt,
+            reconciliation: { state: 'not_attempted' as const },
+          })),
+          old_session_count: projectRecords.reduce(
+            (total, record) =>
+              total + this.store.listSessionsForTask(record.taskId, record.teamId).length,
+            0,
+          ),
+        };
+      });
+    } catch {
+      throw new PanelTeambitionError('TB_COLLABORATION_STORE_INVALID', 500);
     }
   }
 
