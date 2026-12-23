@@ -51,8 +51,8 @@ def pick(data, path):
     return value
 
 
-def history_result(connection, session_id):
-    state_dir = os.path.join(connection["state_dir"], connection["users"]["a"]["project_key"])
+def history_result(connection, session_id, user):
+    state_dir = os.path.join(connection["state_dir"], user)
     db_path = os.path.join(state_dir, "runtime.sqlite3")
     if not os.path.exists(db_path):
         return {
@@ -108,7 +108,7 @@ def main():
     }.get(scenario, "python-")
     session_id = os.environ.get("TB_SESSION_ID") or session_prefix + user
     if scenario == "history":
-        print(json.dumps(history_result(connection, session_id), ensure_ascii=False))
+        print(json.dumps(history_result(connection, session_id, user), ensure_ascii=False))
         return 0
     profile = connection["users"][user]
     state_dir = os.path.join(connection["state_dir"], user)
