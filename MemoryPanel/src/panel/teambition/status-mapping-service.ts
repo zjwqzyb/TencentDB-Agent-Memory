@@ -7,10 +7,7 @@ import type {
 import { PanelTeambitionError } from './contracts.js';
 import { unwrapTeambitionToolResult } from './official-mcp.js';
 import { availableStatusIds } from './status-target.js';
-import type {
-  FileTeambitionStatusMappingStore,
-  TeambitionStatusMappingAuditRecord,
-} from './status-mapping-store.js';
+import type { FileTeambitionStatusMappingStore } from './status-mapping-store.js';
 
 const STAGES = new Set(['backlog', 'todo', 'in_progress', 'in_review', 'done', 'cancelled']);
 const ID = /^[^\s]{1,200}$/;
@@ -45,6 +42,20 @@ export interface TeambitionStatusMappingView {
 
 export interface TeambitionStatusMappingPublishResult extends TeambitionStatusMappingView {
   previous_revision: number;
+}
+
+export interface TeambitionStatusMappingAuditView {
+  request_id: string;
+  instance_id: string;
+  organization_id: string;
+  project_id: string;
+  memhub_user_id: string;
+  action: 'publish';
+  before_revision: number;
+  after_revision: number;
+  result: 'applied' | 'failed';
+  error_code?: string;
+  created_at: string;
 }
 
 /** View and publication of the status mapping shared by page-managed teams. */
@@ -121,65 +132,87 @@ export class PanelTeambitionStatusMappingService {
     },
   ): Promise<TeambitionStatusMappingPublishResult> {
     const context = await this.deps.context(caller);
-    if (!context.canManage) {
-      throw new PanelTeambitionError('TB_MANAGEMENT_FORBIDDEN', 403);
-    }
-    if (context.managementSource !== 'page') {
-      throw new PanelTeambitionError('TB_STATUS_MAPPING_PAGE_MANAGED_REQUIRED', 409);
-    }
-    if (!context.scope?.projectId) {
-      throw new PanelTeambitionError('TB_PROJECT_NOT_AUTHORIZED', 403);
-    }
-    const projectId = context.scope.projectId;
-    const organizationId = context.scope.organizationId;
-    const statusMap = normalizeStatusMap(input.statusMap);
-    const access = await this.deps.access(caller);
-    if (Object.keys(statusMap).length > 0) {
-      await this.verifyWorkflowStatuses(access, projectId, statusMap);
-    }
-    if (!this.deps.projectManagementVerifier) {
-      throw new PanelTeambitionError('TB_PROJECT_MANAGEMENT_UNVERIFIED', 403, 'request_failed', {
-        reason: 'project_management_evidence_unavailable',
+    try {
+      if (!context.canManage) {
+        throw new PanelTeambitionError('TB_MANAGEMENT_FORBIDDEN', 403);
+      }
+      if (context.managementSource !== 'page') {
+        throw new PanelTeambitionError('TB_STATUS_MAPPING_PAGE_MANAGED_REQUIRED', 409);
+      }
+      if (!context.scope?.projectId) {
+        throw new PanelTeambitionError('TB_PROJECT_NOT_AUTHORIZED', 403);
+      }
+      const projectId = context.scope.projectId;
+      const organizationId = context.scope.organizationId;
+      const statusMap = normalizeStatusMap(input.statusMap);
+      const access = await this.deps.access(caller);
+      if (Object.keys(statusMap).length > 0) {
+        await this.verifyWorkflowStatuses(access, projectId, statusMap);
+      }
+      if (!this.deps.projectManagementVerifier) {
+        throw new PanelTeambitionError('TB_PROJECT_MANAGEMENT_UNVERIFIED', 403, 'request_failed', {
+          reason: 'project_management_evidence_unavailable',
+        });
+      }
+      const verified = await this.deps.projectManagementVerifier({
+        caller,
+        tbUserId: access.authorization.tbUserId,
+        organizationId,
+        projectId,
       });
-    }
-    const verified = await this.deps.projectManagementVerifier({
-      caller,
-      tbUserId: access.authorization.tbUserId,
-      organizationId,
-      projectId,
-    });
-    if (!verified) {
-      throw new PanelTeambitionError('TB_PROJECT_MANAGEMENT_UNVERIFIED', 403, 'request_failed', {
-        reason: 'project_management_permission_not_granted',
+      if (!verified) {
+        throw new PanelTeambitionError('TB_PROJECT_MANAGEMENT_UNVERIFIED', 403, 'request_failed', {
+          reason: 'project_management_permission_not_granted',
+        });
+      }
+      const { record, previousRevision } = await this.deps.store.publish({
+        instanceId: caller.instanceId,
+        organizationId,
+        projectId,
+        expectedRevision: input.expectedRevision,
+        statusMap,
+        memhubUserId: context.memhubUserId,
+        requestId: input.requestId,
+        now: this.nowIso(),
       });
+      return {
+        configured: true,
+        can_manage: true,
+        management_source: 'page',
+        project_id: projectId,
+        published: true,
+        revision: record.revision,
+        previous_revision: previousRevision,
+        status_map: { ...record.statusMap },
+      };
+    } catch (err) {
+      if (
+        err instanceof PanelTeambitionError &&
+        context.scope?.projectId &&
+        context.managementSource === 'page'
+      ) {
+        try {
+          await this.deps.store.appendFailure({
+            instanceId: caller.instanceId,
+            organizationId: context.scope.organizationId,
+            projectId: context.scope.projectId,
+            memhubUserId: context.memhubUserId,
+            requestId: input.requestId,
+            errorCode: err.code,
+            now: this.nowIso(),
+          });
+        } catch {
+          // The original rejection remains authoritative; audit persistence is best-effort.
+        }
+      }
+      throw err;
     }
-    const previousRevision = this.deps.store.get(caller.instanceId, organizationId, projectId)?.revision ?? 0;
-    const record = await this.deps.store.publish({
-      instanceId: caller.instanceId,
-      organizationId,
-      projectId,
-      expectedRevision: input.expectedRevision,
-      statusMap,
-      memhubUserId: context.memhubUserId,
-      requestId: input.requestId,
-      now: this.nowIso(),
-    });
-    return {
-      configured: true,
-      can_manage: true,
-      management_source: 'page',
-      project_id: projectId,
-      published: true,
-      revision: record.revision,
-      previous_revision: previousRevision,
-      status_map: { ...record.statusMap },
-    };
   }
 
   async audit(
     caller: TeambitionCaller,
     input: { requestId?: string },
-  ): Promise<{ items: TeambitionStatusMappingAuditRecord[] }> {
+  ): Promise<{ items: TeambitionStatusMappingAuditView[] }> {
     const context = await this.deps.context(caller);
     if (!context.scope?.projectId) {
       throw new PanelTeambitionError('TB_PROJECT_NOT_AUTHORIZED', 403);
@@ -193,7 +226,21 @@ export class PanelTeambitionStatusMappingService {
       context.scope.projectId,
       input.requestId,
     );
-    return { items };
+    return {
+      items: items.map((item) => ({
+        request_id: item.requestId,
+        instance_id: item.instanceId,
+        organization_id: item.organizationId,
+        project_id: item.projectId,
+        memhub_user_id: item.memhubUserId,
+        action: item.action,
+        before_revision: item.beforeRevision,
+        after_revision: item.afterRevision,
+        result: item.result,
+        ...(item.errorCode === undefined ? {} : { error_code: item.errorCode }),
+        created_at: item.createdAt,
+      })),
+    };
   }
 
   private async verifyWorkflowStatuses(

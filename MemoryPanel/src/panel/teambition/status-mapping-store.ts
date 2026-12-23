@@ -44,6 +44,11 @@ export interface TeambitionStatusMappingAuditRecord {
   createdAt: string;
 }
 
+export interface TeambitionStatusMappingPublishStoreResult {
+  record: TeambitionStatusMappingRecord;
+  previousRevision: number;
+}
+
 interface TeambitionStatusMappingRequestRecord {
   requestId: string;
   instanceId: string;
@@ -114,7 +119,7 @@ export class FileTeambitionStatusMappingStore {
     memhubUserId: string;
     requestId: string;
     now: string;
-  }): Promise<TeambitionStatusMappingRecord> {
+  }): Promise<TeambitionStatusMappingPublishStoreResult> {
     return this.commit(async () => {
       const target = key(input.instanceId, input.organizationId, input.projectId);
       const existingRequest = this.requests.get(input.requestId);
@@ -127,7 +132,10 @@ export class FileTeambitionStatusMappingStore {
         if (existingTarget !== target) {
           throw new PanelTeambitionError('TB_REQUEST_CONFLICT', 409, 'request_failed');
         }
-        return { ...existingRequest.record, statusMap: { ...existingRequest.record.statusMap } };
+        return {
+          record: { ...existingRequest.record, statusMap: { ...existingRequest.record.statusMap } },
+          previousRevision: existingRequest.record.revision - 1,
+        };
       }
 
       const current = this.records.get(target) ?? null;
@@ -172,7 +180,10 @@ export class FileTeambitionStatusMappingStore {
       this.records.set(target, record);
       this.requests.set(input.requestId, request);
       this.audits.push(audit);
-      return { ...record, statusMap: { ...record.statusMap } };
+      return {
+        record: { ...record, statusMap: { ...record.statusMap } },
+        previousRevision: currentRevision,
+      };
     });
   }
 
@@ -207,29 +218,39 @@ export class FileTeambitionStatusMappingStore {
   private async commit<T>(change: () => T | Promise<T>): Promise<T> {
     return withStoreFileLock(this.filePath, this.lockPath, async () => {
       this.reload();
-      const result = await change();
-      const file: StatusMappingFile = {
-        version: 1,
-        records: [...this.records.values()].map((record) => ({
-          ...record,
-          statusMap: { ...record.statusMap },
-        })),
-        audits: this.audits.map((audit) => ({ ...audit })),
-        requests: [...this.requests.values()].map((request) => ({
-          ...request,
-          record: { ...request.record, statusMap: { ...request.record.statusMap } },
-        })),
-      };
-      validateFile(file);
-      const temporaryPath = `${this.filePath}.${process.pid}.${randomUUID()}.tmp`;
-      mkdirSync(dirname(this.filePath), { recursive: true, mode: 0o700 });
-      writeFileSync(temporaryPath, JSON.stringify(file, null, 2), {
-        encoding: 'utf8',
-        mode: 0o600,
-      });
-      chmodSync(temporaryPath, 0o600);
-      renameSync(temporaryPath, this.filePath);
-      return result;
+      const previousRecords = new Map(this.records);
+      const previousAudits = [...this.audits];
+      const previousRequests = new Map(this.requests);
+      try {
+        const result = await change();
+        const file: StatusMappingFile = {
+          version: 1,
+          records: [...this.records.values()].map((record) => ({
+            ...record,
+            statusMap: { ...record.statusMap },
+          })),
+          audits: this.audits.map((audit) => ({ ...audit })),
+          requests: [...this.requests.values()].map((request) => ({
+            ...request,
+            record: { ...request.record, statusMap: { ...request.record.statusMap } },
+          })),
+        };
+        validateFile(file);
+        const temporaryPath = `${this.filePath}.${process.pid}.${randomUUID()}.tmp`;
+        mkdirSync(dirname(this.filePath), { recursive: true, mode: 0o700 });
+        writeFileSync(temporaryPath, JSON.stringify(file, null, 2), {
+          encoding: 'utf8',
+          mode: 0o600,
+        });
+        chmodSync(temporaryPath, 0o600);
+        renameSync(temporaryPath, this.filePath);
+        return result;
+      } catch (err) {
+        this.records = previousRecords;
+        this.audits = previousAudits;
+        this.requests = previousRequests;
+        throw err;
+      }
     });
   }
 
