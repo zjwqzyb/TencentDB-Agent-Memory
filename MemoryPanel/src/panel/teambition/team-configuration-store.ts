@@ -13,7 +13,10 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { dirname } from 'node:path';
-import { PanelTeambitionError } from './contracts.js';
+import {
+  PanelTeambitionError,
+  type TeambitionManagementMigrationPendingWriteAudit,
+} from './contracts.js';
 import { withStoreFileLock } from './store-file-lock.js';
 
 export interface TeambitionTeamConfigurationRecord {
@@ -52,6 +55,8 @@ export interface TeambitionConfigurationAuditRecord {
   afterRevision: number;
   result: 'applied' | 'failed';
   errorCode?: string;
+  pendingWriteConfirmations?: TeambitionManagementMigrationPendingWriteAudit[];
+  pendingWriteReason?: string;
   createdAt: string;
 }
 
@@ -76,6 +81,18 @@ const CONFIGURATION_STAGES = new Set([
   'in_review',
   'done',
   'cancelled',
+]);
+const PENDING_WRITE_OPERATIONS = new Set([
+  'list',
+  'get',
+  'prepare',
+  'create',
+  'update',
+  'comment',
+  'dependency',
+  'claim',
+  'release',
+  'complete',
 ]);
 
 /** Page-managed team associations and their audit trail, shared by Panel processes on one host. */
@@ -159,6 +176,8 @@ export class FileTeambitionTeamConfigurationStore {
     requestId: string;
     now: string;
     action?: 'activate' | 'change_project' | 'disconnect' | 'migrate_management';
+    pendingWriteConfirmations?: TeambitionManagementMigrationPendingWriteAudit[];
+    pendingWriteReason?: string;
   }): void {
     const audit: TeambitionConfigurationAuditRecord = {
       requestId: input.requestId,
@@ -172,6 +191,10 @@ export class FileTeambitionTeamConfigurationStore {
       afterRevision: input.afterRevision,
       result: 'failed',
       errorCode: input.errorCode,
+      ...(input.pendingWriteConfirmations
+        ? { pendingWriteConfirmations: input.pendingWriteConfirmations.map((item) => ({ ...item })) }
+        : {}),
+      ...(input.pendingWriteReason === undefined ? {} : { pendingWriteReason: input.pendingWriteReason }),
       createdAt: input.now,
     };
     try {
@@ -201,6 +224,8 @@ export class FileTeambitionTeamConfigurationStore {
     requestId: string;
     now: string;
     beforeCommit?: () => Promise<void>;
+    pendingWriteConfirmations?: TeambitionManagementMigrationPendingWriteAudit[];
+    pendingWriteReason?: string;
   }): Promise<TeambitionTeamConfigurationRecord> {
     return withStoreFileLock(this.filePath, `${this.filePath}.lock`, async () => {
       this.refresh();
@@ -242,6 +267,10 @@ export class FileTeambitionTeamConfigurationStore {
         beforeRevision: currentRevision,
         afterRevision: record.revision,
         result: 'applied',
+      ...(input.pendingWriteConfirmations
+        ? { pendingWriteConfirmations: input.pendingWriteConfirmations.map((item) => ({ ...item })) }
+        : {}),
+      ...(input.pendingWriteReason === undefined ? {} : { pendingWriteReason: input.pendingWriteReason }),
         createdAt: input.now,
       };
       const previous = this.fileSnapshot();
@@ -796,8 +825,57 @@ function validateAudit(audit: TeambitionConfigurationAuditRecord): boolean {
     (audit.result === 'applied' || audit.result === 'failed') &&
     (audit.result !== 'failed' || (typeof audit.errorCode === 'string' && !!audit.errorCode)) &&
     (audit.result !== 'applied' || audit.errorCode === undefined) &&
+    (audit.pendingWriteReason === undefined ||
+      (typeof audit.pendingWriteReason === 'string' && audit.pendingWriteReason.length <= 500)) &&
+    (audit.pendingWriteConfirmations === undefined ||
+      (Array.isArray(audit.pendingWriteConfirmations) &&
+        audit.pendingWriteConfirmations.every(validatePendingWriteAudit))) &&
     typeof audit.createdAt === 'string' &&
     !!audit.createdAt
+  );
+}
+
+function validatePendingWriteAudit(
+  value: TeambitionManagementMigrationPendingWriteAudit,
+): boolean {
+  return (
+    !!value &&
+    typeof value.project_id === 'string' &&
+    !!value.project_id &&
+    typeof value.confirmation_id === 'string' &&
+    !!value.confirmation_id &&
+    typeof value.confirmation_request_id === 'string' &&
+    !!value.confirmation_request_id &&
+    (value.reason === null || typeof value.reason === 'string') &&
+    typeof value.state_digest === 'string' &&
+    !!value.state_digest &&
+    typeof value.claim_digest === 'string' &&
+    !!value.claim_digest &&
+    typeof value.pending_digest === 'string' &&
+    !!value.pending_digest &&
+    typeof value.confirmed_at === 'string' &&
+    !!value.confirmed_at &&
+    Array.isArray(value.pending_writes) &&
+    value.pending_writes.every((write) =>
+      !!write &&
+      typeof write.confirmation_id === 'string' &&
+      write.confirmation_id === value.confirmation_id &&
+      typeof write.request_id === 'string' &&
+      !!write.request_id &&
+      PENDING_WRITE_OPERATIONS.has(write.operation) &&
+      (write.task_id === null || typeof write.task_id === 'string') &&
+      typeof write.agent_id === 'string' &&
+      !!write.agent_id &&
+      typeof write.user_id === 'string' &&
+      !!write.user_id &&
+      (write.state === 'pending' || write.state === 'indeterminate') &&
+      typeof write.updated_at === 'string' &&
+      !!write.updated_at &&
+      !!write.reconciliation &&
+      ['verified', 'unknown', 'not_attempted'].includes(write.reconciliation.state) &&
+      (write.reconciliation.reason === undefined ||
+        typeof write.reconciliation.reason === 'string'),
+    )
   );
 }
 

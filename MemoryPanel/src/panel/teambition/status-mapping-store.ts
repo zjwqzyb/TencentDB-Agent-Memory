@@ -182,6 +182,28 @@ export class FileTeambitionStatusMappingStore {
     return record ? { ...record, statusMap: { ...record.statusMap } } : null;
   }
 
+  getMigrationSnapshot(
+    instanceId: string,
+    teamId: string,
+    organizationId: string,
+    projectId: string,
+  ): {
+    published: TeambitionStatusMappingRecord | null;
+    draft: TeambitionStatusMappingDraftRecord | null;
+  } {
+    this.refresh();
+    const published = this.records.get(key(instanceId, organizationId, projectId)) ?? null;
+    const draft = this.drafts.get(draftKey(instanceId, teamId, organizationId, projectId)) ?? null;
+    return {
+      published: published ? { ...published, statusMap: { ...published.statusMap } } : null,
+      draft: draft ? { ...draft, statusMap: { ...draft.statusMap } } : null,
+    };
+  }
+
+  async withMappingLock<T>(update: () => T | Promise<T>): Promise<T> {
+    return withStoreFileLock(this.filePath, this.lockPath, update);
+  }
+
   async stageDraft(input: {
     instanceId: string;
     teamId: string;

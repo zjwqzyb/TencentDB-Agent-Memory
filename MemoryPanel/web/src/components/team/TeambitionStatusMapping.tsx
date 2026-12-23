@@ -31,6 +31,8 @@ type Review = {
   statusMap: TeambitionStatusMap;
   statusNames: Record<string, string>;
   requestId: string;
+  migrationDraft: boolean;
+  adoptShared: boolean;
 };
 
 type ReadResult = {
@@ -109,6 +111,12 @@ function sameStageMap(left: TeambitionStatusMap, right: TeambitionStatusMap): bo
   return leftKeys.length === rightKeys.length && leftKeys.every((key) => left[key] === right[key]);
 }
 
+function mappingForReview(view: TeambitionStatusMappingView): TeambitionStatusMap {
+  return !view.published && view.management_source === 'page'
+    ? view.draft_status_map ?? view.status_map
+    : view.status_map;
+}
+
 function mapChanges(review: Review) {
   const ids = [
     ...Object.keys(review.baseMap),
@@ -147,6 +155,7 @@ export default function TeambitionStatusMapping({
   const [invalidDefaults, setInvalidDefaults] = useState<ReturnType<typeof inactiveDefaults>>([]);
   const [localStatusNames, setLocalStatusNames] = useState<Record<string, string>>({});
   const [needsReconciliation, setNeedsReconciliation] = useState(false);
+  const [adoptSharedOnly, setAdoptSharedOnly] = useState(false);
   const requestSequence = useRef(0);
   const activeRequest = useRef<AbortController | null>(null);
   const nextRowKey = useRef(1);
@@ -175,6 +184,7 @@ export default function TeambitionStatusMapping({
       setReview(null);
       setReviewError('');
       setReviewErrorCode('');
+      setAdoptSharedOnly(false);
     }
     try {
       const result = await readCurrent(teamId, controller.signal);
@@ -230,7 +240,7 @@ export default function TeambitionStatusMapping({
 
   function startEdit() {
     if (!view || pending || needsReconciliation) return;
-    const entries = Object.entries(view.status_map);
+    const entries = Object.entries(mappingForReview(view));
     setRows(entries.length > 0
       ? entries.map(([statusId, stage]) => ({
           key: nextRowKey.current++,
@@ -240,6 +250,7 @@ export default function TeambitionStatusMapping({
         }))
       : [{ key: nextRowKey.current++, statusId: '', statusName: '', stage: 'todo' }]);
     setEditing(true);
+    setAdoptSharedOnly(false);
     setError('');
     setNotice(null);
   }
@@ -252,6 +263,7 @@ export default function TeambitionStatusMapping({
     setReviewError('');
     setReviewErrorCode('');
     setError('');
+    setAdoptSharedOnly(false);
   }
 
   function updateRow(key: number, patch: Partial<Omit<DraftRow, 'key'>>) {
@@ -283,17 +295,34 @@ export default function TeambitionStatusMapping({
     setError('');
     const draft = validateDraft();
     if (!draft) return;
-    if (sameStageMap(view.status_map, draft.statusMap)) {
+    if (adoptSharedOnly) {
+      setReview({
+        projectId: view.project_id,
+        baseRevision: view.revision,
+        baseMap: draft.statusMap,
+        statusMap: { ...view.status_map },
+        statusNames: draft.names,
+        requestId: '',
+        migrationDraft: true,
+        adoptShared: true,
+      });
+      setReviewError('');
+      setReviewErrorCode('');
+      return;
+    }
+    if (view.published && sameStageMap(view.status_map, draft.statusMap)) {
       setError(w('没有可发布的变更。', 'There are no changes to publish.'));
       return;
     }
     setReview({
       projectId: view.project_id,
       baseRevision: view.revision,
-      baseMap: { ...view.status_map },
+      baseMap: view.published ? { ...view.status_map } : {},
       statusMap: draft.statusMap,
       statusNames: draft.names,
       requestId: `mapping-web-${globalThis.crypto.randomUUID()}`,
+      migrationDraft: !view.published,
+      adoptShared: false,
     });
     setReviewError('');
     setReviewErrorCode('');
@@ -334,6 +363,7 @@ export default function TeambitionStatusMapping({
       setLocalStatusNames((current) => ({ ...current, ...currentReview.statusNames }));
       setNeedsReconciliation(false);
       setEditing(false);
+      setAdoptSharedOnly(false);
       setRows([]);
       setReview(null);
       let publicationNotice: { type: 'success' | 'warning'; text: string } = {
@@ -374,12 +404,31 @@ export default function TeambitionStatusMapping({
           ),
         });
       } else {
+        if (errorCode(requestError) === 'TB_STATUS_MAPPING_CHANGED' && currentReview.migrationDraft) {
+          setAdoptSharedOnly(true);
+        }
         setReviewError(mappingErrorText(requestError, zh));
         setReviewErrorCode(errorCode(requestError));
       }
     } finally {
       if (sequence === requestSequence.current && !controller.signal.aborted) setPending(null);
     }
+  }
+
+  function adoptPublishedMapping() {
+    setReview(null);
+    setReviewError('');
+    setReviewErrorCode('');
+    setEditing(false);
+    setRows([]);
+    setAdoptSharedOnly(false);
+    setNotice({
+      type: 'success',
+      text: w(
+        '已重新核对差异并采用其他团队发布的共享映射，旧迁移草稿未覆盖共享规则。',
+        'The differences were reviewed and the other team’s published mapping is active. The old migration draft did not overwrite it.',
+      ),
+    });
   }
 
   if (!view && pending === 'load' && !error) {
@@ -399,6 +448,7 @@ export default function TeambitionStatusMapping({
       ? w('部署配置', 'Deployment managed')
       : w('未发布', 'Unpublished');
   const changes = review ? mapChanges(review) : [];
+  const displayedStatusMap = mappingForReview(view);
 
   return (
     <section className="_memory-status-mapping" aria-labelledby="status-mapping-title">
@@ -516,7 +566,7 @@ export default function TeambitionStatusMapping({
               <span>{w('状态 ID / 名称', 'Status ID / name')}</span>
               <span>{w('Memhub 阶段', 'Memhub stage')}</span>
             </div>
-            {Object.entries(view.status_map).map(([statusId, stage]) => {
+            {Object.entries(displayedStatusMap).map(([statusId, stage]) => {
               const displayName = localStatusNames[statusId] ?? statusNames[statusId];
               return (
                 <div className="_memory-status-mapping-row" data-status-id={statusId} key={statusId}>
@@ -528,7 +578,7 @@ export default function TeambitionStatusMapping({
                 </div>
               );
             })}
-            {Object.keys(view.status_map).length === 0 && (
+            {Object.keys(displayedStatusMap).length === 0 && (
               <p className="_memory-status-mapping-empty">{w('暂无已生效的状态映射。', 'There are no active status mappings.')}</p>
             )}
           </div>
@@ -604,7 +654,11 @@ export default function TeambitionStatusMapping({
               <X size={15} />{w('取消编辑', 'Cancel editing')}
             </Button>
             <Button type="primary" disabled={pending !== null} onClick={openReview}>
-              <Check size={15} />{w('核对变化并发布', 'Review changes and publish')}
+              <Check size={15} />{adoptSharedOnly
+                ? w('核对差异并采用共享映射', 'Review differences and adopt the shared mapping')
+                : view.published
+                  ? w('核对变化并发布', 'Review changes and publish')
+                  : w('核对草稿并发布', 'Review draft and publish')}
             </Button>
           </div>
         </div>
@@ -635,7 +689,10 @@ export default function TeambitionStatusMapping({
         >
           <Modal.Body>
             <div className="tb-status-mapping-review">
-              <Alert type="warning">{w(
+              <Alert type="warning">{review.adoptShared ? w(
+                '其他团队已先发布共享映射。本次只核对旧迁移草稿与现有规则的差异并采用现有共享映射，不会再次提交旧草稿。',
+                'Another team published the shared mapping first. This review only adopts the active shared mapping and never resubmits the old migration draft.',
+              ) : w(
                 '发布会改变本实例内当前项目的全部关联团队对阶段的判断。服务端将核验实际工作流状态 ID，以及你同时具备的团队和 TB 项目管理权限。',
                 'Publication changes stage interpretation for every team linked to this project in this instance. The server verifies actual workflow status IDs and your team and Teambition project management permissions.',
               )}</Alert>
@@ -662,7 +719,9 @@ export default function TeambitionStatusMapping({
           <Modal.Footer>
             {reviewErrorCode === 'TB_STATUS_MAPPING_CHANGED' && (
               <Button disabled={pending !== null} onClick={() => void load(true, true)}>
-                <RefreshCw size={15} />{w('读取最新映射并保留草稿', 'Read latest mapping and keep draft')}
+                <RefreshCw size={15} />{adoptSharedOnly
+                  ? w('读取最新映射并重看差异', 'Read the latest mapping and review differences')
+                  : w('读取最新映射并保留草稿', 'Read latest mapping and keep draft')}
               </Button>
             )}
             <Button
@@ -675,8 +734,18 @@ export default function TeambitionStatusMapping({
             >
               <X size={15} />{w('返回编辑', 'Back to editing')}
             </Button>
-            <Button type="primary" loading={pending === 'publish'} disabled={pending !== null} onClick={() => void publish()}>
-              <Check size={15} />{w('确认发布共享映射', 'Confirm shared mapping publication')}
+            <Button
+              type="primary"
+              loading={pending === 'publish'}
+              disabled={pending !== null}
+              onClick={() => {
+                if (review.adoptShared) adoptPublishedMapping();
+                else void publish();
+              }}
+            >
+              <Check size={15} />{review.adoptShared
+                ? w('确认采用现有共享映射', 'Confirm the existing shared mapping')
+                : w('确认发布共享映射', 'Confirm shared mapping publication')}
             </Button>
           </Modal.Footer>
         </Modal>

@@ -248,7 +248,7 @@ export default function TeambitionManagementMigrationDialog({
               <section className="tb-management-migration-section tb-management-migration-target">
                 <h3>{w('保留项目与组织', 'Project and organization')}</h3>
                 <dl>
-                  <div><dt>{w('保留项目', 'Selected project')}</dt><dd><code>{preview.target_project_id}</code></dd></div>
+                  <div><dt>{w('保留项目', 'Selected project')}</dt><dd><strong>{preview.project.name}</strong> <code>{preview.target_project_id}</code></dd></div>
                   <div><dt>{w('组织 ID', 'Organization ID')}</dt><dd><code>{preview.organization_id}</code></dd></div>
                   <div><dt>{w('原默认项目', 'Original default')}</dt><dd><code>{preview.default_project_id}</code></dd></div>
                 </dl>

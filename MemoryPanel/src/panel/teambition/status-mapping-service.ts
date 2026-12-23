@@ -35,6 +35,7 @@ export interface TeambitionStatusMappingContext {
     projectId: string | null;
     statusMap: Record<string, string>;
   } | null;
+  teamDefaults?: Partial<Record<TeambitionIssueStage, string>>;
 }
 
 export interface TeambitionStatusMappingView {
@@ -45,6 +46,11 @@ export interface TeambitionStatusMappingView {
   published: boolean;
   revision: number;
   status_map: Record<string, string>;
+  draft?: boolean;
+  draft_status_map?: Record<string, TeambitionIssueStage> | null;
+  deployment_status_map?: Record<string, TeambitionIssueStage>;
+  differences?: TeambitionStatusMappingMigrationDifference[];
+  invalid_defaults?: TeambitionStatusMappingMigrationInvalidDefault[];
 }
 
 export interface TeambitionStatusMappingPublishResult extends TeambitionStatusMappingView {
@@ -144,6 +150,13 @@ export class PanelTeambitionStatusMappingService {
         status_map: context.scope.statusMap,
       };
     }
+    const migration = await this.viewForMigration({
+      instanceId: caller.instanceId,
+      teamId: caller.teamId,
+      organizationId: context.scope.organizationId,
+      projectId: context.scope.projectId,
+      teamDefaults: context.teamDefaults,
+    });
     const record = this.deps.store.get(
       caller.instanceId,
       context.scope.organizationId,
@@ -157,6 +170,11 @@ export class PanelTeambitionStatusMappingService {
       published: !!record,
       revision: record?.revision ?? 0,
       status_map: record?.statusMap ?? {},
+      draft: migration.state === 'draft',
+      draft_status_map: migration.draft_status_map,
+      deployment_status_map: migration.deployment_status_map,
+      differences: migration.differences,
+      invalid_defaults: migration.invalid_defaults,
     };
   }
 
@@ -252,42 +270,47 @@ export class PanelTeambitionStatusMappingService {
     organizationId: string;
     projectId: string;
     expectedRevision: number;
+    alreadyLocked?: boolean;
   }): Promise<TeambitionStatusMappingMigrationValidation> {
-    const published = this.deps.store.get(
-      input.instanceId,
-      input.organizationId,
-      input.projectId,
-    );
-    if (published) {
-      if (published.revision !== input.expectedRevision) {
+    const read = (): TeambitionStatusMappingMigrationValidation => {
+      const snapshot = this.deps.store.getMigrationSnapshot(
+        input.instanceId,
+        input.teamId,
+        input.organizationId,
+        input.projectId,
+      );
+      const published = snapshot.published;
+      if (published) {
+        if (published.revision !== input.expectedRevision) {
+          throw new PanelTeambitionError('TB_STATUS_MAPPING_CHANGED', 409, 'request_failed', {
+            current_revision: published.revision,
+          });
+        }
+        return {
+          state: 'published',
+          revision: published.revision,
+          status_map: { ...published.statusMap },
+          draft_status_map: null,
+        };
+      }
+      if (input.expectedRevision !== 0) {
         throw new PanelTeambitionError('TB_STATUS_MAPPING_CHANGED', 409, 'request_failed', {
-          current_revision: published.revision,
+          current_revision: 0,
         });
       }
       return {
-        state: 'published',
-        revision: published.revision,
-        status_map: { ...published.statusMap },
-        draft_status_map: null,
+        state: snapshot.draft ? 'draft' : 'unpublished',
+        revision: 0,
+        status_map: {},
+        draft_status_map: snapshot.draft ? { ...snapshot.draft.statusMap } : null,
       };
-    }
-    if (input.expectedRevision !== 0) {
-      throw new PanelTeambitionError('TB_STATUS_MAPPING_CHANGED', 409, 'request_failed', {
-        current_revision: 0,
-      });
-    }
-    const draft = this.deps.store.getDraft(
-      input.instanceId,
-      input.teamId,
-      input.organizationId,
-      input.projectId,
-    );
-    return {
-      state: draft ? 'draft' : 'unpublished',
-      revision: 0,
-      status_map: {},
-      draft_status_map: draft ? { ...draft.statusMap } : null,
     };
+    if (input.alreadyLocked) return read();
+    return this.withMappingCommitLock(read);
+  }
+
+  async withMappingCommitLock<T>(update: () => T | Promise<T>): Promise<T> {
+    return this.deps.store.withMappingLock(update);
   }
 
   async publish(

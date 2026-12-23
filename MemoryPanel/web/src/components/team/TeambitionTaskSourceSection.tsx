@@ -530,7 +530,7 @@ export default function TeambitionTaskSourceSection({ teamId }: { teamId: string
           {status.configured && (
             <>
               <TeambitionStatusMapping
-                key={`${teamId}-${status.default_project_id ?? 'native'}`}
+                key={`${teamId}-${status.management_source}-${status.default_project_id ?? 'native'}`}
                 teamId={teamId}
                 onPublished={refreshStatusDefaults}
               />

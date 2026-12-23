@@ -48,6 +48,12 @@ export interface TeambitionManagementMigrationPreview {
   organization_id: string;
   project_ids: string[];
   default_project_id: string;
+  project: {
+    id: string;
+    organization_id: string;
+    name: string;
+    unique_id_prefix: string;
+  };
   target_project_id: string;
   removed_project_ids: string[];
   project_checks: TeambitionMigrationProjectCheck[];
@@ -223,10 +229,20 @@ function parsePreview(value: unknown, expectedProjectIds: string[]): TeambitionM
   const targetProjectId = stringValue(preview.target_project_id, 'target_project_id');
   const removedProjectIds = stringArray(preview.removed_project_ids, 'removed_project_ids');
   const defaultProjectId = stringValue(preview.default_project_id, 'default_project_id');
+  const project = objectValue(preview.project, 'project');
+  const projectView = {
+    id: stringValue(project.id, 'project.id'),
+    organization_id: stringValue(project.organization_id, 'project.organization_id'),
+    name: stringValue(project.name, 'project.name'),
+    unique_id_prefix: stringValue(project.unique_id_prefix, 'project.unique_id_prefix'),
+  };
+  const organizationId = stringValue(preview.organization_id, 'organization_id');
   if (
     !sameIds(projectIds, expectedProjectIds) ||
     !projectIds.includes(defaultProjectId) ||
     !projectIds.includes(targetProjectId) ||
+    projectView.id !== targetProjectId ||
+    projectView.organization_id !== organizationId ||
     !sameIds(removedProjectIds, projectIds.filter((projectId) => projectId !== targetProjectId))
   ) {
     throw new Error('Teambition migration preview does not match the reviewed deployment scope');
@@ -272,9 +288,10 @@ function parsePreview(value: unknown, expectedProjectIds: string[]): TeambitionM
   }
   return {
     management_source: 'deployment',
-    organization_id: stringValue(preview.organization_id, 'organization_id'),
+    organization_id: organizationId,
     project_ids: projectIds,
     default_project_id: defaultProjectId,
+    project: projectView,
     target_project_id: targetProjectId,
     removed_project_ids: removedProjectIds,
     project_checks: checks,

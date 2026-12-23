@@ -393,6 +393,33 @@ export interface TeambitionManagementMigrationMarkerView {
   request_id: string;
 }
 
+export interface TeambitionManagementMigrationPendingWrite {
+  confirmation_id: string;
+  request_id: string;
+  operation: TeambitionIssueOperation;
+  task_id: string | null;
+  agent_id: string;
+  user_id: string;
+  state: 'pending' | 'indeterminate';
+  updated_at: string;
+  reconciliation: {
+    state: 'verified' | 'unknown' | 'not_attempted';
+    reason?: string;
+  };
+}
+
+export interface TeambitionManagementMigrationPendingWriteAudit {
+  project_id: string;
+  confirmation_id: string;
+  confirmation_request_id: string;
+  reason: string | null;
+  state_digest: string;
+  claim_digest: string;
+  pending_digest: string;
+  confirmed_at: string;
+  pending_writes: TeambitionManagementMigrationPendingWrite[];
+}
+
 export interface TeambitionManagementMigrationProjectCheck {
   project_id: string;
   active_claims: Array<{
@@ -404,11 +431,7 @@ export interface TeambitionManagementMigrationProjectCheck {
     claimed_at: string;
     updated_at: string;
   }>;
-  pending_writes: Array<{
-    confirmation_id: string;
-    request_id: string;
-    state: 'pending' | 'indeterminate';
-  }>;
+  pending_writes: TeambitionManagementMigrationPendingWrite[];
   old_session_count: number;
 }
 
@@ -473,6 +496,8 @@ export interface TeambitionConfigurationAuditView {
   after_revision: number;
   result: 'applied' | 'failed';
   error_code?: string;
+  pending_write_confirmations?: TeambitionManagementMigrationPendingWriteAudit[];
+  pending_write_reason?: string;
   created_at: string;
 }
 

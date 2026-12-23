@@ -41,6 +41,7 @@ import {
   type TeambitionIssueStage,
   type TeambitionManagementMigrationPreview,
   type TeambitionManagementMigrationProjectCheck,
+  type TeambitionManagementMigrationPendingWriteAudit,
   type TeambitionManagementMigrationResult,
   type TeambitionManagementMigrationStatusMappingView,
   type TeambitionQueryGrant,
@@ -388,6 +389,7 @@ export class PanelTeambitionService {
       memhubUserId,
       canManage: management.canManage,
       managementSource,
+      teamDefaults: this.statusDefaultsStore.get(caller.instanceId, caller.teamId)?.defaults ?? {},
       scope:
         scope
           ? {
@@ -631,6 +633,8 @@ export class PanelTeambitionService {
     memhubUserId: string,
   ): Promise<TeambitionManagementMigrationResult> {
     await this.requireTeamManager(caller, memhubUserId);
+    const replay = await this.managementMigrationReplay(caller, input);
+    if (replay) return replay;
     const deployment = this.requireDeploymentScopeForMigration(caller);
     if (
       input.expectedOrganizationId !== deployment.organizationId ||
@@ -669,8 +673,9 @@ export class PanelTeambitionService {
     this.assertMigrationProjectChecks(projectChecks);
     this.assertMigrationPendingWriteConfirmations(projectChecks, input);
 
+    let effectiveMapping = initialMapping;
     if (initialMapping.state !== 'published') {
-      await this.statusMappings.stageMigrationDraft({
+      effectiveMapping = await this.statusMappings.stageMigrationDraft({
         instanceId: caller.instanceId,
         teamId: caller.teamId,
         organizationId: deployment.organizationId,
@@ -682,64 +687,60 @@ export class PanelTeambitionService {
     }
 
     const now = new Date(this.now()).toISOString();
-    const record = await this.collaboration.withTeamSourceLock(caller, () =>
-      this.configurationStore.migrateFromDeployment({
-        instanceId: caller.instanceId,
-        teamId: caller.teamId,
-        expectedOrganizationId: input.expectedOrganizationId,
-        expectedProjectIds: input.expectedProjectIds,
-        organizationId: deployment.organizationId,
-        project: initialTarget.project,
-        userId: memhubUserId,
-        requestId: input.requestId,
-        now,
-        beforeCommit: async () => {
-          await this.requireTeamManager(caller, memhubUserId);
-          const currentDeployment = this.requireDeploymentScopeForMigration(caller);
-          if (
-            currentDeployment.organizationId !== input.expectedOrganizationId ||
-            !sameStrings(currentDeployment.projectIds, input.expectedProjectIds)
-          ) {
-            throw new PanelTeambitionError('TB_DEPLOYMENT_SCOPE_CHANGED', 409, 'request_failed');
-          }
-          const target = await this.verifyChangeTarget(caller, memhubUserId, {
-            targetProjectId: input.targetProjectId,
-          });
-          if (
-            target.project.id !== initialTarget.project.id ||
-            target.project.organization_id !== initialTarget.project.organization_id ||
-            target.project.name !== initialTarget.project.name ||
-            target.project.unique_id_prefix !== initialTarget.project.unique_id_prefix
-          ) {
-            throw new PanelTeambitionError('TB_MIGRATION_TARGET_CHANGED', 409);
-          }
-          const mapping = await this.statusMappings.validateMigrationCommit({
-            instanceId: caller.instanceId,
-            teamId: caller.teamId,
-            organizationId: currentDeployment.organizationId,
-            projectId: input.targetProjectId,
-            expectedRevision: input.expectedStatusMappingRevision,
-          });
-          if (mapping.revision !== initialMapping.revision) {
-            throw new PanelTeambitionError('TB_STATUS_MAPPING_CHANGED', 409, 'request_failed');
-          }
-          const checks = await this.managementMigrationProjectChecks(
-            caller,
-            currentDeployment.projectIds.filter((projectId) => projectId !== input.targetProjectId),
-          );
-          this.assertMigrationProjectChecks(checks);
-          this.assertMigrationPendingWriteConfirmations(checks, input);
-        },
-      }),
+    const record = await this.statusMappings.withMappingCommitLock(() =>
+      this.collaboration.withTeamSourceLock(caller, () =>
+        this.configurationStore.migrateFromDeployment({
+          instanceId: caller.instanceId,
+          teamId: caller.teamId,
+          expectedOrganizationId: input.expectedOrganizationId,
+          expectedProjectIds: input.expectedProjectIds,
+          organizationId: deployment.organizationId,
+          project: initialTarget.project,
+          userId: memhubUserId,
+          requestId: input.requestId,
+          now,
+          beforeCommit: async () => {
+            await this.requireTeamManager(caller, memhubUserId);
+            const currentDeployment = this.requireDeploymentScopeForMigration(caller);
+            if (
+              currentDeployment.organizationId !== input.expectedOrganizationId ||
+              !sameStrings(currentDeployment.projectIds, input.expectedProjectIds)
+            ) {
+              throw new PanelTeambitionError('TB_DEPLOYMENT_SCOPE_CHANGED', 409, 'request_failed');
+            }
+            const target = await this.verifyChangeTarget(caller, memhubUserId, {
+              targetProjectId: input.targetProjectId,
+            });
+            if (
+              target.project.id !== initialTarget.project.id ||
+              target.project.organization_id !== initialTarget.project.organization_id ||
+              target.project.name !== initialTarget.project.name ||
+              target.project.unique_id_prefix !== initialTarget.project.unique_id_prefix
+            ) {
+              throw new PanelTeambitionError('TB_MIGRATION_TARGET_CHANGED', 409);
+            }
+            const mapping = await this.statusMappings.validateMigrationCommit({
+              instanceId: caller.instanceId,
+              teamId: caller.teamId,
+              organizationId: currentDeployment.organizationId,
+              projectId: input.targetProjectId,
+              expectedRevision: input.expectedStatusMappingRevision,
+              alreadyLocked: true,
+            });
+            if (mapping.revision !== initialMapping.revision) {
+              throw new PanelTeambitionError('TB_STATUS_MAPPING_CHANGED', 409, 'request_failed');
+            }
+            const checks = await this.managementMigrationProjectChecks(
+              caller,
+              currentDeployment.projectIds.filter((projectId) => projectId !== input.targetProjectId),
+            );
+            this.assertMigrationProjectChecks(checks);
+            this.assertMigrationPendingWriteConfirmations(checks, input);
+          },
+        }),
+      ),
     );
 
-    const finalMapping = await this.statusMappings.validateMigrationCommit({
-      instanceId: caller.instanceId,
-      teamId: caller.teamId,
-      organizationId: record.organizationId,
-      projectId: record.projectId,
-      expectedRevision: initialMapping.revision,
-    });
     return {
       management_source: 'page',
       configuration_revision: record.revision,
@@ -756,15 +757,72 @@ export class PanelTeambitionService {
         request_id: input.requestId,
       },
       status_mapping: {
-        state: finalMapping.state,
-        revision: finalMapping.revision,
-        status_map: finalMapping.status_map,
+        state: effectiveMapping.state,
+        revision: effectiveMapping.revision,
+        status_map: effectiveMapping.status_map,
       },
       audit: this.auditView(this.configurationStore.auditsFor(
         caller.instanceId,
         caller.teamId,
         input.requestId,
       )[0]!),
+    };
+  }
+
+  private async managementMigrationReplay(
+    caller: TeambitionCaller,
+    input: {
+      requestId: string;
+      targetProjectId: string;
+      expectedOrganizationId: string;
+      expectedProjectIds: string[];
+    },
+  ): Promise<TeambitionManagementMigrationResult | null> {
+    const record = this.configurationStore.get(caller.instanceId, caller.teamId);
+    const marker = record?.managementMigration;
+    if (!record || !marker || marker.requestId !== input.requestId) return null;
+    if (
+      record.organizationId !== input.expectedOrganizationId ||
+      record.projectId !== input.targetProjectId ||
+      !sameStrings(marker.fromProjectIds, input.expectedProjectIds)
+    ) {
+      throw new PanelTeambitionError('TB_REQUEST_CONFLICT', 409, 'request_failed');
+    }
+    const audit = this.configurationStore.auditsFor(
+      caller.instanceId,
+      caller.teamId,
+      input.requestId,
+    ).find((item) => item.action === 'migrate_management' && item.result === 'applied');
+    if (!audit) {
+      throw new PanelTeambitionError('TB_CONFIGURATION_STORE_INVALID', 503);
+    }
+    const mapping = await this.statusMappings.viewForMigration({
+      instanceId: caller.instanceId,
+      teamId: caller.teamId,
+      organizationId: record.organizationId,
+      projectId: record.projectId,
+    });
+    return {
+      management_source: 'page',
+      configuration_revision: record.revision,
+      previous_revision: audit.beforeRevision,
+      organization_id: record.organizationId,
+      project_id: record.projectId,
+      project_name: record.projectName,
+      default_project_id: record.projectId,
+      allowed_project_ids: [record.projectId],
+      removed_project_ids: marker.fromProjectIds.filter((projectId) => projectId !== record.projectId),
+      migration_marker: {
+        source: marker.source,
+        from_project_ids: marker.fromProjectIds,
+        request_id: marker.requestId,
+      },
+      status_mapping: {
+        state: mapping.state,
+        revision: mapping.revision,
+        status_map: mapping.status_map,
+      },
+      audit: this.auditView(audit),
     };
   }
 
@@ -814,7 +872,13 @@ export class PanelTeambitionService {
           .map((operation) => ({
             confirmation_id: preview.confirmation.id,
             request_id: operation.request_id,
+            operation: operation.operation,
+            task_id: operation.task_id,
+            agent_id: operation.agent_id,
+            user_id: operation.user_id,
             state: operation.state as 'pending' | 'indeterminate',
+            updated_at: operation.updated_at,
+            reconciliation: { ...operation.reconciliation },
           })),
         old_session_count: preview.tasks.items.reduce(
           (total, task) => total + task.sessions.length,
@@ -1200,6 +1264,12 @@ export class PanelTeambitionService {
       after_revision: audit.afterRevision,
       result: audit.result,
       ...(audit.errorCode ? { error_code: audit.errorCode } : {}),
+      ...(audit.pendingWriteConfirmations
+        ? { pending_write_confirmations: audit.pendingWriteConfirmations.map((item) => ({ ...item })) }
+        : {}),
+      ...(audit.pendingWriteReason === undefined
+        ? {}
+        : { pending_write_reason: audit.pendingWriteReason }),
       created_at: audit.createdAt,
     };
   }

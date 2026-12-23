@@ -26,6 +26,7 @@ interface ClaimMessage {
   type: 'claim';
   requestId: string;
   expectedRevision?: number;
+  mutateAfterInitialRead?: 'task_done' | 'dependency_open';
 }
 
 interface CompleteMessage {
@@ -79,6 +80,8 @@ type WorkerMessage =
 
 let harness: TeambitionHarness | undefined;
 let taskId = '';
+let externalTaskId = 'task-cross-team-process';
+let workerProjectId = PROJECT;
 let agentId = '';
 let user: HarnessUser = 'a';
 let queue = Promise.resolve();
@@ -103,6 +106,8 @@ async function handle(message: WorkerMessage): Promise<void> {
   if (message.type === 'start') {
     const projectId = message.projectId ?? PROJECT;
     const externalId = message.externalId ?? 'task-cross-team-process';
+    externalTaskId = externalId;
+    workerProjectId = projectId;
     agentId = message.agentId;
     user = message.user;
     const options: HarnessOptions = {
@@ -190,6 +195,34 @@ async function handle(message: WorkerMessage): Promise<void> {
     return;
   }
   if (message.type === 'claim') {
+    if (message.mutateAfterInitialRead) {
+      harness.beforeTool.set('teambition.task.dependency-query', () => {
+        process.send?.({ type: 'paused' });
+        return new Promise<void>((resolve) => {
+          resumeRead = () => {
+            harness.beforeTool.set('teambition.task.query', () => {
+              if (message.mutateAfterInitialRead === 'task_done') {
+                harness.setTaskStatus(externalTaskId, {
+                  tfsId: 'done',
+                  isDone: true,
+                });
+                return;
+              }
+              harness.upsertTask(
+                taskFixture({
+                  id: 'remote-blocker-late',
+                  projectId: workerProjectId,
+                  content: 'Remote blocker added after the first read',
+                  tfsId: 'start',
+                }),
+              );
+              harness.dependencies.set(externalTaskId, new Set(['remote-blocker-late']));
+            });
+            resolve();
+          };
+        });
+      });
+    }
     const result = await harness.post('issue', user, {
       operation: 'claim',
       agent_id: agentId,

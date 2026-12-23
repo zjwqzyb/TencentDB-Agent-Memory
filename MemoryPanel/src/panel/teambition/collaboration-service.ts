@@ -1723,6 +1723,7 @@ export class PanelTeambitionCollaborationService {
           now,
         });
     const link = this.linkFor(record, access, request.agentId, true);
+    let latestDetail = detail;
     try {
       await this.store.withClaimLock(scopeKey, async () => {
         access.assertGrantUnchanged();
@@ -1750,6 +1751,20 @@ export class PanelTeambitionCollaborationService {
         if (currentWorkItem.assigneeAgentId !== null) {
           throw new PanelTeambitionError('TB_ALREADY_CLAIMED', 409, 'request_failed', {
             agent_id: currentWorkItem.assigneeAgentId,
+          });
+        }
+        latestDetail = await access.readTask(record.externalId);
+        access.assertGrantUnchanged();
+        const currentReadiness = await this.readiness(
+          access,
+          latestDetail,
+          currentWorkItem,
+          null,
+          'full',
+        );
+        if (!currentReadiness.ready) {
+          throw new PanelTeambitionError('TB_NOT_READY', 409, 'request_failed', {
+            reasons: currentReadiness.reasons,
           });
         }
         const claim: TeambitionClaimRecord = {
@@ -1785,7 +1800,7 @@ export class PanelTeambitionCollaborationService {
       caller: access.caller,
       record,
       link,
-      detail,
+      detail: latestDetail,
       agentId: request.agentId,
       userId: access.memhubUserId,
       includeChildren: true,

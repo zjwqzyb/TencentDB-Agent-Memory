@@ -217,7 +217,8 @@
   color: #a43c0b;
 }
 
-.tb-management-migration-mapping-row {
+._memory-status-mapping-list-header.tb-management-migration-mapping-row,
+._memory-status-mapping-row.tb-management-migration-mapping-row {
   grid-template-columns: minmax(0, 1fr) minmax(110px, 0.4fr) minmax(130px, 0.45fr);
 }
 
@@ -245,14 +246,16 @@
     grid-template-columns: minmax(0, 1fr);
   }
 
-  .tb-management-migration-writes li,
-  .tb-management-migration-mapping-row {
+  .tb-management-migration-writes li {
     grid-template-columns: minmax(0, 1fr);
     gap: 4px;
   }
 
-  .tb-management-migration-mapping-row._memory-status-mapping-list-header {
-    display: none;
+  ._memory-status-mapping-list-header.tb-management-migration-mapping-row,
+  ._memory-status-mapping-row.tb-management-migration-mapping-row {
+    grid-template-columns: minmax(0, 1fr) minmax(72px, 0.5fr) minmax(86px, 0.6fr);
+    gap: 8px;
+    align-items: start;
   }
 
   .tb-management-migration-disabled-reason {

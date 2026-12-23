@@ -202,7 +202,7 @@ export function registerTeambitionRoutes(api: Hono, deps: PanelDeps): void {
     const body = await readBody(c);
     return run(c, deps, async () =>
       deps.teambition!.managementMigrationCommit(callerFrom(c, body), {
-        requestId: c.get('reqId') ?? randomUUID(),
+        requestId: requiredId(body, 'request_id'),
         targetProjectId: requiredId(body, 'target_project_id'),
         expectedOrganizationId: requiredId(body, 'expected_organization_id'),
         expectedProjectIds: requiredStringArray(body, 'expected_project_ids'),

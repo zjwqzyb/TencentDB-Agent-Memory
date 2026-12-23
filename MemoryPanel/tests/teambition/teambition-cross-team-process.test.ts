@@ -175,6 +175,80 @@ describe('cross-process Teambition claims', () => {
     }
   }, 30_000);
 
+  it('rechecks a task that becomes done after the initial claim readiness read', async () => {
+    const sharedStoreDirectory = mkdtempSync(join(tmpdir(), 'tb64-claim-stale-done-'));
+    directories.push(sharedStoreDirectory);
+    const claimant = await startWorker({
+      teamId: 'team-a',
+      agentId: 'agent-a',
+      user: 'a',
+      sharedStoreDirectory,
+    });
+
+    const paused = nextMessage(claimant.child, 'paused');
+    const claimResult = nextMessage<WorkerResponse & { type: 'claim-result' }>(
+      claimant.child,
+      'claim-result',
+    );
+    claimant.child.send({
+      type: 'claim',
+      requestId: 'claim-after-remote-done',
+      mutateAfterInitialRead: 'task_done',
+    });
+    await paused;
+    claimant.child.send({ type: 'resume' });
+    const result = await claimResult;
+    expect(result.status).toBe(409);
+    expect(result.body!.message).toBe('TB_NOT_READY');
+    expect((result.body!.data as { reasons?: string[] }).reasons).toContain('task_done');
+
+    const current = nextMessage<WorkerResponse & { type: 'get-result' }>(
+      claimant.child,
+      'get-result',
+    );
+    claimant.child.send({ type: 'get' });
+    const getResult = await current;
+    expect(getResult.status).toBe(200);
+    expect((getResult.body!.data as { claim?: unknown }).claim).toBeNull();
+  }, 30_000);
+
+  it('rechecks a dependency added after the initial claim readiness read', async () => {
+    const sharedStoreDirectory = mkdtempSync(join(tmpdir(), 'tb64-claim-stale-dependency-'));
+    directories.push(sharedStoreDirectory);
+    const claimant = await startWorker({
+      teamId: 'team-a',
+      agentId: 'agent-a',
+      user: 'a',
+      sharedStoreDirectory,
+    });
+
+    const paused = nextMessage(claimant.child, 'paused');
+    const claimResult = nextMessage<WorkerResponse & { type: 'claim-result' }>(
+      claimant.child,
+      'claim-result',
+    );
+    claimant.child.send({
+      type: 'claim',
+      requestId: 'claim-after-remote-dependency',
+      mutateAfterInitialRead: 'dependency_open',
+    });
+    await paused;
+    claimant.child.send({ type: 'resume' });
+    const result = await claimResult;
+    expect(result.status).toBe(409);
+    expect(result.body!.message).toBe('TB_NOT_READY');
+    expect((result.body!.data as { reasons?: string[] }).reasons).toContain('blocker_open');
+
+    const current = nextMessage<WorkerResponse & { type: 'get-result' }>(
+      claimant.child,
+      'get-result',
+    );
+    claimant.child.send({ type: 'get' });
+    const getResult = await current;
+    expect(getResult.status).toBe(200);
+    expect((getResult.body!.data as { claim?: unknown }).claim).toBeNull();
+  }, 30_000);
+
   it('lets only completion operate the original claim when release races from another process', async () => {
     const sharedStoreDirectory = mkdtempSync(join(tmpdir(), 'tb64-complete-release-'));
     directories.push(sharedStoreDirectory);
