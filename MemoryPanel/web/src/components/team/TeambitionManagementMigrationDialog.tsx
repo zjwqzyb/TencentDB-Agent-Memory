@@ -7,9 +7,11 @@ import { getErrorMessage } from '@/lib/error-message';
 import type { TeambitionIssueStage } from '@/pages/WorkbenchPage/components/teambition-connection-api';
 import {
   teambitionManagementMigrationApi,
+  type TeambitionMigrationInvalidDefault,
   type TeambitionManagementMigrationPreview,
   type TeambitionManagementMigrationResult,
 } from './teambition-management-migration-api';
+import { OperationList } from './TeambitionChangeImpactDialog';
 import './teambition-management-migration.css';
 
 const ERROR_TEXT: Record<string, [string, string]> = {
@@ -26,6 +28,16 @@ const ERROR_TEXT: Record<string, [string, string]> = {
 
 function errorCode(error: unknown): string {
   return error instanceof ApiError ? error.rawMessage?.trim() ?? '' : '';
+}
+
+function invalidDefaultReason(item: TeambitionMigrationInvalidDefault, zh: boolean): string {
+  if (item.reason === 'status_not_in_shared_mapping') {
+    return zh ? '该状态不在现有共享映射中' : 'The status is absent from the active shared mapping';
+  }
+  if (item.reason === 'stage_changed') {
+    return zh ? '该状态在现有共享映射中所属阶段已变化' : 'The status belongs to a different stage in the active shared mapping';
+  }
+  return zh ? '该默认值不再适用于现有共享映射' : 'The default no longer applies to the active shared mapping';
 }
 
 export default function TeambitionManagementMigrationDialog({
@@ -248,7 +260,7 @@ export default function TeambitionManagementMigrationDialog({
               <section className="tb-management-migration-section tb-management-migration-target">
                 <h3>{w('保留项目与组织', 'Project and organization')}</h3>
                 <dl>
-                  <div><dt>{w('保留项目', 'Selected project')}</dt><dd><strong>{preview.project.name}</strong> <code>{preview.target_project_id}</code></dd></div>
+                  <div><dt>{w('保留项目', 'Selected project')}</dt><dd className="tb-management-migration-target-project"><strong>{preview.project.name}</strong><code>{preview.target_project_id}</code></dd></div>
                   <div><dt>{w('组织 ID', 'Organization ID')}</dt><dd><code>{preview.organization_id}</code></dd></div>
                   <div><dt>{w('原默认项目', 'Original default')}</dt><dd><code>{preview.default_project_id}</code></dd></div>
                 </dl>
@@ -284,15 +296,13 @@ export default function TeambitionManagementMigrationDialog({
                             </Alert>
                           )}
                           {check.pending_writes.length > 0 && (
-                            <ul className="tb-management-migration-writes">
-                              {check.pending_writes.map((write) => (
-                                <li key={write.confirmation_id}>
-                                  <code>{write.request_id}</code>
-                                  <span>{write.state === 'pending' ? w('待处理', 'Pending') : w('结果未知', 'Unknown')}</span>
-                                  <code>{write.confirmation_id}</code>
-                                </li>
-                              ))}
-                            </ul>
+                            <>
+                              <OperationList operations={check.pending_writes} zh={zh} />
+                              <p className="tb-management-migration-confirmations">
+                                {w('未决写入确认编号', 'Pending write confirmation ID')}
+                                <code>{[...new Set(check.pending_writes.map((write) => write.confirmation_id))].join(', ')}</code>
+                              </p>
+                            </>
                           )}
                           <p>{w('旧会话保留追溯；继续工作前必须重新选择当前任务或暂不绑定。不会自动迁移或改写任务。', 'Old sessions remain available for traceability. Select a current task or no task before continuing. Tasks are never migrated or rewritten automatically.')}</p>
                           <Checkbox
@@ -346,8 +356,8 @@ export default function TeambitionManagementMigrationDialog({
                 {preview.status_mapping.invalid_defaults.map((item) => (
                   <Alert type="warning" key={`${item.stage}-${item.status_id}`}>
                     {w(
-                      `${stageName(item.stage)}默认状态 ${item.status_id} 已失效（${item.reason}），迁移后请重新设置；其他合法默认值保留。`,
-                      `The ${stageName(item.stage)} default ${item.status_id} is inactive (${item.reason}). Reset it after migration. Other valid defaults are retained.`,
+                      `${stageName(item.stage)}默认状态 ${item.status_id} 已失效：${invalidDefaultReason(item, zh)}。迁移后请重新设置；其他合法默认值保留。`,
+                      `The ${stageName(item.stage)} default ${item.status_id} is inactive. ${invalidDefaultReason(item, zh)}. Reset it after migration. Other valid defaults are retained.`,
                     )}
                   </Alert>
                 ))}

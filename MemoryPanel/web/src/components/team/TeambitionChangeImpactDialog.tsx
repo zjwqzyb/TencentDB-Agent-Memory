@@ -153,7 +153,7 @@ function operationLabel(operation: string, zh: boolean): string {
   return label ? label[zh ? 0 : 1] : zh ? '其他操作' : 'Other operation';
 }
 
-function OperationList({
+export function OperationList({
   operations,
   zh,
 }: {

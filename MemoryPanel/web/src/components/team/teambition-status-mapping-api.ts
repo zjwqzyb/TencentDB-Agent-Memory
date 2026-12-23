@@ -22,8 +22,7 @@ export interface TeambitionStatusMappingView {
   published: boolean;
   revision: number;
   status_map: TeambitionStatusMap;
-  draft_status_map?: TeambitionStatusMap;
-  draft_revision?: number;
+  draft_status_map?: TeambitionStatusMap | null;
 }
 
 export interface TeambitionStatusMappingPublishResult extends TeambitionStatusMappingView {
@@ -116,12 +115,9 @@ function parseStatusMapping(value: unknown): TeambitionStatusMappingView {
   }
   const published = booleanValue(view.published, 'published');
   const revision = revisionValue(view.revision, 'revision');
-  const draftStatusMap = view.draft_status_map === undefined
-    ? undefined
+  const draftStatusMap = view.draft_status_map === undefined || view.draft_status_map === null
+    ? view.draft_status_map as undefined | null
     : parseStatusMap(view.draft_status_map);
-  const draftRevision = view.draft_revision === undefined
-    ? undefined
-    : revisionValue(view.draft_revision, 'draft_revision');
   if (
     (!configured && (projectId !== null || published || revision !== 0)) ||
     (!published && revision !== 0) ||
@@ -139,7 +135,6 @@ function parseStatusMapping(value: unknown): TeambitionStatusMappingView {
     revision,
     status_map: parseStatusMap(view.status_map),
     ...(draftStatusMap === undefined ? {} : { draft_status_map: draftStatusMap }),
-    ...(draftRevision === undefined ? {} : { draft_revision: draftRevision }),
   };
 }
 
