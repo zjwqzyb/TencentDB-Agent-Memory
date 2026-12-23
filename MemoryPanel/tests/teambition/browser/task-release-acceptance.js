@@ -40,6 +40,9 @@ async (page) => {
     claimAgentId: 'agent-a',
     revision: 1,
     releaseFailure: false,
+    holdRelease: false,
+    releaseStarted: null,
+    releaseGate: null,
     releases: [],
     claimHistory: [{
       agent_id: 'agent-a',
@@ -224,6 +227,18 @@ async (page) => {
         check(body.task_id === taskId, 'release targets the open task');
         check(body.expected_revision === state.revision, 'release uses the latest work item revision');
         check(typeof body.request_id === 'string' && body.request_id.length > 0, 'release has a request ID');
+        if (state.holdRelease) {
+          state.holdRelease = false;
+          state.releaseStarted?.();
+          await new Promise((resolve) => {
+            state.releaseGate = resolve;
+          });
+          await fulfillJson(route, {
+            message: 'TB_WRITE_INDETERMINATE',
+            data: {},
+          }, 409);
+          return;
+        }
         if (state.releaseFailure) {
           await fulfillJson(route, {
             message: 'TB_RELEASE_FORBIDDEN',
@@ -273,7 +288,9 @@ async (page) => {
     }, patch);
   };
   const openTask = async (agentId) => {
-    await page.goto(`${base}/#/?task_id=${taskId}&agent_id=${agentId}`);
+    const target = `${base}/#/?task_id=${taskId}&agent_id=${agentId}`;
+    if (page.url() === target) await page.reload();
+    else await page.goto(target);
     await page.getByRole('heading', { name: 'Release handoff', exact: true }).waitFor();
   };
 
@@ -363,6 +380,35 @@ async (page) => {
   await page.getByText('只有原领取者或领取方团队所有者、管理员可以释放。', { exact: true }).waitFor();
   check(await page.getByRole('button', { name: '释放我的领取', exact: true }).count() === 0, 'member cannot release another Agent claim');
   check(await page.getByRole('button', { name: '强制释放领取', exact: true }).count() === 0, 'member cannot force release');
+
+  await updateFixture({
+    canManage: true,
+    claimAgentId: 'agent-a',
+    revision: 7,
+    releaseFailure: false,
+    holdRelease: true,
+    releases: [],
+    claimHistory: [{ agent_id: 'agent-a', state: 'claimed', at: '2026-12-23T04:00:00.000Z' }],
+  });
+  let notifyReleaseStarted;
+  const releaseStarted = new Promise((resolve) => {
+    notifyReleaseStarted = resolve;
+  });
+  state.releaseStarted = notifyReleaseStarted;
+  await openTask('agent-b');
+  await page.getByRole('button', { name: '强制释放领取', exact: true }).click();
+  await page.getByLabel('强制释放原因', { exact: true }).fill('释放中刷新回归');
+  await page.getByRole('button', { name: '确认强制释放', exact: true }).click();
+  await releaseStarted;
+  await page.getByRole('button', { name: '刷新 TB 执行详情', exact: true }).evaluate((button) => button.click());
+  await page.getByRole('heading', { name: 'Release handoff', exact: true }).waitFor();
+  const refreshedRelease = page.getByRole('button', { name: '强制释放领取', exact: true });
+  await refreshedRelease.waitFor();
+  check(await refreshedRelease.isEnabled(), 'refresh during release clears pending and enables the new snapshot');
+  check(typeof state.releaseGate === 'function', 'held release is still in flight during refresh');
+  state.releaseGate();
+  await page.waitForTimeout(0);
+  check(await refreshedRelease.isEnabled(), 'the aborted request finally handler cannot disable the refreshed action');
 
   return {
     checks,

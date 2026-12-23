@@ -247,6 +247,9 @@ export default function TeambitionIssueDetail({
     setReleaseOpen(false);
     setReleaseNotice('');
     releaseRequest.current?.abort();
+    releaseRequest.current = null;
+    setReleasePending(false);
+    setReleaseError('');
     void teambitionAdminApi.status(teamId, controller.signal).then((result) => {
       if (current === sequence.current && !controller.signal.aborted) {
         setCanManage(result.can_manage);
@@ -344,7 +347,10 @@ export default function TeambitionIssueDetail({
     } catch (requestError) {
       if (!controller.signal.aborted) setReleaseError(requestErrorText(requestError, zh));
     } finally {
-      if (!controller.signal.aborted) setReleasePending(false);
+      if (releaseRequest.current === controller) {
+        releaseRequest.current = null;
+        setReleasePending(false);
+      }
     }
   }
 
