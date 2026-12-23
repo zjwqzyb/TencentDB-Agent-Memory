@@ -123,6 +123,7 @@ interface PendingAuthorization {
   codeVerifier: string;
   expiresAt: number;
   epoch: number;
+  associationGeneration: number | null;
 }
 
 interface PendingCandidateAuthorization {
@@ -1752,6 +1753,7 @@ export class PanelTeambitionService {
     const memhubUserId = await this.authenticateTeamMember(caller);
     const scope = this.teamScope(caller.teamId, memhubUserId, caller.instanceId);
     if (!scope || !this.resolvedConfig) return { configured: false, connected: false };
+    const record = this.configurationStore.get(caller.instanceId, caller.teamId);
 
     this.prunePending();
     const state = randomBytes(32).toString('base64url');
@@ -1789,6 +1791,7 @@ export class PanelTeambitionService {
       codeVerifier,
       expiresAt: this.now() + this.config.stateTtlSeconds * 1000,
       epoch: this.authorizationEpochs.get(key) ?? 0,
+      associationGeneration: record ? associationGeneration(record) : null,
     };
     this.pending.set(hashToken(state), pending);
     if (this.pending.size > MAX_PENDING) {
@@ -1883,17 +1886,34 @@ export class PanelTeambitionService {
         currentScope.organizationId,
       );
       phase = 'authorization_epoch';
-      this.assertPendingEpoch(pending);
       phase = 'grant_persist';
-      this.saveGrant({
-        instanceId: pending.instanceId,
-        teamId: pending.teamId,
-        memhubUserId: pending.memhubUserId,
-        organizationId: currentScope.organizationId,
-        tbUserId: identity.userId,
-        tokenSet,
-      });
-      this.advanceAuthorizationEpoch(pending);
+      await this.collaboration.withTeamSourceLock(pending, () =>
+        this.withNativeWriteLock(() => {
+          const lockedScope = this.teamScope(
+            pending.teamId,
+            pending.memhubUserId,
+            pending.instanceId,
+          );
+          if (
+            !lockedScope ||
+            lockedScope.organizationId !== pending.organizationId ||
+            !sameStrings(lockedScope.projectIds, pending.projectIds)
+          ) {
+            throw requestError('scope_changed');
+          }
+          this.assertPendingAssociationGeneration(pending);
+          this.assertPendingEpoch(pending);
+          this.saveGrant({
+            instanceId: pending.instanceId,
+            teamId: pending.teamId,
+            memhubUserId: pending.memhubUserId,
+            organizationId: lockedScope.organizationId,
+            tbUserId: identity.userId,
+            tokenSet,
+          });
+          this.advanceAuthorizationEpoch(pending);
+        }),
+      );
       phase = 'complete';
       return { location: `${WORKBENCH_PATH}?teambition=connected` };
     } catch (err) {
@@ -3042,6 +3062,14 @@ export class PanelTeambitionService {
   private assertPendingEpoch(pending: PendingAuthorization): void {
     if (pending.epoch !== (this.authorizationEpochs.get(teambitionGrantKey(pending)) ?? 0)) {
       throw new PanelTeambitionError('TB_AUTHORIZATION_CHANGED', 409, 'authorization_changed');
+    }
+  }
+
+  private assertPendingAssociationGeneration(pending: PendingAuthorization): void {
+    const record = this.configurationStore.get(pending.instanceId, pending.teamId);
+    const currentGeneration = record ? associationGeneration(record) : null;
+    if (pending.associationGeneration !== currentGeneration) {
+      throw requestError('authorization_changed');
     }
   }
 
