@@ -201,7 +201,8 @@ def assert_external_binding_source(binding):
         raise TeambitionRejected(
             "TB_TASK_SOURCE_CHANGED: this team now uses native tasks. The old "
             "Teambition binding is history only; reset or select a task from the "
-            "current source before continuing. Nothing was read or written."
+            "current source, or explicitly defer task selection. Nothing was read "
+            "or written."
         )
     project = source["project"]
     external = binding.get("external") if isinstance(binding.get("external"), dict) else {}
@@ -233,6 +234,13 @@ def assert_external_binding_read_source(binding):
     if not external_task(binding):
         return
     source = team_task_source(binding["team_id"])
+    if not source["configured"]:
+        raise TeambitionRejected(
+            "TB_TASK_SOURCE_CHANGED: this team now uses native tasks. The old "
+            "Teambition binding is history only; reset and select a task from the "
+            "current source, or explicitly defer task selection. Nothing was read "
+            "or written."
+        )
     project = source["project"]
     external = binding.get("external") if isinstance(binding.get("external"), dict) else {}
     if project is not None and external.get("project_id") != project:
@@ -243,6 +251,18 @@ def assert_external_binding_read_source(binding):
             + project
             + ". The old binding was not read. Reset or select a task from the "
             + "current source."
+        )
+    generation = binding_association_generation(binding)
+    current_generation = source["association_generation"]
+    if current_generation != generation:
+        raise TeambitionRejected(
+            "TB_ASSOCIATION_GENERATION_CHANGED: the binding belongs to association "
+            "generation "
+            + str(generation if generation is not None else "unknown")
+            + ", but this team is now on generation "
+            + str(current_generation)
+            + ". Reset and select a task from the current source, or explicitly defer "
+            "task selection. The old binding remains history only."
         )
 
 
