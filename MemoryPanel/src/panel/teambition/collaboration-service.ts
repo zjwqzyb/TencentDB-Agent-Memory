@@ -13,6 +13,7 @@ import {
   teambitionClaimScopeKey,
   teambitionOperationKey,
 } from './collaboration-store.js';
+import { TeambitionStoreLockError, withStoreFileLock } from './store-file-lock.js';
 import { commentAttachmentUrl } from './attachment-download.js';
 import {
   displayCommentText,
@@ -289,9 +290,12 @@ export class PanelTeambitionCollaborationService {
       case 'get':
         return this.getIssue(access, request);
       case 'create':
-        return this.runWrite(access, request, (receipt, writeStarted) =>
-          this.createIssue(access, request, receipt, writeStarted),
-        );
+        return this.withTeamSourceLock(caller, async () => {
+          access.assertSourceUnchanged();
+          return this.runWrite(access, request, (receipt, writeStarted) =>
+            this.createIssue(access, request, receipt, writeStarted),
+          );
+        });
       default:
       break;
     }
@@ -303,10 +307,42 @@ export class PanelTeambitionCollaborationService {
       // while this request waited for the lock.
       await access.assertAgentOwned(request.agentId);
       access.assertGrantUnchanged();
-      return this.runWrite(access, request, (receipt, writeStarted) =>
-        this.writeIssue(access, request, receipt, writeStarted),
-      );
+      access.assertSourceUnchanged();
+      return this.withTeamSourceLock(caller, async () => {
+        access.assertSourceUnchanged();
+        return this.runWrite(access, request, (receipt, writeStarted) =>
+          this.writeIssue(access, request, receipt, writeStarted),
+        );
+      });
     });
+  }
+
+  /**
+   * Serializes a team's Teambition writes with changes to that team's
+   * effective project. The lock is file-based and shared by Panel processes;
+   * other teams use their own lock and are never blocked by this team.
+   */
+  async withTeamSourceLock<T>(
+    caller: Pick<TeambitionCaller, 'instanceId' | 'teamId'>,
+    update: () => T | Promise<T>,
+  ): Promise<T> {
+    const identity = createHash('sha256')
+      .update(JSON.stringify([caller.instanceId, caller.teamId]))
+      .digest('hex')
+      .slice(0, 32);
+    const lockPath = `${this.config.collaborationStorePath}.source-locks/${identity}.lock`;
+    let enteredUpdate = false;
+    try {
+      return await withStoreFileLock(this.config.collaborationStorePath, lockPath, async () => {
+        enteredUpdate = true;
+        return update();
+      });
+    } catch (error) {
+      if (!enteredUpdate && error instanceof TeambitionStoreLockError) {
+        throw new PanelTeambitionError('TB_SOURCE_LOCK_BUSY', 503);
+      }
+      throw error;
+    }
   }
 
   private writeIssue(

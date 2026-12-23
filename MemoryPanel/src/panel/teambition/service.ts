@@ -702,32 +702,34 @@ export class PanelTeambitionService {
     let removedGrants: TeambitionGrantRecord[] = [];
     try {
       await this.confirmChangeImpactForSubmit(caller, input, memhubUserId);
-      const record = await this.configurationStore.withNativeWriteLock(async () => {
-        const committedRecord = await this.configurationStore.disconnect({
-          instanceId: caller.instanceId,
-          teamId: caller.teamId,
-          expectedRevision: input.expectedRevision,
-          userId: memhubUserId,
-          requestId: input.requestId,
-          now: new Date(this.now()).toISOString(),
-          beforeCommit: async () => {
-            const current = await this.requireTeamManager(caller, memhubUserId);
-            void current;
-            await this.assertChangeImpactCurrent(caller, input);
-          },
-        });
-        try {
-          removedGrants = await this.grantStore.removeForTeam(
-            caller.instanceId,
-            caller.teamId,
-          );
-        } catch (err) {
-          throw new PanelTeambitionError('TB_GRANT_CLEANUP_FAILED', 500, 'request_failed', {
-            reason: err instanceof Error ? err.name : 'cleanup_failed',
+      const record = await this.collaboration.withTeamSourceLock(caller, () =>
+        this.configurationStore.withNativeWriteLock(async () => {
+          const committedRecord = await this.configurationStore.disconnect({
+            instanceId: caller.instanceId,
+            teamId: caller.teamId,
+            expectedRevision: input.expectedRevision,
+            userId: memhubUserId,
+            requestId: input.requestId,
+            now: new Date(this.now()).toISOString(),
+            beforeCommit: async () => {
+              const current = await this.requireTeamManager(caller, memhubUserId);
+              void current;
+              await this.assertChangeImpactCurrent(caller, input);
+            },
           });
-        }
-        return committedRecord;
-      });
+          try {
+            removedGrants = await this.grantStore.removeForTeam(
+              caller.instanceId,
+              caller.teamId,
+            );
+          } catch (err) {
+            throw new PanelTeambitionError('TB_GRANT_CLEANUP_FAILED', 500, 'request_failed', {
+              reason: err instanceof Error ? err.name : 'cleanup_failed',
+            });
+          }
+          return committedRecord;
+        }),
+      );
       return {
         configuration_revision: record.revision,
         previous_revision: record.revision - 1,
@@ -852,36 +854,38 @@ export class PanelTeambitionService {
     await this.confirmChangeImpactForSubmit(caller, input, expectedUserId);
     const initialTarget = await this.verifyChangeTarget(caller, expectedUserId, input);
 
-    const record = await this.configurationStore.changeProject({
-      instanceId: caller.instanceId,
-      teamId: caller.teamId,
-      expectedRevision: input.expectedRevision,
-      organizationId: initialTarget.project.organization_id,
-      project: initialTarget.project,
-      userId: expectedUserId,
-      requestId: input.requestId,
-      now: new Date(this.now()).toISOString(),
-      beforeCommit: async () => {
-        await this.requireTeamManager(caller, expectedUserId);
-        await this.assertChangeImpactCurrent(caller, input);
-        const target = await this.verifyChangeTarget(caller, expectedUserId, input);
-        if (
-          target.project.id !== initialTarget.project.id ||
-          target.project.organization_id !== initialTarget.project.organization_id ||
-          target.project.name !== initialTarget.project.name ||
-          target.project.unique_id_prefix !== initialTarget.project.unique_id_prefix
-        ) {
-          throw new PanelTeambitionError('TB_CHANGE_PROJECT_CHANGED', 409);
-        }
-        if (
-          initialTarget.authorizationMode === 'reused_personal_grant' &&
-          (target.authorization.tbUserId !== initialTarget.authorization.tbUserId ||
-            target.authorization.createdAt !== initialTarget.authorization.createdAt)
-        ) {
-          throw new PanelTeambitionError('TB_CHANGE_AUTHORIZATION_REQUIRED', 403);
-        }
-      },
-    });
+    const record = await this.collaboration.withTeamSourceLock(caller, () =>
+      this.configurationStore.changeProject({
+        instanceId: caller.instanceId,
+        teamId: caller.teamId,
+        expectedRevision: input.expectedRevision,
+        organizationId: initialTarget.project.organization_id,
+        project: initialTarget.project,
+        userId: expectedUserId,
+        requestId: input.requestId,
+        now: new Date(this.now()).toISOString(),
+        beforeCommit: async () => {
+          await this.requireTeamManager(caller, expectedUserId);
+          await this.assertChangeImpactCurrent(caller, input);
+          const target = await this.verifyChangeTarget(caller, expectedUserId, input);
+          if (
+            target.project.id !== initialTarget.project.id ||
+            target.project.organization_id !== initialTarget.project.organization_id ||
+            target.project.name !== initialTarget.project.name ||
+            target.project.unique_id_prefix !== initialTarget.project.unique_id_prefix
+          ) {
+            throw new PanelTeambitionError('TB_CHANGE_PROJECT_CHANGED', 409);
+          }
+          if (
+            initialTarget.authorizationMode === 'reused_personal_grant' &&
+            (target.authorization.tbUserId !== initialTarget.authorization.tbUserId ||
+              target.authorization.createdAt !== initialTarget.authorization.createdAt)
+          ) {
+            throw new PanelTeambitionError('TB_CHANGE_AUTHORIZATION_REQUIRED', 403);
+          }
+        },
+      }),
+    );
     if (input.candidateId) {
       this.removeCandidateForOwner(
         candidateOwnerKey(caller.instanceId, caller.teamId, expectedUserId),
@@ -2330,6 +2334,7 @@ export class PanelTeambitionService {
       grantIdentity: () => authorization,
       teamManagement: () => this.readTeamManagement(caller, loaded.memhubUserId),
       assertGrantUnchanged: () => this.assertGrantUnchanged(loaded.scope, authorization),
+      assertSourceUnchanged: () => this.assertConfiguredScope(loaded.scope),
     };
   }
 
