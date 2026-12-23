@@ -15,6 +15,7 @@ import { ApiError } from '@/lib/api/base';
 import TeambitionActivationDialog from './TeambitionActivationDialog';
 import TeambitionChangeImpactDialog from './TeambitionChangeImpactDialog';
 import TeambitionStatusDefaults from './TeambitionStatusDefaults';
+import TeambitionStatusMapping from './TeambitionStatusMapping';
 import './teambition-task-source.css';
 
 type PendingAction = 'status' | 'start' | 'confirm' | 'cancel' | 'preview' | 'activate' | null;
@@ -113,9 +114,14 @@ export default function TeambitionTaskSourceSection({ teamId }: { teamId: string
   const [activationError, setActivationError] = useState('');
   const [activationNotice, setActivationNotice] = useState('');
   const [changeImpactOpen, setChangeImpactOpen] = useState(false);
+  const [statusDefaultsRevision, setStatusDefaultsRevision] = useState(0);
   const requestSequence = useRef(0);
   const activeRequest = useRef<AbortController | null>(null);
   const callbackConsumed = useRef(false);
+
+  const refreshStatusDefaults = useCallback(() => {
+    setStatusDefaultsRevision((revision) => revision + 1);
+  }, []);
 
   const failureMessage = useCallback(
     (code: TeambitionCandidateFailureCode | null) =>
@@ -414,7 +420,18 @@ export default function TeambitionTaskSourceSection({ teamId }: { teamId: string
             <Alert type="error">{failureMessage(callbackFailure)}</Alert>
           )}
 
-          {status.configured && <TeambitionStatusDefaults teamId={teamId} />}
+          {status.configured && (
+            <>
+              <TeambitionStatusMapping
+                teamId={teamId}
+                onPublished={refreshStatusDefaults}
+              />
+              <TeambitionStatusDefaults
+                key={`${teamId}-${statusDefaultsRevision}`}
+                teamId={teamId}
+              />
+            </>
+          )}
 
           {candidate && (
             <div className="_memory-task-source-candidate">

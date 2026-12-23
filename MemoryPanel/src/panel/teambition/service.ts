@@ -84,6 +84,12 @@ import {
   PanelTeambitionStatusDefaultsService,
   type TeambitionStatusDefaultsContext,
 } from './status-defaults-service.js';
+import { FileTeambitionStatusMappingStore } from './status-mapping-store.js';
+import {
+  PanelTeambitionStatusMappingService,
+  type TeambitionProjectManagementVerifier,
+  type TeambitionStatusMappingContext,
+} from './status-mapping-service.js';
 
 const BROWSER_COOKIE_NAME = 'tdai_tb_oauth';
 const WORKBENCH_PATH = '/#/';
@@ -196,6 +202,12 @@ export interface PanelTeambitionDependencies {
   attachmentRoot?: string;
   /** Replaces the official write adapter, e.g. with a simulated one in tests. */
   writeFactory?: TeambitionWriteServiceFactory;
+  /**
+   * Server-side proof that the authenticated TB user may manage the target
+   * project. Production may leave this unset until a reliable official
+   * capability exists; the mapping publisher then refuses by default.
+   */
+  projectManagementVerifier?: TeambitionProjectManagementVerifier;
 }
 
 export class PanelTeambitionService {
@@ -211,11 +223,14 @@ export class PanelTeambitionService {
   private readonly bindingStoreOverride?: TeambitionBindingStore;
   private readonly attachmentRoot: string;
   private readonly writeFactory?: TeambitionWriteServiceFactory;
+  private readonly projectManagementVerifier?: TeambitionProjectManagementVerifier;
   private collaborationInstance?: PanelTeambitionCollaborationService;
   private statusDefaultsInstance?: PanelTeambitionStatusDefaultsService;
+  private statusMappingInstance?: PanelTeambitionStatusMappingService;
   private grantStoreInstance: TeambitionGrantStore | undefined;
   private bindingStoreInstance: TeambitionBindingStore | undefined;
   private statusDefaultsStoreInstance: FileTeambitionStatusDefaultsStore | undefined;
+  private statusMappingStoreInstance: FileTeambitionStatusMappingStore | undefined;
   private configurationStoreInstance: FileTeambitionTeamConfigurationStore | undefined;
   private readonly resolvedConfig: ResolvedTeambitionConfig | null;
   private readonly pending = new Map<string, PendingAuthorization>();
@@ -243,6 +258,7 @@ export class PanelTeambitionService {
     this.bindingStoreOverride = dependencies.bindingStore;
     this.attachmentRoot = dependencies.attachmentRoot ?? './data/task-attachments';
     this.writeFactory = dependencies.writeFactory;
+    this.projectManagementVerifier = dependencies.projectManagementVerifier;
     try {
       this.resolvedConfig = this.config.enabled ? resolveConfig(this.config) : null;
     } catch {
@@ -328,6 +344,52 @@ export class PanelTeambitionService {
       now: this.now,
     });
     return this.statusDefaultsInstance;
+  }
+
+  private get statusMappingStore(): FileTeambitionStatusMappingStore {
+    const path =
+      this.config.statusMappingStorePath ??
+      `${this.config.bindingStorePath.replace(/\.json$/, '')}.status-mapping.json`;
+    return (this.statusMappingStoreInstance ??= new FileTeambitionStatusMappingStore(path));
+  }
+
+  get statusMappings(): PanelTeambitionStatusMappingService {
+    this.statusMappingInstance ??= new PanelTeambitionStatusMappingService({
+      store: this.statusMappingStore,
+      context: (caller) => this.statusMappingContext(caller),
+      access: (caller) => this.authorizedAccess(caller),
+      projectManagementVerifier: this.projectManagementVerifier,
+      now: this.now,
+    });
+    return this.statusMappingInstance;
+  }
+
+  async statusMappingContext(caller: TeambitionCaller): Promise<TeambitionStatusMappingContext> {
+    if (!this.resolvedConfig || !this.config.enabled) {
+      throw new PanelTeambitionError('TB_OAUTH_DISABLED', 503);
+    }
+    const memhubUserId = await this.authenticateTeamMember(caller);
+    const management = await this.readTeamManagement(caller, memhubUserId);
+    const scope = this.teamScope(caller.teamId, memhubUserId, caller.instanceId);
+    const record = this.configurationStore.get(caller.instanceId, caller.teamId);
+    const managementSource: TeambitionManagementSource = record
+      ? 'page'
+      : this.resolvedConfig.teamScopes.has(caller.teamId)
+        ? 'deployment'
+        : 'none';
+    return {
+      memhubUserId,
+      canManage: management.canManage,
+      managementSource,
+      scope:
+        scope
+          ? {
+              organizationId: scope.organizationId,
+              projectId: scope.defaultProjectId ?? (scope.projectIds.length === 1 ? scope.projectIds[0]! : null),
+              statusMap: scope.statusMap ?? {},
+            }
+          : null,
+    };
   }
 
   /**
@@ -2862,6 +2924,11 @@ export class PanelTeambitionService {
     const record = this.configurationStore.get(instanceId, teamId);
     if (record) {
       if (record.state !== 'active') return null;
+      const shared = this.statusMappingStore.get(
+        instanceId,
+        record.organizationId,
+        record.projectId,
+      );
       return {
         instanceId,
         teamId,
@@ -2869,7 +2936,7 @@ export class PanelTeambitionService {
         organizationId: record.organizationId,
         projectIds: [record.projectId],
         defaultProjectId: record.projectId,
-        statusMap: { ...record.statusMap },
+        statusMap: { ...(shared?.statusMap ?? record.statusMap) },
       };
     }
     const configured = this.resolvedConfig?.teamScopes.get(teamId);
@@ -2897,7 +2964,11 @@ export class PanelTeambitionService {
         organizationId: record.organizationId,
         projectIds: [record.projectId],
         defaultProjectId: record.projectId,
-        statusMap: { ...record.statusMap },
+        statusMap: { ...(this.statusMappingStore.get(
+          record.instanceId,
+          record.organizationId,
+          record.projectId,
+        )?.statusMap ?? record.statusMap) },
       });
     }
     return scopes;
