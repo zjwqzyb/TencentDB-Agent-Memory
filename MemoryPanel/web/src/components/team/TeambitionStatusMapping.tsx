@@ -179,6 +179,10 @@ export default function TeambitionStatusMapping({
     try {
       const result = await readCurrent(teamId, controller.signal);
       if (sequence !== requestSequence.current || controller.signal.aborted) return;
+      if (reconciling && onPublished) {
+        await onPublished(result);
+        if (sequence !== requestSequence.current || controller.signal.aborted) return;
+      }
       setView(result.mapping);
       setInvalidDefaults(inactiveDefaults(result.defaults));
       setNeedsReconciliation(false);
@@ -211,7 +215,7 @@ export default function TeambitionStatusMapping({
     } finally {
       if (sequence === requestSequence.current && !controller.signal.aborted) setPending(null);
     }
-  }, [teamId, w, zh]);
+  }, [teamId, w, zh, onPublished]);
 
   useEffect(() => {
     setLocalStatusNames({});
@@ -495,8 +499,12 @@ export default function TeambitionStatusMapping({
       {invalidDefaults.map((stage) => (
         <Alert type="warning" key={stage.stage}>
           {w(
-            `${stageName(stage.stage)}默认状态 ${stage.default_status_id} 已失效，请重新设置。`,
-            `The ${stageName(stage.stage)} default ${stage.default_status_id} is inactive. Set it again.`,
+            view.can_manage
+              ? `${stageName(stage.stage)}默认状态 ${stage.default_status_id} 已失效，请重新设置。`
+              : `${stageName(stage.stage)}默认状态 ${stage.default_status_id} 已失效，请联系团队所有者或管理员重新设置。`,
+            view.can_manage
+              ? `The ${stageName(stage.stage)} default ${stage.default_status_id} is inactive. Set it again.`
+              : `The ${stageName(stage.stage)} default ${stage.default_status_id} is inactive. Contact a team owner or administrator to set it again.`,
           )}
         </Alert>
       ))}
@@ -628,8 +636,8 @@ export default function TeambitionStatusMapping({
           <Modal.Body>
             <div className="tb-status-mapping-review">
               <Alert type="warning">{w(
-                '发布会改变本实例内所有关联团队对阶段的判断。服务端将核验实际工作流状态 ID，以及你同时具备的团队和 TB 项目管理权限。',
-                'Publication changes stage interpretation for every linked team in this instance. The server verifies actual workflow status IDs and your team and Teambition project management permissions.',
+                '发布会改变本实例内当前项目的全部关联团队对阶段的判断。服务端将核验实际工作流状态 ID，以及你同时具备的团队和 TB 项目管理权限。',
+                'Publication changes stage interpretation for every team linked to this project in this instance. The server verifies actual workflow status IDs and your team and Teambition project management permissions.',
               )}</Alert>
               <p className="tb-status-mapping-review-revision">
                 {w(
