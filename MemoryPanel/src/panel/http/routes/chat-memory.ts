@@ -544,11 +544,20 @@ export function registerChatMemoryRoutes(api: Hono, deps: PanelDeps): void {
       return respondControlError(c, 400, "INVALID_TASK_ID");
     }
     const taskId = typeof body?.task_id === "string" ? body.task_id.trim() : "";
+    if (
+      body?.association_generation !== undefined &&
+      (typeof body.association_generation !== "number" ||
+        !Number.isInteger(body.association_generation) ||
+        body.association_generation < 1)
+    ) {
+      return respondControlError(c, 400, "INVALID_ASSOCIATION_GENERATION");
+    }
     if (taskId) {
-      const auth = await authorizeMemoryTask(deps, ctx, {
+      const auth = await authorizeMemoryImportTask(deps, ctx, {
         teamId,
         agentId,
         taskId,
+        associationGeneration: body?.association_generation,
       });
       if (!auth.ok) {
         if ("envelope" in auth) return respondEnvelope(c, auth.envelope);
@@ -2083,9 +2092,96 @@ async function isTeamMember(
 }
 
 type MemoryTaskAuthorization =
-  | { ok: true }
+  | { ok: true; trace?: { external?: { project_id?: string } } }
   | { ok: false; status: number; code: string }
   | { ok: false; envelope: MetaEnvelope };
+
+interface MemoryTaskSourceSnapshot {
+  taskSource: "native" | "teambition";
+  projectId: string | null;
+  associationGeneration?: number;
+}
+
+async function readCurrentMemoryTaskSource(
+  deps: PanelDeps,
+  ctx: MetaCallContext,
+  teamId: string,
+): Promise<MemoryTaskSourceSnapshot> {
+  if (!deps.teambition) {
+    return { taskSource: "native", projectId: null };
+  }
+  const status = await deps.teambition.status({
+    instanceId: ctx.instanceId,
+    userKey: ctx.userKey ?? "",
+    teamId,
+  });
+  if (status.configured) {
+    if (typeof status.default_project_id !== "string" || !status.default_project_id) {
+      throw new PanelTeambitionError("TB_TASK_SOURCE_INVALID", 500);
+    }
+    return {
+      taskSource: "teambition",
+      projectId: status.default_project_id,
+      associationGeneration: status.association_generation,
+    };
+  }
+  return {
+    taskSource: "native",
+    projectId: null,
+    associationGeneration: status.association_generation,
+  };
+}
+
+async function authorizeMemoryImportTask(
+  deps: PanelDeps,
+  ctx: MetaCallContext,
+  input: {
+    teamId: string;
+    agentId: string;
+    taskId: string;
+    associationGeneration?: unknown;
+  },
+): Promise<MemoryTaskAuthorization> {
+  let source: MemoryTaskSourceSnapshot;
+  try {
+    source = await readCurrentMemoryTaskSource(deps, ctx, input.teamId);
+  } catch (error) {
+    if (error instanceof PanelTeambitionError) {
+      return { ok: false, status: error.status, code: error.code };
+    }
+    throw error;
+  }
+  const isTeambitionTask = input.taskId.startsWith("task-tb-");
+  if (source.taskSource === "teambition" !== isTeambitionTask) {
+    return { ok: false, status: 409, code: "TB_TASK_SOURCE_CHANGED" };
+  }
+  if (source.associationGeneration !== undefined) {
+    if (
+      typeof input.associationGeneration !== "number" ||
+      !Number.isInteger(input.associationGeneration) ||
+      input.associationGeneration < 1 ||
+      input.associationGeneration !== source.associationGeneration
+    ) {
+      return { ok: false, status: 409, code: "TB_ASSOCIATION_GENERATION_CHANGED" };
+    }
+  }
+  const auth = await authorizeMemoryTask(deps, ctx, {
+    teamId: input.teamId,
+    agentId: input.agentId,
+    taskId: input.taskId,
+  });
+  if (!auth.ok) return auth;
+  if (source.taskSource === "teambition") {
+    const traceProjectId = auth.trace?.external?.project_id;
+    if (typeof traceProjectId !== "string" || !traceProjectId) {
+      return { ok: false, status: 500, code: "TB_TASK_SOURCE_INVALID" };
+    }
+    if (traceProjectId !== source.projectId) {
+      return { ok: false, status: 403, code: "TB_CROSS_PROJECT" };
+    }
+  }
+  return auth;
+}
 
 /**
  * Authorize an optional task_id used to scope chat memory reads/writes.
@@ -2110,7 +2206,7 @@ async function authorizeMemoryTask(
       return { ok: false, status: 404, code: "TB_BINDING_NOT_FOUND" };
     }
     try {
-      await deps.teambition.collaboration.trace(
+      const trace = await deps.teambition.collaboration.trace(
         {
           instanceId: ctx.instanceId,
           userKey: ctx.userKey ?? "",
@@ -2118,7 +2214,7 @@ async function authorizeMemoryTask(
         },
         { agentId: input.agentId, taskId },
       );
-      return { ok: true };
+      return { ok: true, trace };
     } catch (error) {
       if (error instanceof PanelTeambitionError) {
         return { ok: false, status: error.status, code: error.code };
