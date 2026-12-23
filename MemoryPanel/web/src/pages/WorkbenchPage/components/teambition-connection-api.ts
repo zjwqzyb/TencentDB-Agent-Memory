@@ -68,6 +68,7 @@ export interface TeambitionManagementStatus {
   default_project_id: string | null;
   candidate: TeambitionCandidate | null;
   configuration_revision?: number;
+  association_generation?: number;
   project?: TeambitionCandidateProject | null;
   project_ids?: string[];
 }

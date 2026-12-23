@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Alert, Button, Form, Input } from 'tea-component';
-import { ArrowRightLeft, Check, ExternalLink, FileSearch, Link2, RefreshCw, Unlink, X } from 'lucide-react';
+import { ArrowRightLeft, Check, ExternalLink, FileSearch, Link2, RefreshCw, RotateCcw, Unlink, X } from 'lucide-react';
 import {
   teambitionActivationApi,
   teambitionAdminApi,
@@ -16,6 +16,8 @@ import TeambitionActivationDialog from './TeambitionActivationDialog';
 import TeambitionChangeImpactDialog from './TeambitionChangeImpactDialog';
 import TeambitionProjectChangeDialog from './TeambitionProjectChangeDialog';
 import TeambitionManagementMigrationDialog from './TeambitionManagementMigrationDialog';
+import TeambitionManagementRollbackDialog from './TeambitionManagementRollbackDialog';
+import { teambitionManagementRollbackApi } from './teambition-management-rollback-api';
 import type { TeambitionChangeTargetPreview } from './teambition-change-impact-api';
 import TeambitionStatusDefaults from './TeambitionStatusDefaults';
 import TeambitionStatusMapping from './TeambitionStatusMapping';
@@ -139,6 +141,8 @@ export default function TeambitionTaskSourceSection({ teamId }: { teamId: string
   const [changeImpactOpen, setChangeImpactOpen] = useState(false);
   const [changeTargetOpen, setChangeTargetOpen] = useState(false);
   const [migrationOpen, setMigrationOpen] = useState(false);
+  const [rollbackOpen, setRollbackOpen] = useState(false);
+  const [rollbackEligible, setRollbackEligible] = useState(false);
   const [changeScope, setChangeScope] = useState<{
     teamId: string;
     revision: number;
@@ -210,6 +214,21 @@ export default function TeambitionTaskSourceSection({ teamId }: { teamId: string
       setChangeTargetOpen(true);
     }
   }, [changeScope, status, teamId]);
+
+  useEffect(() => {
+    setRollbackEligible(false);
+    setRollbackOpen(false);
+    if (!status || status.management_source !== 'page' || !status.can_manage || !status.oauth_available) return;
+    const controller = new AbortController();
+    void teambitionManagementRollbackApi.preview(teamId, controller.signal)
+      .then(() => {
+        if (!controller.signal.aborted) setRollbackEligible(true);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setRollbackEligible(false);
+      });
+    return () => controller.abort();
+  }, [status, teamId]);
 
   function replaceCandidate(candidate: TeambitionCandidate) {
     setStatus((current) => (current ? { ...current, candidate } : current));
@@ -417,6 +436,7 @@ export default function TeambitionTaskSourceSection({ teamId }: { teamId: string
             setChangeImpactOpen(false);
             setChangeTargetOpen(false);
             setMigrationOpen(false);
+            setRollbackOpen(false);
             setChangeScope(null);
             clearChangeCandidate();
             setDisconnectScope(null);
@@ -463,6 +483,19 @@ export default function TeambitionTaskSourceSection({ teamId }: { teamId: string
                     }}
                   >
                     <ArrowRightLeft size={14} /> {zh ? '迁移到页面管理' : 'Migrate to page management'}
+                  </Button>
+                )}
+                {rollbackEligible && status.management_source === 'page' && status.can_manage && (
+                  <Button
+                    type="text"
+                    className="_memory-task-source-migration-link"
+                    disabled={busy || status.configuration_revision === undefined}
+                    onClick={() => {
+                      setActivationNotice('');
+                      setRollbackOpen(true);
+                    }}
+                  >
+                    <RotateCcw size={14} /> {zh ? '恢复部署管理' : 'Restore deployment management'}
                   </Button>
                 )}
               </dd>
@@ -697,6 +730,26 @@ export default function TeambitionTaskSourceSection({ teamId }: { teamId: string
               zh
                 ? `已迁移到页面管理，仅保留 ${result.default_project_id}，配置版本 ${result.configuration_revision}，请求编号 ${result.audit.request_id}。${result.status_mapping.state === 'published' ? '已采用现有共享映射。' : '原部署映射已保留为草稿，尚未生效，可在共享状态映射中核对并发布。'}移除项目的旧会话须重新选择任务或暂不绑定。`
                 : `Migrated to page management with only ${result.default_project_id} at revision ${result.configuration_revision}. Request ${result.audit.request_id}. ${result.status_mapping.state === 'published' ? 'The existing shared mapping is active.' : 'The deployment mapping is retained as an inactive draft. Review and publish it in Shared status mapping.'} Old sessions for removed projects require a current task selection or no task before continuing.`,
+            );
+            refreshStatusDefaults();
+            await loadStatus();
+          }}
+        />
+      )}
+      {rollbackOpen && rollbackEligible && status?.management_source === 'page' && status.can_manage && (
+        <TeambitionManagementRollbackDialog
+          teamId={teamId}
+          onClose={() => setRollbackOpen(false)}
+          onResultUnknown={async () => {
+            setRollbackOpen(false);
+            await loadStatus();
+          }}
+          onSucceeded={async (result) => {
+            setRollbackOpen(false);
+            setActivationNotice(
+              zh
+                ? `已恢复部署管理，${result.default_project_id ? `默认项目 ${result.default_project_id}` : `部署项目 ${result.project_ids.join('、')}`}，配置版本 ${result.configuration_revision}，请求编号 ${result.audit.request_id}。已清除的个人授权不会恢复，请按本人权限重新授权；旧会话仅供追溯，继续工作前请重新选择任务或暂不绑定。`
+                : `Deployment management is active with ${result.default_project_id ? `default project ${result.default_project_id}` : `projects ${result.project_ids.join(', ')}`} at revision ${result.configuration_revision}. Request ${result.audit.request_id}. Cleared personal authorizations were not restored. Authorize again with your own permissions. Old sessions remain historical context; select a current task or no task before continuing.`,
             );
             refreshStatusDefaults();
             await loadStatus();
