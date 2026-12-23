@@ -25,6 +25,7 @@ interface StartMessage {
 interface ClaimMessage {
   type: 'claim';
   requestId: string;
+  expectedRevision?: number;
 }
 
 interface CompleteMessage {
@@ -52,6 +53,7 @@ interface UpdateMessage {
   type: 'update';
   requestId: string;
   stage: 'in_progress';
+  expectedRevision?: number;
   pauseBeforeWrite?: boolean;
 }
 
@@ -192,7 +194,7 @@ async function handle(message: WorkerMessage): Promise<void> {
       operation: 'claim',
       agent_id: agentId,
       task_id: taskId,
-      expected_revision: 0,
+      expected_revision: message.expectedRevision ?? 0,
       request_id: message.requestId,
     });
     process.send?.({
@@ -291,7 +293,7 @@ async function handle(message: WorkerMessage): Promise<void> {
       agent_id: agentId,
       task_id: taskId,
       issue: { stage: message.stage },
-      expected_revision: 0,
+      expected_revision: message.expectedRevision ?? 0,
       teambition: { updated: DEFAULT_UPDATED },
       request_id: message.requestId,
     });
