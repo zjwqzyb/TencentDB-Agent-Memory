@@ -11,6 +11,7 @@ import {
   FileTeambitionCollaborationStore,
   TeambitionClaimLockError,
   teambitionClaimScopeKey,
+  teambitionOperationKey,
 } from './collaboration-store.js';
 import { commentAttachmentUrl } from './attachment-download.js';
 import {
@@ -71,6 +72,18 @@ import {
   type TeambitionWriteServiceFactory,
 } from './contracts.js';
 import type { TeambitionIssueListFilter, TeambitionIssueRequest } from './issue-request.js';
+import {
+  changeConfirmationToken,
+  type TeambitionChangeImpactConfirmationView,
+  type TeambitionChangeImpactPreview,
+  type TeambitionChangePendingOperationView,
+  type TeambitionChangeTaskView,
+} from './change-impact.js';
+import {
+  FileTeambitionChangeConfirmationStore,
+  confirmationRecordKey,
+  confirmationView,
+} from './change-confirmation-store.js';
 
 const TASK_ID = /^task-tb-[0-9a-f]{32}$/;
 const CLAIMABLE_STAGES = new Set<TeambitionIssueStage>(['backlog', 'todo']);
@@ -159,6 +172,7 @@ const TRANSPORT_FAILURE = new Set([
   'TB_MCP_UPSTREAM_ERROR',
   'TB_MCP_INVALID_RESPONSE',
 ]);
+const SAFE_ERROR_CODE = /^[A-Z0-9_]{1,64}$/;
 
 function commentAttachmentViews(
   comment: TeambitionCommentView,
@@ -193,6 +207,10 @@ interface ReadinessResult {
     stage: TeambitionIssueStage | null;
   }>;
 }
+
+type TeambitionOperationRecord = TeambitionOperationReceipt & {
+  projectId?: string;
+};
 
 export interface PanelTeambitionCollaborationDependencies {
   config: PanelTeambitionConfig;
@@ -234,6 +252,7 @@ export class PanelTeambitionCollaborationService {
   private readonly writeFactory: TeambitionWriteServiceFactory;
   private readonly store: FileTeambitionCollaborationStore;
   private readonly locks = new Map<string, Promise<void>>();
+  private changeConfirmationStore: FileTeambitionChangeConfirmationStore | undefined;
 
   constructor(dependencies: PanelTeambitionCollaborationDependencies) {
     this.config = dependencies.config;
@@ -439,6 +458,382 @@ export class PanelTeambitionCollaborationService {
       ...view,
       trace_source: 'local',
       teambition_enabled: this.config.enabled,
+    };
+  }
+
+  /**
+   * Read-only preview of what leaving one configured project would affect.
+   * It never changes the effective team source. The caller's own pending
+   * receipts are reconciled with their original request ids; other members'
+   * receipts stay unknown because their personal grants cannot be borrowed.
+   */
+  async changeImpactPreview(
+    caller: TeambitionCaller,
+    input: { projectId?: string } = {},
+  ): Promise<TeambitionChangeImpactPreview> {
+    const access = await this.requireChangeManager(caller);
+    return this.buildChangeImpactPreview(access, input.projectId);
+  }
+
+  /** Records an explicit acknowledgement of still-unknown writes, without applying them. */
+  async confirmChangeImpact(
+    caller: TeambitionCaller,
+    input: {
+      confirmationId: string;
+      projectId?: string;
+      reason?: string;
+      requestId: string;
+    },
+  ): Promise<TeambitionChangeImpactConfirmationView> {
+    const access = await this.requireChangeManager(caller);
+    const current = await this.buildChangeImpactPreview(access, input.projectId);
+    if (input.confirmationId !== current.confirmation.id) {
+      throw new PanelTeambitionError('TB_CHANGE_STATE_CHANGED', 409, 'request_failed', {
+        current_state_digest: current.confirmation.state_digest,
+      });
+    }
+    if (current.claims.blocking) {
+      throw new PanelTeambitionError('TB_CHANGE_CLAIMS_ACTIVE', 409, 'request_failed', {
+        claimed: current.claims.items,
+      });
+    }
+    const reason = input.reason?.trim() ?? null;
+    if (current.pending_operations.total > 0 && (!reason || reason.length > 500)) {
+      throw new PanelTeambitionError('TB_CHANGE_REASON_REQUIRED', 400);
+    }
+    const record = {
+      key: confirmationRecordKey({
+        instanceId: access.caller.instanceId,
+        teamId: access.caller.teamId,
+        userId: access.memhubUserId,
+        requestId: input.requestId,
+      }),
+      confirmationId: current.confirmation.id,
+      requestId: input.requestId,
+      instanceId: access.caller.instanceId,
+      teamId: access.caller.teamId,
+      userId: access.memhubUserId,
+      projectId: current.project.id,
+      reason,
+      stateDigest: current.confirmation.state_digest,
+      claimDigest: current.confirmation.claim_digest,
+      pendingDigest: current.confirmation.pending_digest,
+      pendingOperations: current.pending_operations.items.map((item) => ({
+        request_id: item.request_id,
+        operation: item.operation,
+        task_id: item.task_id,
+        state: item.state === 'applied' || item.state === 'failed' ? 'indeterminate' : item.state,
+      })),
+      createdAt: new Date(this.now()).toISOString(),
+    };
+    try {
+      const saved = await this.changeConfirmations.save(record);
+      return confirmationView(saved);
+    } catch (error) {
+      if (error instanceof PanelTeambitionError) throw error;
+      throw new PanelTeambitionError('TB_CHANGE_CONFIRMATION_STORE_INVALID', 500);
+    }
+  }
+
+  async changeConfirmationRecords(
+    caller: TeambitionCaller,
+    input: { confirmationId?: string; requestId?: string },
+  ): Promise<{ items: TeambitionChangeImpactConfirmationView[] }> {
+    await this.requireChangeManager(caller);
+    try {
+      const records = input.confirmationId
+        ? [this.changeConfirmations.getByConfirmationId(input.confirmationId)]
+        : input.requestId
+          ? [this.changeConfirmations.get(input.requestId)]
+          : this.changeConfirmations.list(caller.instanceId, caller.teamId);
+      return {
+        items: records
+          .filter((record): record is NonNullable<typeof record> =>
+            !!record && record.instanceId === caller.instanceId && record.teamId === caller.teamId,
+          )
+          .map(confirmationView),
+      };
+    } catch {
+      throw new PanelTeambitionError('TB_CHANGE_CONFIRMATION_STORE_INVALID', 500);
+    }
+  }
+
+  private get changeConfirmations(): FileTeambitionChangeConfirmationStore {
+    try {
+      this.changeConfirmationStore ??= new FileTeambitionChangeConfirmationStore(
+        `${this.config.collaborationStorePath.replace(/\.json$/, '')}.change-confirmations.json`,
+      );
+      return this.changeConfirmationStore;
+    } catch {
+      throw new PanelTeambitionError('TB_CHANGE_CONFIRMATION_STORE_INVALID', 500);
+    }
+  }
+
+  private async requireChangeManager(
+    caller: TeambitionCaller,
+  ): Promise<TeambitionAuthorizedAccess> {
+    const access = await this.access(caller);
+    const management = await access.teamManagement();
+    if (!management.canManage) {
+      throw new PanelTeambitionError('TB_MANAGEMENT_FORBIDDEN', 403);
+    }
+    return access;
+  }
+
+  private async buildChangeImpactPreview(
+    access: TeambitionAuthorizedAccess,
+    requestedProjectId?: string,
+  ): Promise<TeambitionChangeImpactPreview> {
+    const allowedProjectIds = [...new Set(access.scope.projectIds)];
+    if (requestedProjectId && !allowedProjectIds.includes(requestedProjectId)) {
+      throw new PanelTeambitionError('TB_CHANGE_PROJECT_OUT_OF_SCOPE', 403, 'request_failed', {
+        allowed_project_ids: allowedProjectIds,
+      });
+    }
+    if (!requestedProjectId && allowedProjectIds.length > 1) {
+      throw new PanelTeambitionError('TB_CHANGE_PROJECT_AMBIGUOUS', 409, 'request_failed', {
+        allowed_project_ids: allowedProjectIds,
+      });
+    }
+    const projectId = requestedProjectId ?? allowedProjectIds[0];
+    if (!projectId) throw new PanelTeambitionError('TB_NOT_CONFIGURED', 503);
+
+    let records: TeambitionBindingRecord[];
+    let operationReceipts;
+    try {
+      records = this.bindingStore
+        .list()
+        .filter((record) =>
+          record.instanceId === access.caller.instanceId &&
+          record.teamId === access.caller.teamId &&
+          record.projectId === projectId,
+        )
+        .sort((left, right) => left.externalId.localeCompare(right.externalId));
+      this.store.refresh();
+      operationReceipts = this.store
+        .listOperationsForTeam(access.caller.instanceId, access.caller.teamId)
+        .filter((receipt) => receipt.state === 'pending' || receipt.state === 'indeterminate')
+        .filter((receipt) => {
+          const explicitProjectId = (receipt as TeambitionOperationRecord).projectId;
+          if (explicitProjectId !== undefined) return explicitProjectId === projectId;
+          if (!receipt.taskId) return true;
+          const binding = this.bindingStore.get(receipt.taskId);
+          return binding ? binding.projectId === projectId : true;
+        });
+    } catch {
+      throw new PanelTeambitionError('TB_COLLABORATION_STORE_INVALID', 500);
+    }
+
+    const operationViews: TeambitionChangePendingOperationView[] = [];
+    for (const receipt of operationReceipts) {
+      const view = await this.reconcileChangeOperation(access, receipt);
+      operationViews.push(view);
+    }
+    const pendingOperations = operationViews.filter(
+      (operation) => operation.state === 'pending' || operation.state === 'indeterminate',
+    );
+    const reconciledOperations = operationViews.filter(
+      (operation) => operation.state === 'applied' || operation.state === 'failed',
+    );
+    const operationsByTask = new Map<string, TeambitionChangePendingOperationView[]>();
+    for (const operation of pendingOperations) {
+      if (!operation.task_id) continue;
+      const list = operationsByTask.get(operation.task_id) ?? [];
+      list.push(operation);
+      operationsByTask.set(operation.task_id, list);
+    }
+
+    const taskViews: TeambitionChangeTaskView[] = records.map((record) => {
+      const allClaims = this.effectiveClaims(record);
+      const ownActiveClaims = allClaims.filter(
+        (claim) => claim.teamId === record.teamId && claim.state === 'claimed',
+      );
+      const otherActiveClaims = allClaims.filter(
+        (claim) => claim.teamId !== record.teamId && claim.state === 'claimed',
+      );
+      return {
+        task_id: record.taskId,
+        external_id: record.externalId,
+        project_id: record.projectId,
+        legacy_task_ids: [...(record.legacyTaskIds ?? [])],
+        links: record.links.map((link) => ({
+          user_id: link.userId,
+          agent_id: link.agentId,
+          bound_at: link.boundAt,
+        })),
+        sessions: this.store.listSessionsForTask(record.taskId, record.teamId).map((session) => ({
+          user_id: session.userId,
+          agent_id: session.agentId,
+          session_id: session.sessionId,
+          bound_at: session.boundAt,
+          last_seen_at: session.lastSeenAt,
+        })),
+        claims: ownActiveClaims.map((claim) => ({
+          task_id: record.taskId,
+          external_id: record.externalId,
+          agent_id: claim.agentId,
+          user_id: claim.userId,
+          state: 'claimed' as const,
+          claimed_at: claim.claimedAt,
+          updated_at: claim.updatedAt,
+        })),
+        other_team_active_claims: otherActiveClaims.length,
+        pending_operations: operationsByTask.get(record.taskId) ?? [],
+      };
+    });
+
+    const claimItems = taskViews.flatMap((task) => task.claims);
+    const otherTeamActiveCount = taskViews.reduce(
+      (total, task) => total + task.other_team_active_claims,
+      0,
+    );
+    const issuedAt = new Date(this.now()).toISOString();
+    const claimDigest = sha256(JSON.stringify([
+      access.caller.instanceId,
+      access.caller.teamId,
+      projectId,
+      claimItems,
+      otherTeamActiveCount,
+    ]));
+    const pendingDigest = sha256(JSON.stringify([
+      access.caller.instanceId,
+      access.caller.teamId,
+      projectId,
+      pendingOperations.map((item) => ({
+        request_id: item.request_id,
+        state: item.state,
+        updated_at: item.updated_at,
+      })),
+    ]));
+    const stateDigest = sha256(JSON.stringify([
+      access.caller.instanceId,
+      access.caller.teamId,
+      projectId,
+      taskViews.map((task) => ({
+        task_id: task.task_id,
+        links: task.links,
+        sessions: task.sessions,
+        claims: task.claims,
+        other_team_active_claims: task.other_team_active_claims,
+        work_item_revision: this.store.getWorkItem(task.task_id)?.revision ?? null,
+      })),
+      pendingOperations,
+    ]));
+    if (!this.config.secret) throw new PanelTeambitionError('TB_OAUTH_DISABLED', 503);
+    const confirmationId = changeConfirmationToken({
+      instanceId: access.caller.instanceId,
+      teamId: access.caller.teamId,
+      projectId,
+      stateDigest,
+      claimDigest,
+      pendingDigest,
+      secret: this.config.secret,
+    });
+    return {
+      project: {
+        id: projectId,
+        organization_id: access.scope.organizationId,
+      },
+      allowed_project_ids: allowedProjectIds,
+      tasks: {
+        total: taskViews.length,
+        items: taskViews,
+      },
+      claims: {
+        blocking: claimItems.length > 0,
+        items: claimItems,
+        other_team_active_count: otherTeamActiveCount,
+      },
+      pending_operations: {
+        total: pendingOperations.length,
+        items: pendingOperations,
+      },
+      reconciled_operations: {
+        total: reconciledOperations.length,
+        items: reconciledOperations,
+      },
+      confirmation: {
+        id: confirmationId,
+        project_id: projectId,
+        required: pendingOperations.length > 0,
+        allowed: claimItems.length === 0,
+        reason_required: pendingOperations.length > 0,
+        state_digest: stateDigest,
+        claim_digest: claimDigest,
+        pending_digest: pendingDigest,
+        issued_at: issuedAt,
+      },
+      untrusted_content: true,
+    };
+  }
+
+  private async reconcileChangeOperation(
+    access: TeambitionAuthorizedAccess,
+    receipt: TeambitionOperationReceipt,
+  ): Promise<TeambitionChangePendingOperationView> {
+    const current = this.store.getOperation(receipt.key);
+    if (!current) {
+      return this.changeOperationView(receipt, {
+        state: 'not_attempted',
+        reason: 'receipt_missing',
+      });
+    }
+    if (current.userId !== access.memhubUserId) {
+      return this.changeOperationView(current, {
+        state: 'not_attempted',
+        reason: 'owner_authorization_required',
+      });
+    }
+    if (!current.taskId) {
+      return this.changeOperationView(current, {
+        state: 'not_attempted',
+        reason: 'target_missing',
+      });
+    }
+    try {
+      await access.assertAgentOwned(current.agentId);
+    } catch {
+      return this.changeOperationView(current, {
+        state: 'not_attempted',
+        reason: 'agent_not_authorized',
+      });
+    }
+    let failureCode: string | null = null;
+    try {
+      await this.reconcile(access, {
+        operation: current.operation,
+        agentId: current.agentId,
+        taskId: current.taskId,
+        requestId: current.requestId,
+      }, current);
+    } catch (error) {
+      failureCode = error instanceof PanelTeambitionError && SAFE_ERROR_CODE.test(error.code)
+        ? error.code
+        : 'reconciliation_failed';
+    }
+    const after = this.store.getOperation(current.key) ?? current;
+    const resolved = after.state === 'applied' || after.state === 'failed';
+    return this.changeOperationView(after, {
+      state: resolved ? 'verified' : 'unknown',
+      reason: resolved
+        ? after.state === 'failed' ? 'definite_failure' : undefined
+        : failureCode ?? (after.state === 'pending' ? 'still_pending' : 'still_indeterminate'),
+    });
+  }
+
+  private changeOperationView(
+    receipt: TeambitionOperationReceipt,
+    reconciliation: TeambitionChangePendingOperationView['reconciliation'],
+  ): TeambitionChangePendingOperationView {
+    return {
+      request_id: receipt.requestId,
+      operation: receipt.operation,
+      task_id: receipt.taskId ?? null,
+      agent_id: receipt.agentId,
+      user_id: receipt.userId,
+      state: receipt.state,
+      updated_at: receipt.updatedAt,
+      reconciliation,
     };
   }
 
@@ -2032,17 +2427,13 @@ export class PanelTeambitionCollaborationService {
   ): Promise<TeambitionIssueView> {
     let upstreamWriteStarted = false;
     const requestId = request.requestId!;
-    const key = createHash('sha256')
-      .update(
-        JSON.stringify([
-          access.caller.instanceId,
-          access.caller.teamId,
-          access.memhubUserId,
-          request.agentId,
-          requestId,
-        ]),
-      )
-      .digest('hex');
+    const key = teambitionOperationKey({
+      instanceId: access.caller.instanceId,
+      teamId: access.caller.teamId,
+      userId: access.memhubUserId,
+      agentId: request.agentId,
+      requestId,
+    });
     const digest = this.digest(request);
     const existing = this.store.getOperation(key);
     if (existing) {
@@ -2099,7 +2490,7 @@ export class PanelTeambitionCollaborationService {
       this.targetBindingRecord(access, request),
     );
     const now = new Date(this.now()).toISOString();
-    const receipt: TeambitionOperationReceipt = {
+    const receipt: TeambitionOperationRecord = {
       key,
       requestId,
       operation: request.operation,
@@ -2113,6 +2504,7 @@ export class PanelTeambitionCollaborationService {
       createdAt: now,
       updatedAt: now,
       startedAt: now,
+      ...(request.projectId ? { projectId: request.projectId } : {}),
     };
     await this.store.saveOperation(receipt);
     try {
