@@ -93,6 +93,26 @@ export interface TeambitionChangeConfirmation {
   confirmed_at: string;
 }
 
+export interface TeambitionChangeSessionHandoff {
+  required: true;
+  selection_required: true;
+  historical_context_available: true;
+  write_binding_policy: 'current_generation_only' | 'rebind_required';
+}
+
+export interface TeambitionDisconnectResult {
+  configuration_revision: number;
+  previous_revision: number;
+  management_source: 'page';
+  task_source: 'native';
+  project: { id: string; organization_id: string };
+  association_generation: number;
+  invalidated_association_generation: number;
+  grants_removed: number;
+  session_handoff: TeambitionChangeSessionHandoff;
+  audit: { request_id: string; result: 'applied' };
+}
+
 const API_BASE = '/api/v1/teambition/admin/change';
 const HEX_DIGEST = /^[0-9a-f]{64}$/;
 
@@ -106,7 +126,7 @@ function identityHeaders(requestId?: string): Record<string, string> {
 }
 
 async function post<T>(
-  action: 'preview' | 'confirm',
+  action: 'preview' | 'confirm' | 'disconnect',
   teamId: string,
   body: Record<string, unknown>,
   signal?: AbortSignal,
@@ -148,6 +168,12 @@ function countValue(value: unknown, label: string): number {
     throw new Error(`Invalid Teambition change response field: ${label}`);
   }
   return value;
+}
+
+function generationValue(value: unknown, label: string): number {
+  const generation = countValue(value, label);
+  if (generation < 1) throw new Error(`Invalid Teambition change response field: ${label}`);
+  return generation;
 }
 
 function objectArray(value: unknown, label: string): Record<string, unknown>[] {
@@ -445,4 +471,90 @@ export const teambitionChangeImpactApi = {
         confirmationId: input.confirmationId,
       },
     ),
+
+  disconnect: async (
+    teamId: string,
+    input: {
+      projectId: string;
+      confirmationId: string;
+      expectedRevision: number;
+      reason?: string;
+      requestId: string;
+    },
+    signal?: AbortSignal,
+  ): Promise<TeambitionDisconnectResult> => {
+    const result = objectValue(
+      await post<unknown>(
+        'disconnect',
+        teamId,
+        {
+          project_id: input.projectId,
+          confirmation_id: input.confirmationId,
+          expected_revision: input.expectedRevision,
+          ...(input.reason === undefined ? {} : { reason: input.reason }),
+        },
+        signal,
+        input.requestId,
+      ),
+      'disconnect',
+    );
+    const project = objectValue(result.project, 'disconnect.project');
+    const handoff = objectValue(result.session_handoff, 'disconnect.session_handoff');
+    const audit = objectValue(result.audit, 'disconnect.audit');
+    if (
+      stringValue(project.id, 'disconnect.project.id') !== input.projectId ||
+      result.management_source !== 'page' ||
+      result.task_source !== 'native' ||
+      handoff.required !== true ||
+      handoff.selection_required !== true ||
+      handoff.historical_context_available !== true ||
+      handoff.write_binding_policy !== 'rebind_required' ||
+      stringValue(audit.result, 'disconnect.audit.result') !== 'applied'
+    ) {
+      throw new Error('Invalid Teambition disconnect result');
+    }
+    const configurationRevision = countValue(
+      result.configuration_revision,
+      'disconnect.configuration_revision',
+    );
+    const previousRevision = countValue(
+      result.previous_revision,
+      'disconnect.previous_revision',
+    );
+    if (previousRevision !== input.expectedRevision || configurationRevision <= previousRevision) {
+      throw new Error('Teambition disconnect revision does not match the confirmed source');
+    }
+    return {
+      configuration_revision: configurationRevision,
+      previous_revision: previousRevision,
+      management_source: 'page',
+      task_source: 'native',
+      project: {
+        id: input.projectId,
+        organization_id: stringValue(
+          project.organization_id,
+          'disconnect.project.organization_id',
+        ),
+      },
+      association_generation: generationValue(
+        result.association_generation,
+        'disconnect.association_generation',
+      ),
+      invalidated_association_generation: generationValue(
+        result.invalidated_association_generation,
+        'disconnect.invalidated_association_generation',
+      ),
+      grants_removed: countValue(result.grants_removed, 'disconnect.grants_removed'),
+      session_handoff: {
+        required: true,
+        selection_required: true,
+        historical_context_available: true,
+        write_binding_policy: 'rebind_required',
+      },
+      audit: {
+        request_id: stringValue(audit.request_id, 'disconnect.audit.request_id'),
+        result: 'applied',
+      },
+    };
+  },
 };

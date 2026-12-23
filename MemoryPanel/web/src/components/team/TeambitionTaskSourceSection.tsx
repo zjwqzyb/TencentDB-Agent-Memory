@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Alert, Button, Form, Input } from 'tea-component';
-import { Check, ExternalLink, FileSearch, Link2, RefreshCw, X } from 'lucide-react';
+import { Check, ExternalLink, FileSearch, Link2, RefreshCw, Unlink, X } from 'lucide-react';
 import {
   teambitionActivationApi,
   teambitionAdminApi,
@@ -114,6 +114,10 @@ export default function TeambitionTaskSourceSection({ teamId }: { teamId: string
   const [activationError, setActivationError] = useState('');
   const [activationNotice, setActivationNotice] = useState('');
   const [changeImpactOpen, setChangeImpactOpen] = useState(false);
+  const [disconnectScope, setDisconnectScope] = useState<{
+    teamId: string;
+    revision: number;
+  } | null>(null);
   const [statusDefaultsRevision, setStatusDefaultsRevision] = useState(0);
   const requestSequence = useRef(0);
   const activeRequest = useRef<AbortController | null>(null);
@@ -368,6 +372,7 @@ export default function TeambitionTaskSourceSection({ teamId }: { teamId: string
             setActivationError('');
             setActivationNotice('');
             setChangeImpactOpen(false);
+            setDisconnectScope(null);
             void loadStatus();
           }}
           title={t('team.taskSource.refresh')}
@@ -403,11 +408,36 @@ export default function TeambitionTaskSourceSection({ teamId }: { teamId: string
           </dl>
 
           {status.configured && status.can_manage && (
-            <div className="_memory-task-source-change-action">
-              <Button disabled={busy} onClick={() => setChangeImpactOpen(true)}>
-                <FileSearch size={16} /> {zh ? '预览变更影响' : 'Preview change impact'}
-              </Button>
-            </div>
+            <>
+              <div className="_memory-task-source-change-action">
+                <Button disabled={busy} onClick={() => setChangeImpactOpen(true)}>
+                  <FileSearch size={16} /> {zh ? '预览变更影响' : 'Preview change impact'}
+                </Button>
+                {status.management_source === 'page' && (
+                  <Button
+                    disabled={busy || status.configuration_revision === undefined}
+                    onClick={() => {
+                      setActivationNotice('');
+                      if (status.configuration_revision !== undefined) {
+                        setDisconnectScope({
+                          teamId,
+                          revision: status.configuration_revision,
+                        });
+                      }
+                    }}
+                  >
+                    <Unlink size={16} /> {zh ? '解除团队关联' : 'Disconnect team association'}
+                  </Button>
+                )}
+              </div>
+              {status.management_source === 'page' && (
+                <p className="_memory-task-source-change-note">
+                  {zh
+                    ? '解除团队关联会改变全体成员的任务来源并清理本团队授权。个人断开只撤销本人授权，可在工作台操作，不改变团队关联。'
+                    : 'Team disconnect changes the task source for every member and removes this team’s grants. A personal disconnect only revokes your own authorization in the workbench and leaves the team association unchanged.'}
+                </p>
+              )}
+            </>
           )}
 
           {!status.can_manage && (
@@ -572,6 +602,24 @@ export default function TeambitionTaskSourceSection({ teamId }: { teamId: string
       )}
       {changeImpactOpen && (
         <TeambitionChangeImpactDialog teamId={teamId} onClose={() => setChangeImpactOpen(false)} />
+      )}
+      {disconnectScope?.teamId === teamId && (
+        <TeambitionChangeImpactDialog
+          teamId={teamId}
+          onClose={() => setDisconnectScope(null)}
+          disconnect={{
+            expectedRevision: disconnectScope.revision,
+            onSucceeded: async (result) => {
+              setActivationNotice(
+                zh
+                  ? `已解除 ${result.project.id}，恢复 Memhub 原生任务；清理本团队授权 ${result.grants_removed} 份，请求编号 ${result.audit.request_id}。继续工作前请重新选择任务或暂不绑定。`
+                  : `Disconnected ${result.project.id} and restored Memhub native tasks. Removed ${result.grants_removed} team grant(s). Request ${result.audit.request_id}. Select a current task or no task before continuing.`,
+              );
+              await loadStatus();
+            },
+            onResultUnknown: loadStatus,
+          }}
+        />
       )}
     </section>
   );

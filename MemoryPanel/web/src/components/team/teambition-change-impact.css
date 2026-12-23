@@ -1,7 +1,16 @@
 ._memory-task-source-change-action {
   display: flex;
   justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
   padding-top: 2px;
+}
+
+._memory-task-source-change-note {
+  margin: -8px 0 0;
+  color: var(--tea-color-text-secondary);
+  font-size: 12px;
+  line-height: 18px;
 }
 
 .tea-dialog.tb-change-impact-modal::before {
@@ -336,6 +345,27 @@
   border-top: 1px solid var(--tea-color-border-secondary-default);
 }
 
+.tb-change-impact-final-action {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 16px;
+  padding-top: 16px;
+  border-top: 1px solid var(--tea-color-border-secondary-default);
+}
+
+.tb-change-impact-final-action > dl {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px 24px;
+  margin: 0;
+}
+
+.tb-change-impact-final-action dd,
+.tb-change-impact-final-action code {
+  overflow-wrap: anywhere;
+}
+
 .tb-change-impact-footer-note {
   flex: 1 1 240px;
   margin-right: auto;
@@ -349,6 +379,17 @@
 }
 
 @media (max-width: 760px) {
+  ._memory-task-source-change-action {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  ._memory-task-source-change-action > button {
+    width: 100%;
+    justify-content: center;
+    white-space: normal;
+  }
+
   .tb-change-impact-project > dl,
   .tb-change-impact-summary,
   .tb-change-impact-confirmation > dl,
@@ -364,6 +405,10 @@
   .tb-change-impact-project-picker > button {
     width: 100%;
     justify-content: center;
+  }
+
+  .tb-change-impact-final-action > dl {
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .tb-change-impact-modal .tea-dialog__btnwrap {

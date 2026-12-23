@@ -31,7 +31,7 @@ async (page) => {
   const taskId = `task-tb-${'1'.repeat(32)}`;
   const historicalTaskId = `task-tb-${'2'.repeat(32)}`;
   const confirmationId = 'a'.repeat(64);
-  const state = { preview: 'unknown', confirm: 'success' };
+  const state = { preview: 'unknown', confirm: 'success', disconnect: 'success', disconnected: {} };
   const pendingOperation = {
     request_id: 'req-original-comment-unknown',
     operation: 'comment',
@@ -213,6 +213,19 @@ async (page) => {
     if (path.endsWith('/agent-overview/bootstrap')) return fulfill(route, { counts: {} });
     if (path.endsWith('/teambition/admin/status')) {
       const projectId = projectForTeam(body.team_id);
+      if (state.disconnected[body.team_id]) {
+        return fulfill(route, {
+          configured: false,
+          connected: false,
+          oauth_available: true,
+          can_manage: true,
+          management_source: 'none',
+          default_project_id: null,
+          configuration_revision: 4,
+          candidate: null,
+          project: null,
+        });
+      }
       return fulfill(route, {
         configured: true,
         connected: true,
@@ -272,6 +285,32 @@ async (page) => {
         })),
         task_source_unchanged: true,
         confirmed_at: '2026-12-22T05:46:00.000Z',
+      });
+    }
+    if (path.endsWith('/teambition/admin/change/disconnect')) {
+      const requestId = request.headers()['x-request-id'];
+      requests.push({ path, body, requestId });
+      if (state.disconnect === 'unknown') {
+        await route.abort('failed');
+        return;
+      }
+      state.disconnected[body.team_id] = true;
+      return fulfill(route, {
+        configuration_revision: body.expected_revision + 1,
+        previous_revision: body.expected_revision,
+        management_source: 'page',
+        task_source: 'native',
+        project: { id: body.project_id, organization_id: 'org-t09' },
+        association_generation: 5,
+        invalidated_association_generation: 4,
+        grants_removed: 2,
+        session_handoff: {
+          required: true,
+          selection_required: true,
+          historical_context_available: true,
+          write_binding_policy: 'rebind_required',
+        },
+        audit: { request_id: requestId, result: 'applied' },
       });
     }
     return fulfill(route, { message: 'UNEXPECTED_ISOLATED_REQUEST', data: { path, body } }, 404);
@@ -406,11 +445,72 @@ async (page) => {
   check(requests.filter((item) => item.path.endsWith('/preview')).every((item) => item.body.team_id === 'team-t09-b'), 'team switch cannot leak the previous team id');
   await modal.getByRole('button', { name: '关闭', exact: true }).last().click();
 
+  state.disconnect = 'unknown';
+  requests.length = 0;
+  await page.getByRole('button', { name: '解除团队关联', exact: true }).click();
+  await modal.getByRole('heading', { name: '解除 Teambition 关联', exact: true }).waitFor();
+  await modal.getByRole('textbox', { name: '仍继续变更的原因（必填）', exact: true }).fill('保留未知原请求，仅记录后解除');
+  await modal.getByRole('checkbox').check();
+  await modal.getByRole('button', { name: '确认未知写入，不变更来源', exact: true }).click();
+  await modal.getByText('Memhub 原生任务', { exact: true }).last().waitFor();
+  check(await modal.getByText('Teambition · project-t09-b', { exact: true }).isVisible(), 'disconnect final confirmation names the original source');
+  const disconnectButton = modal.getByRole('button', { name: '确认解除并恢复原生', exact: true });
+  check(await disconnectButton.isDisabled(), 'disconnect requires a separate final acknowledgement');
+  await modal.getByRole('checkbox', { name: /这不是个人断开/ }).check();
+  const disconnectRequest = page.waitForRequest((request) => request.url().endsWith('/teambition/admin/change/disconnect'));
+  await disconnectButton.click();
+  await disconnectRequest;
+  await modal.locator('.tea-alert--error').last().waitFor();
+  const unknownError = await modal.locator('.tea-alert--error').last().textContent();
+  check(/提交结果未知，请求编号 .* 已保留，禁止重发/.test(unknownError), 'unknown submit error is explicit');
+  check(requests.filter((item) => item.path.endsWith('/disconnect')).length === 1, 'unknown disconnect outcome sends one submit');
+  check(await modal.getByRole('button', { name: '确认解除并恢复原生', exact: true }).count() === 0, 'unknown disconnect outcome removes the resubmit action');
+  check(await modal.getByText(/请求编号 .* 已保留/).isVisible(), 'unknown disconnect outcome retains its request id for reconciliation');
+  await modal.getByRole('button', { name: '关闭', exact: true }).last().click();
+
+  await page.locator('._memory-team-switcher-trigger').click();
+  await page.getByText('T09 isolated team A', { exact: true }).last().click();
+  await page.getByText('Teambition · project-t09-a', { exact: true }).waitFor();
+  check(await page.getByText(/个人断开只撤销本人授权/).isVisible(), 'team disconnect is distinguished from personal disconnect');
+  state.disconnect = 'success';
+  requests.length = 0;
+  await page.getByRole('button', { name: '解除团队关联', exact: true }).click();
+  await modal.getByRole('textbox', { name: '仍继续变更的原因（必填）', exact: true }).fill('完成影响核对后解除团队关联');
+  await modal.getByRole('checkbox').check();
+  await modal.getByRole('button', { name: '确认未知写入，不变更来源', exact: true }).click();
+  await modal.getByRole('checkbox', { name: /这不是个人断开/ }).waitFor();
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  await modal.locator('.tb-change-impact-final-action').scrollIntoViewIfNeeded();
+  await page.screenshot({ path: 'output/playwright/tb64/t11-disconnect-desktop.png', animations: 'disabled' });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await modal.locator('.tb-change-impact-final-action').scrollIntoViewIfNeeded();
+  const mobileContent = await modal.locator('.tb-change-impact-content').evaluate((element) => ({
+    client: element.clientWidth,
+    scroll: element.scrollWidth,
+  }));
+  check(mobileContent.client === mobileContent.scroll, '390px disconnect content wraps long identifiers without overflow');
+  check(await modal.getByRole('button', { name: '确认解除并恢复原生', exact: true }).isVisible(), '390px disconnect submit remains visible');
+  await page.screenshot({ path: 'output/playwright/tb64/t11-disconnect-mobile-390.png', animations: 'disabled' });
+  await modal.getByRole('checkbox', { name: /这不是个人断开/ }).check();
+  await modal.getByRole('button', { name: '确认解除并恢复原生', exact: true }).click();
+  await page.getByText(/已解除 project-t09-a，恢复 Memhub 原生任务/).waitFor();
+  const disconnectRequests = requests.filter((item) => item.path.endsWith('/disconnect'));
+  check(disconnectRequests.length === 1, 'successful disconnect sends one submit');
+  check(disconnectRequests[0].body.project_id === 'project-t09-a', 'disconnect preserves the project being left');
+  check(disconnectRequests[0].body.confirmation_id === confirmationId, 'disconnect uses the current T09 confirmation');
+  check(disconnectRequests[0].body.expected_revision === 3, 'disconnect uses the current configuration revision');
+  check(disconnectRequests[0].body.reason === '完成影响核对后解除团队关联', 'disconnect preserves the unknown-write reason');
+  check(Boolean(disconnectRequests[0].requestId), 'disconnect submits a stable request id');
+  check(await page.getByText('Memhub 原生任务', { exact: true }).first().isVisible(), 'page refreshes to the native task source immediately');
+  check(await page.getByRole('button', { name: '解除团队关联', exact: true }).count() === 0, 'disconnect action disappears after native routing resumes');
+
   return {
     checks,
     screenshots: [
       'output/playwright/tb64/t09-change-impact-desktop.png',
       'output/playwright/tb64/t09-change-impact-mobile-390.png',
+      'output/playwright/tb64/t11-disconnect-desktop.png',
+      'output/playwright/tb64/t11-disconnect-mobile-390.png',
     ],
     fixture: 'real React task-source page with isolated T09 public API contracts',
   };
