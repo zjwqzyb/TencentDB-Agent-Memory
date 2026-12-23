@@ -177,13 +177,13 @@
 }
 
 ._memory-task-source-default-resolution[data-state='team_default'] {
-  color: var(--tea-color-text-success-default);
+  color: #087443;
 }
 
 ._memory-task-source-default-resolution[data-state='inactive'],
 ._memory-task-source-default-resolution[data-state='ambiguous'],
 ._memory-task-source-default-resolution[data-state='unmapped'] {
-  color: var(--tea-color-text-warning-default);
+  color: #a43c0b;
 }
 
 ._memory-task-source-default-actions {
