@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
+import { readFileSync } from 'node:fs';
 import {
   API_PREFIX,
   DEFAULT_UPDATED,
@@ -280,6 +281,7 @@ describe('Teambition management rollback audit', () => {
       writeEnabled: true,
     });
     harnesses.push(h);
+    h.teamOwnerUserId = 'usr-b';
     const { baseUrl } = await h.startServer({ authorize: ['a', 'b'] });
     await migrateToPage(baseUrl);
 
@@ -306,15 +308,39 @@ describe('Teambition management rollback audit', () => {
       result: 'applied',
     });
 
+    const configurationPath = h.config.configurationStorePath;
+    const configurationBeforePrivilegeLoss = readFileSync(configurationPath, 'utf8');
+    const metaCallsBeforeDemotion = h.metaCalls.length;
     h.memberRoles.set('usr-a', 'member');
     const demoted = await postTeambition(baseUrl, 'admin/management-rollback', 'a', input);
     expect(demoted.response.status).toBe(403);
     expect(demoted.body.message).toBe('TB_MANAGEMENT_FORBIDDEN');
+    const demotionMetaCalls = h.metaCalls.slice(metaCallsBeforeDemotion);
+    expect(demotionMetaCalls.some((call) =>
+      call.action === 'team/get' && call.userKey === 'key-a'
+    )).toBe(true);
+    expect(demotionMetaCalls.some((call) =>
+      call.action === 'team-member/get' &&
+      call.userKey === 'key-a' &&
+      call.body.user_id === 'usr-a'
+    )).toBe(true);
+    expect(readFileSync(configurationPath, 'utf8')).toBe(configurationBeforePrivilegeLoss);
+    const failureAudits = readFileSync(`${configurationPath}.failures.jsonl`, 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    expect(failureAudits.at(-1)).toMatchObject({
+      requestId: input.request_id,
+      action: 'rollback_management',
+      errorCode: 'TB_MANAGEMENT_FORBIDDEN',
+    });
 
+    h.teamOwnerUserId = 'usr-a';
     h.memberRoles.set('usr-b', 'member');
     const member = await postTeambition(baseUrl, 'admin/management-rollback', 'b', input);
     expect(member.response.status).toBe(403);
     expect(member.body.message).toBe('TB_MANAGEMENT_FORBIDDEN');
+    expect(readFileSync(configurationPath, 'utf8')).toBe(configurationBeforePrivilegeLoss);
   });
 
   it('rejects commits after deployment scope changes or incomplete project confirmation', async () => {
