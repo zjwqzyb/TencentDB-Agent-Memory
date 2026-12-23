@@ -2165,7 +2165,10 @@ export class PanelTeambitionCollaborationService {
     if (!taskId) throw new PanelTeambitionError('TB_WRITE_INDETERMINATE', 409);
     const record = access.binding(taskId);
     if (!record) throw new PanelTeambitionError('TB_BINDING_NOT_FOUND', 404);
-    const link = this.linkFor(record, access, request.agentId, true);
+    const link =
+      request.operation === 'release'
+        ? this.linkFor(record, access, request.agentId, false)
+        : this.linkFor(record, access, request.agentId, true);
     const detail = await access.readTask(record.externalId);
     access.assertGrantUnchanged();
     let confirmed = true;
@@ -2174,7 +2177,13 @@ export class PanelTeambitionCollaborationService {
     } else if (request.operation === 'claim') {
       confirmed = this.activeClaim(record, request.agentId) !== null;
     } else if (request.operation === 'release') {
-      confirmed = this.activeClaim(record, request.agentId) === null;
+      confirmed = this.effectiveClaims(record).some(
+        (claim) =>
+          claim.teamId === record.teamId &&
+          claim.release?.requestId === receipt.requestId &&
+          claim.release.userId === receipt.userId &&
+          claim.release.agentId === receipt.agentId,
+      );
     } else if (request.operation === 'dependency') {
       const expected = receipt.intent?.dependsOn ?? [];
       const edges = await readTeambitionDependencyEdges(access.callReadTool, [record.externalId]);
