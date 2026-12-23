@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  DEFAULT_UPDATED,
   ORG,
   PROJECT,
   TEAM,
@@ -18,6 +19,15 @@ function harness(): TeambitionHarness {
   const created = createTeambitionHarness({ scopes: [], writeEnabled: true });
   harnesses.push(created);
   return created;
+}
+
+function selection() {
+  return {
+    agent_id: 'agent-a',
+    project_id: PROJECT,
+    external_id: 'task-tb-a',
+    updated: DEFAULT_UPDATED,
+  };
 }
 
 async function activate(h: TeambitionHarness, teamId = TEAM) {
@@ -47,6 +57,23 @@ describe('Teambition shared status mapping', () => {
   it('shows an activated page-managed team before a mapping is published', async () => {
     const h = harness();
     await activate(h);
+    await h.callback(await h.start('a'));
+
+    const bound = await h.post('bind', 'a', selection());
+    expect(bound.response.status).toBe(200);
+    const taskId = bound.body.data!.task_id as string;
+    const context = await h.post('context', 'a', { agent_id: 'agent-a', task_id: taskId });
+    expect(context.response.status).toBe(200);
+    const commented = await h.post('issue', 'a', {
+      operation: 'comment',
+      agent_id: 'agent-a',
+      task_id: taskId,
+      body: 'works without a status mapping',
+      expected_revision: 0,
+      teambition: { updated: DEFAULT_UPDATED },
+      request_id: 'missing-mapping-comment',
+    });
+    expect(commented.response.status).toBe(200);
 
     const result = await h.post('status-mapping', 'a', {});
 
@@ -79,6 +106,18 @@ describe('Teambition shared status mapping', () => {
     expect(result.body.message).toBe('TB_PROJECT_MANAGEMENT_UNVERIFIED');
     const after = await h.post('status-mapping', 'a', {});
     expect(after.body.data).toMatchObject({ published: false, revision: 0, status_map: {} });
+    const audit = await h.post('admin/status-mapping/audit', 'a', {
+      request_id: 'mapping-unverified',
+    });
+    expect(audit.response.status).toBe(200);
+    expect(audit.body.data!.items).toEqual([
+      expect.objectContaining({
+        request_id: 'mapping-unverified',
+        action: 'publish',
+        result: 'failed',
+        error_code: 'TB_PROJECT_MANAGEMENT_UNVERIFIED',
+      }),
+    ]);
   });
 
   it('publishes one mapping that both page-managed teams read', async () => {
@@ -175,4 +214,159 @@ describe('Teambition shared status mapping', () => {
     expect(secondTask.body.data!.external).toMatchObject({ mapped_stage: 'todo' });
   });
 
+  it('rejects a concurrent publish after the first writer advances the revision', async () => {
+    const shared = mkdtempSync(join(tmpdir(), 'tb64-status-mapping-concurrent-'));
+    sharedDirectories.push(shared);
+    const first = createTeambitionHarness({
+      scopes: [],
+      writeEnabled: true,
+      sharedStoreDirectory: shared,
+      projectManagers: { 'tb-a': [PROJECT] },
+    });
+    const second = createTeambitionHarness({
+      scopes: [],
+      writeEnabled: true,
+      sharedStoreDirectory: shared,
+      projectManagers: { 'tb-b': [PROJECT] },
+      teamId: 'team-b',
+    });
+    harnesses.push(first, second);
+    await activate(first);
+    await activate(second, 'team-b');
+    await first.callback(await first.start('a'));
+    await second.callback(await second.start('b'));
+    for (const h of [first, second]) {
+      h.setAvailableStatuses('task-tb-a', ['start', 'dev', 'joint', 'done', 'cancelled']);
+      h.setAvailableStatuses('task-tb-b', ['start', 'dev', 'joint', 'done', 'cancelled']);
+    }
+    const statusMap = {
+      start: 'todo',
+      dev: 'in_progress',
+      joint: 'in_progress',
+      done: 'done',
+      cancelled: 'cancelled',
+    };
+
+    const [left, right] = await Promise.all([
+      first.post('admin/status-mapping/publish', 'a', {
+        expected_revision: 0,
+        request_id: 'mapping-concurrent-a',
+        status_map: statusMap,
+      }),
+      second.post('admin/status-mapping/publish', 'b', {
+        expected_revision: 0,
+        request_id: 'mapping-concurrent-b',
+        status_map: statusMap,
+      }),
+    ]);
+
+    const responses = [left, right];
+    expect(responses.map((result) => result.response.status).sort()).toEqual([200, 409]);
+    const winner = responses.find((result) => result.response.status === 200)!;
+    const loser = responses.find((result) => result.response.status === 409)!;
+    expect(loser.body.message).toBe('TB_STATUS_MAPPING_CHANGED');
+    expect(winner.body.data).toMatchObject({ revision: 1, previous_revision: 0 });
+
+    const audit = await first.post('admin/status-mapping/audit', 'a', {});
+    expect(audit.response.status).toBe(200);
+    expect(audit.body.data!.items).toHaveLength(2);
+    const applied = audit.body.data!.items.find((item) => item.result === 'applied')!;
+    const failed = audit.body.data!.items.find((item) => item.result === 'failed')!;
+    expect(applied).toMatchObject({
+      action: 'publish',
+      before_revision: 0,
+      after_revision: 1,
+    });
+    expect(failed).toMatchObject({
+      action: 'publish',
+      error_code: 'TB_STATUS_MAPPING_CHANGED',
+    });
+    expect(JSON.stringify(audit.body.data)).not.toContain('access');
+  });
+
+  it('marks a team default inactive when a revised shared mapping removes its status', async () => {
+    const h = createTeambitionHarness({
+      scopes: [],
+      writeEnabled: true,
+      projectManagers: { 'tb-a': [PROJECT] },
+    });
+    harnesses.push(h);
+    await activate(h);
+    await h.callback(await h.start('a'));
+    h.setAvailableStatuses('task-tb-a', ['start', 'dev', 'joint', 'done', 'cancelled']);
+    const first = await h.post('admin/status-mapping/publish', 'a', {
+      expected_revision: 0,
+      request_id: 'mapping-default-first',
+      status_map: {
+        start: 'todo',
+        dev: 'in_progress',
+        joint: 'in_progress',
+        done: 'done',
+        cancelled: 'cancelled',
+      },
+    });
+    expect(first.response.status).toBe(200);
+    const setDefault = await h.post('admin/status-defaults', 'a', {
+      stage: 'in_progress',
+      status_id: 'dev',
+    });
+    expect(setDefault.response.status).toBe(200);
+
+    const revised = await h.post('admin/status-mapping/publish', 'a', {
+      expected_revision: 1,
+      request_id: 'mapping-default-revised',
+      status_map: {
+        start: 'todo',
+        joint: 'in_progress',
+        done: 'done',
+        cancelled: 'cancelled',
+      },
+    });
+    expect(revised.response.status).toBe(200);
+
+    const defaults = await h.post('status-defaults', 'a', {});
+    const stage = (defaults.body.data!.stages as Array<{
+      stage: string;
+      candidates: string[];
+      default_status_id: string | null;
+      default_effective: boolean;
+    }>).find((item) => item.stage === 'in_progress')!;
+    expect(stage).toEqual({
+      stage: 'in_progress',
+      candidates: ['joint'],
+      default_status_id: 'dev',
+      default_effective: false,
+      resolution: 'unique_candidate',
+    });
+  });
+
+  it('keeps a deployment-managed team out of the shared publisher', async () => {
+    const h = createTeambitionHarness({
+      writeEnabled: true,
+      projectManagers: { 'tb-a': [PROJECT] },
+      scopes: [{
+        teamId: TEAM,
+        organizationId: ORG,
+        projectIds: [PROJECT],
+        statusMap: { start: 'todo', done: 'done', cancelled: 'cancelled' },
+      }],
+    });
+    harnesses.push(h);
+    await h.callback(await h.start('a'));
+
+    const result = await h.post('admin/status-mapping/publish', 'a', {
+      expected_revision: 0,
+      request_id: 'mapping-deployment',
+      status_map: { start: 'todo', done: 'done', cancelled: 'cancelled' },
+    });
+
+    expect(result.response.status).toBe(409);
+    expect(result.body.message).toBe('TB_STATUS_MAPPING_PAGE_MANAGED_REQUIRED');
+    const view = await h.post('status-mapping', 'a', {});
+    expect(view.body.data).toMatchObject({
+      management_source: 'deployment',
+      published: false,
+      status_map: { start: 'todo', done: 'done', cancelled: 'cancelled' },
+    });
+  });
 });
