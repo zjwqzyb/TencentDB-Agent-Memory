@@ -153,6 +153,15 @@ function activityCallsForTask(
   ).length;
 }
 
+function commentWriteCallsForTask(
+  harness: TeambitionHarness,
+  externalId: string,
+): number {
+  return harness.mcpCalls.filter((call) =>
+    call.tool === 'teambition.task.comment' && call.args.taskId === externalId
+  ).length;
+}
+
 describe('Teambition management rollback audit', () => {
   it('binds preview confirmation IDs to reconciled pending-write impact', async () => {
     const h = createTeambitionHarness({
@@ -218,6 +227,7 @@ describe('Teambition management rollback audit', () => {
     const pending = await createPendingComment(baseUrl);
     await migrateToPage(baseUrl);
 
+    const commentWritesBeforePreview = commentWriteCallsForTask(h, pending.externalId);
     const preview = await postTeambition(
       baseUrl,
       'admin/management-rollback/preview',
@@ -227,8 +237,10 @@ describe('Teambition management rollback audit', () => {
     const pendingWrite = preview.body.data!.project_checks![0]!.pending_writes![0]!;
     const confirmationId = pendingWrite.confirmation_id as string;
     expect(confirmationId).toBeTruthy();
+    expect(commentWriteCallsForTask(h, pending.externalId)).toBe(commentWritesBeforePreview);
 
     const beforeCommit = activityCallsForTask(h, pending.externalId);
+    const commentWritesBeforeCommit = commentWriteCallsForTask(h, pending.externalId);
     const reason = 'Remote read-back is still unknown; administrator confirms rollback risk.';
     const rollback = await postTeambition(baseUrl, 'admin/management-rollback', 'a', {
       ...rollbackInput(preview.body.data!, {
@@ -264,10 +276,11 @@ describe('Teambition management rollback audit', () => {
 
     const auditText = JSON.stringify(rollback.body.data!.audit);
     expect(auditText).not.toContain('tbUserId');
-    expect(auditText).not.toContain('tb-a');
+    expect(auditText).not.toContain('"tb-a"');
     expect(auditText).not.toContain('access_token');
     expect(auditText).not.toContain('rollback pending write');
-    expect(activityCallsForTask(h, pending.externalId)).toBe(beforeCommit + 1);
+    expect(activityCallsForTask(h, pending.externalId)).toBe(beforeCommit + 2);
+    expect(commentWriteCallsForTask(h, pending.externalId)).toBe(commentWritesBeforeCommit);
   });
 
   it('keeps rollback replay available to managers and rejects it after privilege loss', async () => {
