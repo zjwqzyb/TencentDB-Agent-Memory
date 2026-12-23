@@ -104,6 +104,18 @@ const ERROR_TEXT: Record<string, LocalizedText> = {
   TB_MCP_UPSTREAM_ERROR: ['TB 服务暂时异常', 'The Teambition service returned an error'],
   TB_NOT_CONFIGURED: ['尚未配置 TB 接入', 'Teambition integration is not configured'],
   TB_NOT_CONNECTED: ['TB 尚未连接，请重新授权', 'Teambition is not connected. Authorize again.'],
+  TB_WRITE_DISABLED: [
+    '部署方已停用任务写入，本次操作未同步到 TB。',
+    'Task writes are disabled by the deployment. This operation was not synced to Teambition.',
+  ],
+  TB_WRITE_REAUTH_REQUIRED: [
+    '本人授权不包含任务写入权限，本次操作未同步到 TB。请重新授权。',
+    'Your personal authorization does not include task write permission. This operation was not synced to Teambition. Authorize again.',
+  ],
+  TB_WRITE_INDETERMINATE: [
+    'TB 写入结果不明，本次操作不能记为已同步。请先按原请求编号对账，不要换号重发。',
+    'The Teambition write outcome is unknown. Do not mark this operation as synced. Reconcile using the original request ID and do not resend with a new ID.',
+  ],
   TB_OPERATION_UNSUPPORTED: ['当前操作不受支持', 'This operation is unsupported'],
   TB_PROJECT_NOT_AUTHORIZED: [
     '当前账号无权访问该 TB 项目',

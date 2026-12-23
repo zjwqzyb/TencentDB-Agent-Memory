@@ -294,4 +294,3 @@ function createHarnessWithInstance(instanceId: string, configurationStorePath: s
   harnesses.push(harness);
   return harness;
 }
-

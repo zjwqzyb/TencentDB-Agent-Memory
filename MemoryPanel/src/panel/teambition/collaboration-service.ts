@@ -11,6 +11,7 @@ import {
   FileTeambitionCollaborationStore,
   TeambitionClaimLockError,
   teambitionClaimScopeKey,
+  teambitionOperationKey,
 } from './collaboration-store.js';
 import { commentAttachmentUrl } from './attachment-download.js';
 import {
@@ -610,7 +611,7 @@ export class PanelTeambitionCollaborationService {
         .sort((left, right) => left.externalId.localeCompare(right.externalId));
       this.store.refresh();
       operationReceipts = this.store
-        .listOperationsForTeam(access.caller.teamId)
+        .listOperationsForTeam(access.caller.instanceId, access.caller.teamId)
         .filter((receipt) => receipt.state === 'pending' || receipt.state === 'indeterminate')
         .filter((receipt) => {
           const explicitProjectId = (receipt as TeambitionOperationRecord).projectId;
@@ -2426,17 +2427,13 @@ export class PanelTeambitionCollaborationService {
   ): Promise<TeambitionIssueView> {
     let upstreamWriteStarted = false;
     const requestId = request.requestId!;
-    const key = createHash('sha256')
-      .update(
-        JSON.stringify([
-          access.caller.instanceId,
-          access.caller.teamId,
-          access.memhubUserId,
-          request.agentId,
-          requestId,
-        ]),
-      )
-      .digest('hex');
+    const key = teambitionOperationKey({
+      instanceId: access.caller.instanceId,
+      teamId: access.caller.teamId,
+      userId: access.memhubUserId,
+      agentId: request.agentId,
+      requestId,
+    });
     const digest = this.digest(request);
     const existing = this.store.getOperation(key);
     if (existing) {
