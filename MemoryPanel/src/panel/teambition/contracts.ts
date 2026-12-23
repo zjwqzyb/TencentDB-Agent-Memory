@@ -289,6 +289,8 @@ export interface TeambitionManagementStatus
   configuration_revision?: number;
   association_generation?: number;
   project?: TeambitionCandidateProject | null;
+  /** Original deployment project list. Read-only and exposed only to team managers. */
+  project_ids?: string[];
 }
 
 export interface TeambitionNativeActivationTask {
@@ -385,12 +387,86 @@ export interface TeambitionDisconnectResult {
   audit: TeambitionConfigurationAuditView;
 }
 
+export interface TeambitionManagementMigrationMarkerView {
+  source: 'deployment';
+  from_project_ids: string[];
+  request_id: string;
+}
+
+export interface TeambitionManagementMigrationProjectCheck {
+  project_id: string;
+  active_claims: Array<{
+    task_id: string;
+    external_id: string;
+    agent_id: string;
+    user_id: string;
+    state: 'claimed';
+    claimed_at: string;
+    updated_at: string;
+  }>;
+  pending_writes: Array<{
+    confirmation_id: string;
+    request_id: string;
+    state: 'pending' | 'indeterminate';
+  }>;
+  old_session_count: number;
+}
+
+export interface TeambitionManagementMigrationStatusMappingView {
+  state: 'published' | 'draft' | 'unpublished';
+  revision: number;
+  status_map: Record<string, string>;
+  deployment_status_map: Record<string, string>;
+  draft_status_map: Record<string, string> | null;
+  differences: Array<{
+    status_id: string;
+    deployment_stage: string | null;
+    shared_stage: string | null;
+  }>;
+  invalid_defaults: Array<{
+    stage: string;
+    status_id: string;
+    reason: 'status_not_in_shared_mapping' | 'stage_changed';
+  }>;
+}
+
+export interface TeambitionManagementMigrationPreview {
+  management_source: 'deployment';
+  organization_id: string;
+  project_ids: string[];
+  default_project_id: string | null;
+  project: TeambitionCandidateProject;
+  target_project_id: string;
+  removed_project_ids: string[];
+  project_checks: TeambitionManagementMigrationProjectCheck[];
+  status_mapping: TeambitionManagementMigrationStatusMappingView;
+}
+
+export interface TeambitionManagementMigrationResult {
+  management_source: 'page';
+  configuration_revision: number;
+  previous_revision: number;
+  organization_id: string;
+  project_id: string;
+  project_name: string;
+  default_project_id: string;
+  allowed_project_ids: string[];
+  removed_project_ids: string[];
+  migration_marker: TeambitionManagementMigrationMarkerView;
+  status_mapping: {
+    state: 'published' | 'draft' | 'unpublished';
+    revision: number;
+    status_map: Record<string, string>;
+  };
+  audit: TeambitionConfigurationAuditView;
+}
+
 export interface TeambitionConfigurationAuditView {
   request_id: string;
   instance_id: string;
   team_id: string;
   memhub_user_id: string;
-  action: 'activate' | 'change_project' | 'disconnect';
+  action: 'activate' | 'change_project' | 'disconnect' | 'migrate_management';
   organization_id: string;
   project_id: string;
   before_revision: number;

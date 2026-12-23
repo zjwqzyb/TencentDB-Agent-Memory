@@ -69,6 +69,29 @@ function requiredProject(body: Record<string, unknown>): string {
   return value;
 }
 
+function requiredStringArray(body: Record<string, unknown>, key: string): string[] {
+  const value = body[key];
+  if (!Array.isArray(value) || value.some((item) => typeof item !== 'string' || !item || /\s/.test(item))) {
+    throw new PanelTeambitionError(`INVALID_${key.toUpperCase()}`, 400);
+  }
+  return value as string[];
+}
+
+function optionalStringArray(body: Record<string, unknown>, key: string): string[] {
+  const value = body[key];
+  if (value === undefined) return [];
+  return requiredStringArray(body, key);
+}
+
+function optionalReason(body: Record<string, unknown>): string | undefined {
+  const value = body.pending_write_reason;
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string' || value.length > 500) {
+    throw new PanelTeambitionError('INVALID_PENDING_WRITE_REASON', 400);
+  }
+  return value;
+}
+
 function requiredVersion(body: Record<string, unknown>): number {
   const value = body.version;
   if (!Number.isInteger(value) || (value as number) < 1) {
@@ -84,6 +107,17 @@ function requiredExpectedRevision(body: Record<string, unknown>): number {
   }
   if (!Number.isInteger(value) || (value as number) < 0) {
     throw new PanelTeambitionError('INVALID_EXPECTED_REVISION', 400);
+  }
+  return value as number;
+}
+
+function requiredRevisionForKey(body: Record<string, unknown>, key: string): number {
+  const value = body[key];
+  if (value === undefined) {
+    throw new PanelTeambitionError(`MISSING_${key.toUpperCase()}`, 400);
+  }
+  if (!Number.isInteger(value) || (value as number) < 0) {
+    throw new PanelTeambitionError(`INVALID_${key.toUpperCase()}`, 400);
   }
   return value as number;
 }
@@ -151,6 +185,33 @@ export function registerTeambitionRoutes(api: Hono, deps: PanelDeps): void {
   api.post('/teambition/admin/status', auth, async (c) => {
     const body = await readBody(c);
     return run(c, deps, async () => deps.teambition!.managementStatus(callerFrom(c, body)));
+  });
+
+  api.post('/teambition/admin/management-migration/preview', auth, async (c) => {
+    const body = await readBody(c);
+    return run(c, deps, async () =>
+      deps.teambition!.managementMigrationPreview(callerFrom(c, body), {
+        ...(body.target_project_id === undefined
+          ? {}
+          : { targetProjectId: optionalId(body, 'target_project_id') }),
+      }),
+    );
+  });
+
+  api.post('/teambition/admin/management-migration', auth, async (c) => {
+    const body = await readBody(c);
+    return run(c, deps, async () =>
+      deps.teambition!.managementMigrationCommit(callerFrom(c, body), {
+        requestId: c.get('reqId') ?? randomUUID(),
+        targetProjectId: requiredId(body, 'target_project_id'),
+        expectedOrganizationId: requiredId(body, 'expected_organization_id'),
+        expectedProjectIds: requiredStringArray(body, 'expected_project_ids'),
+        confirmedRemovedProjectIds: requiredStringArray(body, 'confirmed_removed_project_ids'),
+        expectedStatusMappingRevision: requiredRevisionForKey(body, 'expected_status_mapping_revision'),
+        pendingWriteConfirmationIds: optionalStringArray(body, 'pending_write_confirmation_ids'),
+        ...(optionalReason(body) === undefined ? {} : { pendingWriteReason: optionalReason(body) }),
+      }),
+    );
   });
 
   api.post('/teambition/admin/activation/preview', auth, async (c) => {
