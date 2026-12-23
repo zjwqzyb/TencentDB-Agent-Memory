@@ -883,10 +883,11 @@ export class PanelTeambitionService {
     const pageProjectId = record.projectId;
     const leavingProjectIds = [pageProjectId];
     const checkedProjectIds = [...new Set([...deployment.projectIds, pageProjectId])];
-    const projectChecks = await this.collaboration.rollbackImpactPreview(
+    const projectCheckStates = await this.collaboration.rollbackImpactCheckStates(
       caller,
       checkedProjectIds,
     );
+    const projectChecks = projectCheckStates.map(({ check }) => check);
     const nativeImpact = await this.nativeActivationImpact(caller);
     const defaultStatusChanges = this.rollbackDefaultStatusChanges(
       caller,
@@ -969,7 +970,9 @@ export class PanelTeambitionService {
     },
   ): Promise<TeambitionManagementRollbackResult> {
     const memhubUserId = await this.authenticateTeamMember(caller);
+    const pendingWriteAudit: TeambitionManagementMigrationPendingWriteAudit[] = [];
     try {
+      await this.requireTeamManager(caller, memhubUserId);
       const replay = await this.managementRollbackReplay(caller, input);
       if (replay) return replay;
       const deployment = this.requireDeploymentScopeForRollback(caller);
@@ -996,6 +999,14 @@ export class PanelTeambitionService {
           project_ids: confirmedProjectIds,
         });
       }
+      const projectCheckStates = await this.collaboration.rollbackImpactCheckStates(
+        caller,
+        confirmedProjectIds,
+      );
+      const projectChecks = projectCheckStates.map(({ check }) => check);
+      this.setMigrationPendingWriteAudit(pendingWriteAudit, projectCheckStates, input);
+      this.assertMigrationProjectChecks(projectChecks);
+      this.assertMigrationPendingWriteConfirmations(projectChecks, input);
       const record = await this.collaboration.withTeamSourceLock(caller, () =>
         this.configurationStore.withNativeWriteLock(async () =>
           this.configurationStore.rollbackToDeployment({
@@ -1008,6 +1019,8 @@ export class PanelTeambitionService {
             userId: memhubUserId,
             requestId: input.requestId,
             now: new Date(this.now()).toISOString(),
+            pendingWriteConfirmations: pendingWriteAudit,
+            pendingWriteReason: input.pendingWriteReason,
             beforeCommit: async () => {
               await this.requireTeamManager(caller, memhubUserId);
               const currentDeployment = this.requireDeploymentScopeForRollback(caller);
@@ -1019,10 +1032,12 @@ export class PanelTeambitionService {
               ) {
                 throw new PanelTeambitionError('TB_DEPLOYMENT_SCOPE_CHANGED', 409);
               }
-              const checks = await this.collaboration.rollbackImpactPreview(
+              const checkStates = await this.collaboration.rollbackImpactCheckStates(
                 caller,
                 confirmedProjectIds,
               );
+              const checks = checkStates.map(({ check }) => check);
+              this.setMigrationPendingWriteAudit(pendingWriteAudit, checkStates, input);
               this.assertMigrationProjectChecks(checks);
               this.assertMigrationPendingWriteConfirmations(checks, input);
               await this.assertNoNativeClaims(caller);
@@ -1050,7 +1065,13 @@ export class PanelTeambitionService {
       };
     } catch (err) {
       if (err instanceof PanelTeambitionError) {
-        this.appendRollbackFailure(caller, input, memhubUserId, err.code);
+        this.appendRollbackFailure(
+          caller,
+          input,
+          memhubUserId,
+          err.code,
+          pendingWriteAudit,
+        );
       }
       throw err;
     }
@@ -1140,9 +1161,10 @@ export class PanelTeambitionService {
 
   private appendRollbackFailure(
     caller: TeambitionCaller,
-    input: { requestId: string },
+    input: { requestId: string; pendingWriteReason?: string },
     memhubUserId: string,
     errorCode: string,
+    pendingWriteAudit: TeambitionManagementMigrationPendingWriteAudit[] = [],
   ): void {
     let organizationId = '';
     let projectId = '';
@@ -1166,6 +1188,8 @@ export class PanelTeambitionService {
       requestId: input.requestId,
       now: new Date(this.now()).toISOString(),
       action: 'rollback_management',
+      pendingWriteConfirmations: pendingWriteAudit,
+      pendingWriteReason: input.pendingWriteReason,
     });
   }
 
