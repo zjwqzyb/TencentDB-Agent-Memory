@@ -234,6 +234,7 @@ class FakeTeambition:
                 "project_id": task["projectId"],
                 "external_id": task["id"],
                 "updated": task["updated"],
+                "executor_id": "tb-user" if claim else None,
                 "tfs_id": None,
                 "is_done": bool(task.get("isDone", False)),
                 "is_archived": bool(task.get("isArchived", False)),
@@ -266,6 +267,32 @@ class FakeTeambition:
             },
             "claim": dict(claim) if claim else None,
             "acceptance": dict(acceptance) if acceptance else None,
+            "execution": {
+                "agent_started_at": claim["claimed_at"] if claim else None,
+                "agent_completed_at": acceptance["submitted_at"] if acceptance else None,
+                "timezone": "UTC",
+                "teambition": {
+                    "actual_start": {
+                        "state": "unsupported",
+                        "reason": "teambition_no_actual_start_field",
+                    },
+                    "actual_end": {
+                        "state": "observed" if acceptance else "not_set",
+                        "value": acceptance["submitted_at"] if acceptance else None,
+                        "checked_at": "2026-12-18T00:00:00.000Z",
+                    },
+                    "summary_times": {"state": "not_written"},
+                },
+                "claimant": (
+                    {
+                        "agent_id": claim["agent_id"],
+                        "tb_user_id": "tb-user",
+                        "assignment": {"state": "applied"},
+                    }
+                    if claim
+                    else None
+                ),
+            },
             "attachments": {"local": list(local), "remote": remote},
             "trace": {
                 "bound_at": ["2026-12-17T09:00:00.000Z"],
@@ -1132,6 +1159,15 @@ class DirectHTTPTests(unittest.TestCase):
         self.assertEqual(claimed["claim"]["agent_id"], "agent")
         self.assertEqual(claimed["work_item"]["assignee_agent_id"], "agent")
         self.assertEqual(claimed["work_item"]["revision"], 1)
+        self.assertEqual(claimed["external"]["executor_id"], "tb-user")
+        self.assertEqual(
+            claimed["execution"]["claimant"],
+            {
+                "agent_id": "agent",
+                "tb_user_id": "tb-user",
+                "assignment": {"state": "applied"},
+            },
+        )
         png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j1ioAAAAASUVORK5CYII="
         (updated,) = self.mcp(
             (
@@ -1191,6 +1227,8 @@ class DirectHTTPTests(unittest.TestCase):
             [body["operation"] for body in issue_bodies],
             ["prepare", "claim", "update", "complete"],
         )
+        claim_body = next(body for body in issue_bodies if body["operation"] == "claim")
+        self.assertNotIn("teambition", claim_body)
         self.assertIn("/api/v1/teambition/trace", self.tb_routes())
 
     def test_teambition_comment_with_images_over_http(self):

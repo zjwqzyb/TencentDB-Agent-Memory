@@ -372,6 +372,11 @@ describe('Teambition revision precondition and grant re-checks', () => {
     const h = await connected();
     const created = await createTask(h, 'Reconcile before revision');
     const taskId = created.task_id as string;
+    const externalId = created.external!.external_id as string;
+    const task = [...h.tasks.values()].flat().find((item) => item.id === externalId)!;
+    // Keep this case local: Teambition already has the authorized user as
+    // executor, so no executor assignment write can reconcile the lost view.
+    task.executorId = 'tb-a';
     await prepare(h, { task_id: taskId }, [{ text: 'A', done: false }]);
     const body = {
       operation: 'claim',

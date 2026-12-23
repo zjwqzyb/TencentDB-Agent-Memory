@@ -67,6 +67,8 @@ class ServerSmokeTests(unittest.TestCase):
             task_tool = next(t for t in tools if t["name"] == "manage_project_task")
             props = task_tool["inputSchema"]["properties"]
             self.assertIn("untrusted_content", task_tool["description"])
+            self.assertIn("execution.claimant", task_tool["description"])
+            self.assertIn("external.executor_id", task_tool["description"])
             self.assertEqual(
                 props["operation"]["enum"],
                 [

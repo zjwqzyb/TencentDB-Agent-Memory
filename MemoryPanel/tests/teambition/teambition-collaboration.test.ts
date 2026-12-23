@@ -124,6 +124,7 @@ describe('Teambition collaboration writes and claims', () => {
     expect(claimed.response.status).toBe(200);
     expect(claimed.body.data!.claim).toMatchObject({ agent_id: 'agent-a', state: 'claimed' });
     expect(claimed.body.data!.work_item!.revision).toBe(1);
+    const claimedUpdated = claimed.body.data!.external!.updated as string;
 
     const updated = await h.post('issue', 'a', {
       operation: 'update',
@@ -131,7 +132,7 @@ describe('Teambition collaboration writes and claims', () => {
       task_id: taskId,
       title: 'Parent updated',
       expected_revision: 1,
-      teambition: { updated: created.body.data!.external!.updated as string },
+      teambition: { updated: claimedUpdated },
       request_id: requestId('update'),
     });
     expect(updated.response.status).toBe(200);
@@ -358,7 +359,6 @@ describe('Teambition collaboration writes and claims', () => {
     });
     const taskId = created.body.data!.task_id as string;
     const externalId = created.body.data!.external!.external_id as string;
-    const updated = created.body.data!.external!.updated as string;
     await h.post('issue', 'a', {
       operation: 'prepare',
       agent_id: 'agent-a',
@@ -371,16 +371,18 @@ describe('Teambition collaboration writes and claims', () => {
       },
       request_id: requestId('prepare'),
     });
-    await h.post('issue', 'a', {
+    const claimed = await h.post('issue', 'a', {
       operation: 'claim',
       agent_id: 'agent-a',
       task_id: taskId,
       expected_revision: 0,
       request_id: requestId('claim'),
     });
+    expect(claimed.response.status).toBe(200);
+    const updated = claimed.body.data!.external!.updated as string;
 
     const writesBefore = h.mcpCalls.filter(
-      (call) => call.tool === 'teambition.task.update',
+      (call) => call.tool === 'teambition.task.update' && call.args.executorId === undefined,
     ).length;
     const stale = await h.post('issue', 'a', {
       operation: 'update',
@@ -394,7 +396,9 @@ describe('Teambition collaboration writes and claims', () => {
     expect(stale.response.status).toBe(409);
     expect(stale.body.message).toBe('TB_REMOTE_CHANGED');
     expect(
-      h.mcpCalls.filter((call) => call.tool === 'teambition.task.update').length,
+      h.mcpCalls.filter(
+        (call) => call.tool === 'teambition.task.update' && call.args.executorId === undefined,
+      ).length,
     ).toBe(writesBefore);
 
     const fresh = await h.post('issue', 'a', {

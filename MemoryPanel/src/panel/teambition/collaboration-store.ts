@@ -26,6 +26,14 @@ const TRIAGES = new Set([
 const WRITEBACK = new Set(['applied', 'disabled', 'failed', 'indeterminate']);
 const ATTACHMENT_STATE = new Set(['applied', 'disabled', 'indeterminate']);
 const OPERATION_STATE = new Set(['pending', 'applied', 'indeterminate', 'failed']);
+const EXECUTOR_ASSIGNMENT_STATE = new Set([
+  'applied',
+  'already_assigned',
+  'conflict',
+  'skipped',
+  'failed',
+  'indeterminate',
+]);
 
 interface CollaborationFile {
   version: 1;
@@ -350,11 +358,20 @@ function isClaim(value: unknown): value is TeambitionClaimRecord {
   return (
     TASK_ID.test(String(claim.taskId)) &&
     isId(claim.teamId) &&
+    (claim.requestId === undefined || isId(claim.requestId)) &&
     isId(claim.agentId) &&
     isId(claim.userId) &&
     ['claimed', 'released', 'accepted'].includes(String(claim.state)) &&
     isTime(claim.claimedAt) &&
-    isTime(claim.updatedAt)
+    isTime(claim.updatedAt) &&
+    (claim.tbUserId === undefined || isId(claim.tbUserId)) &&
+    (claim.executorAssignment === undefined ||
+      (!!claim.executorAssignment &&
+        EXECUTOR_ASSIGNMENT_STATE.has(String(claim.executorAssignment.state)) &&
+        isTime(claim.executorAssignment.at) &&
+        (claim.executorAssignment.detail === undefined ||
+          (typeof claim.executorAssignment.detail === 'string' &&
+            /^[a-z0-9_]{1,64}$/.test(claim.executorAssignment.detail)))))
   );
 }
 
@@ -366,6 +383,7 @@ function isAcceptance(value: unknown): value is TeambitionAcceptanceRecord {
     isId(record.teamId) &&
     isId(record.agentId) &&
     isId(record.userId) &&
+    (record.claimRequestId === undefined || isId(record.claimRequestId)) &&
     record.state === 'accepted' &&
     isTime(record.submittedAt) &&
     Array.isArray(record.items) &&

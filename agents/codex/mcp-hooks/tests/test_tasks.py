@@ -369,6 +369,10 @@ class CommandTests(unittest.TestCase):
             "parent_id",
             "blocked_by",
             "evidence",
+            "execution.claimant",
+            "external.executor_id",
+            "不传人员 ID",
+            "claim 旧客户端可省略",
         ):
             self.assertIn(required, text)
 
@@ -424,6 +428,7 @@ class PanelErrorTests(unittest.TestCase):
             ("teambition/issue", {"operation": "comment", "images": [image]}, 60),
             ("teambition/issue", {"operation": "comment", "images": []}, 12),
             ("teambition/issue", {"operation": "update", "description": "x"}, 12),
+            ("teambition/issue", {"operation": "claim"}, 45),
             ("teambition/issue", {"operation": "complete"}, 45),
             ("meta/issue/update", {"images": [image]}, 12),
             ("knowledge/code-graph/query", {"query": "x"}, 50),

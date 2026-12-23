@@ -170,7 +170,11 @@ async function claimed(h: TeambitionHarness) {
 function expectPlanUntouched(h: TeambitionHarness, current: TeambitionIssueView) {
   expect(current.external).toMatchObject({ start_date: START, due_date: DUE });
   expect(fixture(h)).toMatchObject({ startDate: START, dueDate: DUE });
-  expect(calls(h, 'teambition.task.update')).toHaveLength(0);
+  const updates = calls(h, 'teambition.task.update');
+  expect(updates.every((call) => call.args.executorId !== undefined)).toBe(true);
+  expect(updates.every((call) => call.args.startDate === undefined)).toBe(true);
+  expect(updates.every((call) => call.args.dueDate === undefined)).toBe(true);
+  expect(updates.filter((call) => call.args.executorId === undefined)).toHaveLength(0);
 }
 
 afterEach(() => {
@@ -206,7 +210,20 @@ describe('Teambition Agent execution times on claim and complete', () => {
     expect(claimedView.trace.claims).toEqual([
       { agent_id: 'agent-a', state: 'claimed', at: at(), claimed_at: at() },
     ]);
-    // A claim never reaches Teambition.
+    // A claim mirrors the executor, but never writes Agent times or schedule.
+    expect(calls(h, 'teambition.task.update')).toEqual([
+      expect.objectContaining({
+        args: expect.objectContaining({
+          taskId: EXTERNAL_ID,
+          executorId: 'tb-a',
+        }),
+      }),
+    ]);
+    expect(claimedView.execution.claimant).toMatchObject({
+      agent_id: 'agent-a',
+      tb_user_id: 'tb-a',
+      assignment: { state: 'applied' },
+    });
     expect(calls(h, 'teambition.task.comment')).toHaveLength(0);
     expect(calls(h, 'teambition.task.tfs-available')).toHaveLength(0);
     expect(calls(h, 'teambition.task.update-status')).toHaveLength(0);

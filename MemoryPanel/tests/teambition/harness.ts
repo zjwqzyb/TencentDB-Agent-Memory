@@ -755,6 +755,9 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
             if (args.note !== undefined) {
               task.note = typeof args.note === 'string' ? args.note : null;
             }
+            if (args.executorId !== undefined) {
+              task.executorId = String(args.executorId);
+            }
             task.updated = nextVersion();
             structuredContent = {
               taskId: task.id,
@@ -1100,6 +1103,11 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
     }
     if (tool === 'teambition.task.update' && 'parentTaskId' in args) {
       throw new Error(`${tool} received non-official argument: parentTaskId`);
+    }
+    if (tool === 'teambition.task.update' && args.executorId !== undefined) {
+      if (typeof args.executorId !== 'string' || !args.executorId) {
+        throw new Error(`${tool} requires a non-empty executorId to assign an executor`);
+      }
     }
     if (tool === 'teambition.task.dependency-create') {
       for (const key of ['fromTaskId', 'kind', 'toTaskId']) {

@@ -268,6 +268,30 @@ describe('official Teambition MCP contract', () => {
     ]);
   });
 
+  it('sends an executor assignment with only the official task update arguments', async () => {
+    const calls: Array<{ tool: string; args: Record<string, unknown> }> = [];
+    const service = new OfficialTeambitionWriteService(async (tool, args) => {
+      calls.push({ tool, args });
+      return toolResult({
+        taskId: 'task-1',
+        phases: [{ name: 'fields', result: { updated: 'v2' } }],
+      });
+    });
+    const result = await service.assignExecutor({
+      taskId: 'task-1',
+      executorId: 'tb-a',
+      expectedUpdated: 'must-not-be-sent',
+    });
+
+    expect(result.updated).toBe('v2');
+    expect(calls).toEqual([
+      {
+        tool: 'teambition.task.update',
+        args: { taskId: 'task-1', executorId: 'tb-a' },
+      },
+    ]);
+  });
+
   it('rejects detaching or mixing a parent update before calling the MCP', async () => {
     let calls = 0;
     const service = new OfficialTeambitionWriteService(async () => {
