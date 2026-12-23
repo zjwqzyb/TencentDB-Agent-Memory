@@ -78,6 +78,8 @@ class Panel(BaseHTTPRequestHandler):
                     ).encode()
                 )
                 return
+        elif route == "chat-memory/session/bind":
+            data = {"bound": True}
         elif is_attachment:
             if route != "task/" + s.task["task_id"] + "/attachments":
                 self.send_error(404)
