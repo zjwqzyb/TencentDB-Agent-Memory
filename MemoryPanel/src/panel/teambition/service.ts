@@ -393,13 +393,13 @@ export class PanelTeambitionService {
       : this.resolvedConfig.teamScopes.has(caller.teamId)
         ? 'deployment'
         : 'none';
-    const configured = !!scope || !!record;
+    const configured = !!scope;
     const candidate = management.canManage
       ? this.currentCandidateRecord(caller, memhubUserId)
       : null;
     return {
       configured,
-      connected: configured ? this.memberConnected(scope!) : false,
+      connected: scope ? this.memberConnected(scope) : false,
       oauth_available: true,
       can_manage: management.canManage,
       management_source: managementSource,

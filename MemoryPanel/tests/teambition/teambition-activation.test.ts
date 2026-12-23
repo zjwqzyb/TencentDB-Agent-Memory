@@ -639,6 +639,46 @@ describe('Teambition team project activation', () => {
     });
   });
 
+  it('reads a disconnected page-managed team without recovering deployment configuration', async () => {
+    const h = createTeambitionHarness({
+      scopes: [{ teamId: 'team-a', organizationId: ORG, projectIds: [PROJECT] }],
+    });
+    harnesses.push(h);
+    await h.callback(await h.start('a'));
+
+    const disconnected = activeConfiguration(PROJECT);
+    disconnected.configurations[0]!.state = 'disconnected';
+    writeFileSync(join(h.directory, 'team-configuration.json'), JSON.stringify(disconnected));
+
+    const management = await h.post('admin/status', 'a', {});
+    expect(management.response.status).toBe(200);
+    expect(management.body.data).toMatchObject({
+      configured: false,
+      connected: false,
+      management_source: 'page',
+      configuration_revision: 1,
+      default_project_id: null,
+    });
+    expect(management.body.data?.project).toBeUndefined();
+
+    const memberStatus = await h.post('status', 'a', {});
+    expect(memberStatus.body.data).toMatchObject({
+      configured: false,
+      connected: false,
+    });
+
+    const nativeWrite = await h.app.request('/api/v1/meta/issue/create', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Tdai-Service-Id': 'instance-a',
+        'X-Tdai-User-Key': 'key-a',
+      },
+      body: JSON.stringify({ team_id: 'team-a', title: 'native after disconnected page management' }),
+    });
+    expect(nativeWrite.status).toBe(200);
+  });
+
   it('does not recover a candidate from an uncommitted last-good file', async () => {
     const h = harness();
     writeFileSync(
