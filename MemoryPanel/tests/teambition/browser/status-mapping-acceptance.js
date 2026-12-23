@@ -39,6 +39,7 @@ async (page) => {
     publications: [],
     mappingReads: 0,
     defaultReads: 0,
+    failNextMappingRead: false,
   };
 
   const mappingView = (teamId) => ({
@@ -171,6 +172,11 @@ async (page) => {
     }
     if (path.endsWith('/teambition/status-mapping')) {
       state.mappingReads += 1;
+      if (state.failNextMappingRead) {
+        state.failNextMappingRead = false;
+        await fulfillJson(route, 'TB_UPSTREAM_ERROR', 502);
+        return;
+      }
       await fulfillJson(route, mappingView(body.team_id));
       return;
     }
@@ -263,23 +269,33 @@ async (page) => {
   await page.getByRole('dialog').waitFor();
   check(await page.getByRole('dialog').getByText(longStatusId, { exact: true }).isVisible(), 'review contains the added status ID');
   check(await page.getByRole('dialog').getByText(/基于版本 1/).isVisible(), 'review identifies the expected revision');
+  check(await page.getByRole('dialog').getByText(/本实例内当前项目的全部关联团队/).isVisible(), 'review limits publication impact to the current project');
   await page.screenshot({
     path: 'output/playwright/tb64/status-mapping-publish-review.png',
     fullPage: true,
     animations: 'disabled',
   });
   const readsBeforePublish = { mapping: state.mappingReads, defaults: state.defaultReads };
+  state.defaultStatusId = 'joint';
+  state.failNextMappingRead = true;
   await page.getByRole('button', { name: '确认发布共享映射', exact: true }).click();
-  await page.getByText(/共享状态映射已发布并重新读取/).waitFor();
+  await page.getByText(/服务端已接受发布请求 .*但重新读取失败/).waitFor();
   check(state.revision === 2, 'mock server advances the shared revision once');
   check(state.publications.at(-1).expected_revision === 1, 'publication uses the reviewed revision');
   check(state.publications.at(-1).status_map.dev === 'todo', 'publication uses the edited stage');
   check(state.publications.at(-1).status_map[longStatusId] === 'in_review', 'publication includes the added status ID');
   check(state.mappingReads > readsBeforePublish.mapping, 'successful publication rereads the mapping');
-  check(state.defaultReads > readsBeforePublish.defaults, 'successful publication rereads team defaults');
-  await page.getByText('开发中默认状态 dev 已失效，请重新设置。', { exact: true }).waitFor();
-  await page.getByText('默认 dev 已停用，请重新设置', { exact: true }).waitFor();
-  check(true, 'the existing team-default component refreshes after publication');
+  check(state.defaultReads === readsBeforePublish.defaults, 'a failed mapping reread does not read defaults');
+  await page.getByText('团队默认 · dev', { exact: true }).waitFor();
+  const publicationsBeforeReconcile = state.publications.length;
+  const readsBeforeReconcile = { mapping: state.mappingReads, defaults: state.defaultReads };
+  await page.getByRole('button', { name: '重新读取发布结果', exact: true }).click();
+  await page.getByText('已重新读取共享映射和团队默认值，可以核对当前生效结果。', { exact: true }).waitFor();
+  await page.getByText('团队默认 · joint', { exact: true }).waitFor();
+  check(state.mappingReads > readsBeforeReconcile.mapping, 'reconciliation rereads the shared mapping');
+  check(state.defaultReads > readsBeforeReconcile.defaults, 'reconciliation refreshes the team-default component');
+  check(state.publications.length === publicationsBeforeReconcile, 'reconciliation does not resend publication');
+  check(await page.getByText('团队默认 · dev', { exact: true }).count() === 0, 'stale team defaults are replaced after reconciliation');
 
   await page.getByRole('button', { name: '编辑映射', exact: true }).click();
   await page.getByLabel('状态 joint 阶段', { exact: true }).selectOption('in_review');
@@ -309,6 +325,7 @@ async (page) => {
   await page.getByText(/共享状态映射已发布并重新读取/).waitFor();
   check(state.revision === 4 && state.statusMap.joint === 'in_review', 'a fresh confirmation publishes the retained draft');
 
+  state.defaultStatusId = 'dev';
   await page.evaluate(async () => {
     await fetch('/__qa/status-mapping', {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ teamId: 'team-b' }),
@@ -318,6 +335,10 @@ async (page) => {
   await page.reload();
   await page.getByText(/你可以查看共享状态映射，但不能修改/).waitFor();
   check(await page.getByRole('button', { name: '编辑映射', exact: true }).count() === 0, 'members have no edit action');
+  check(
+    await mapping.getByText('开发中默认状态 dev 已失效，请联系团队所有者或管理员重新设置。', { exact: true }).isVisible(),
+    'members are directed to a team owner or administrator for inactive defaults',
+  );
   check(
     await mapping.locator('[data-status-id="joint"]').getByText('待验收', { exact: true }).isVisible(),
     'the second team reads the same stage for the shared status',

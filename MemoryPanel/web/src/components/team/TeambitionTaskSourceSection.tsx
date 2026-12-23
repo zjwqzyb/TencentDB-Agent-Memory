@@ -117,6 +117,10 @@ export default function TeambitionTaskSourceSection({ teamId }: { teamId: string
   const activeRequest = useRef<AbortController | null>(null);
   const callbackConsumed = useRef(false);
 
+  const refreshStatusDefaults = useCallback(() => {
+    setStatusDefaultsRevision((revision) => revision + 1);
+  }, []);
+
   const failureMessage = useCallback(
     (code: TeambitionCandidateFailureCode | null) =>
       code
@@ -409,7 +413,7 @@ export default function TeambitionTaskSourceSection({ teamId }: { teamId: string
             <>
               <TeambitionStatusMapping
                 teamId={teamId}
-                onPublished={() => setStatusDefaultsRevision((revision) => revision + 1)}
+                onPublished={refreshStatusDefaults}
               />
               <TeambitionStatusDefaults
                 key={`${teamId}-${statusDefaultsRevision}`}
