@@ -985,6 +985,9 @@ class TeambitionTeamTests(TeambitionFakeMixin, unittest.TestCase):
         self.assertEqual(
             self.tb_memory_imports[-1]["session_id"], "codex-tb-test-g2"
         )
+        self.assertEqual(
+            self.tb_memory_imports[-1]["association_generation"], 4
+        )
 
     def test_complete_states_the_writeback_result_explicitly(self):
         self.bind_tb()

@@ -855,11 +855,17 @@ def resolve(sid, generation=None, verify_task=True):
 
 
 def ids(b):
+    association_generation = binding_association_generation(b)
     return dict(
         user_id=C["user_id"],
         team_id=b["team_id"],
         agent_id=b["agent_id"],
-        **({"task_id": b["task_id"]} if b.get("task_id") else {})
+        **({"task_id": b["task_id"]} if b.get("task_id") else {}),
+        **(
+            {"association_generation": association_generation}
+            if association_generation is not None
+            else {}
+        ),
     )
 
 

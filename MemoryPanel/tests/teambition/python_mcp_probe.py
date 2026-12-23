@@ -39,6 +39,11 @@ import subprocess
 import sys
 
 
+def _add_server_dir_to_python_path(server_dir: str) -> None:
+    if server_dir and server_dir not in sys.path:
+        sys.path.insert(0, server_dir)
+
+
 def pick(data, path):
     value = data
     for part in path:
@@ -95,6 +100,7 @@ def main():
     task_id_argument = sys.argv[4] if len(sys.argv) > 4 else None
     with open(connection_path, encoding="utf-8") as handle:
         connection = json.load(handle)
+    _add_server_dir_to_python_path(connection["python_adapter"]["server_dir"])
     session_prefix = {
         "select": "python-select-",
         "legacy": "python-legacy-",
@@ -381,7 +387,8 @@ def main():
                 "title": "must not write",
             },
         )
-        step("old_update", old_update)
+        update_step = step("old_update", old_update)
+        update_step["bound_task_id"] = bound_task_id
         try:
             from project_runtime import run as runtime_run
 
