@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   DEFAULT_UPDATED,
@@ -165,6 +167,30 @@ describe('page-managed Teambition member authorization', () => {
       configured: true,
       management_source: 'page',
     });
+
+    const otherInstance = createHarnessWithInstance('instance-b', join(h.directory, 'team-configuration.json'));
+    await activate(otherInstance);
+    await connect(otherInstance, 'a');
+    expect((await otherInstance.post('status', 'a', {})).body.data).toMatchObject({
+      configured: true,
+      connected: true,
+    });
+    for (const instanceHarness of [h, otherInstance]) {
+      const serializedGrant = readFileSync(instanceHarness.grantPath, 'utf8');
+      for (const secret of ['access-a', 'refresh-a', 'access-b', 'refresh-b']) {
+        expect(serializedGrant).not.toContain(secret);
+      }
+    }
+
+    await otherInstance.post('disconnect', 'a', {});
+    expect((await otherInstance.post('status', 'a', {})).body.data).toMatchObject({
+      configured: true,
+      connected: false,
+    });
+    expect((await h.post('status', 'a', { team_id: SECOND_TEAM })).body.data).toMatchObject({
+      configured: true,
+      connected: true,
+    });
   });
 
   it('fails closed for task writes, read-only grants, attachment writes, and unknown uploads', async () => {
@@ -255,4 +281,17 @@ describe('page-managed Teambition member authorization', () => {
     expect(unknown.body.data?.attachments?.some((item) => item.state === 'indeterminate')).toBe(true);
   });
 });
+
+function createHarnessWithInstance(instanceId: string, configurationStorePath: string) {
+  const harness = createTeambitionHarness({
+    instanceId,
+    configurationStorePath,
+    scopes: [],
+    writeEnabled: true,
+    attachmentWriteEnabled: true,
+    sharedTasks: [taskFixture({ id: 'task-member-shared' })],
+  });
+  harnesses.push(harness);
+  return harness;
+}
 
