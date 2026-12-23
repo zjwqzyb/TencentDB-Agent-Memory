@@ -282,6 +282,28 @@ export function registerMetaProxyRoutes(api: Hono, deps: PanelDeps): void {
       reqId: c.get('reqId'),
     };
 
+    if (deps.teambition && TEAMBITION_GUARDED_WRITE_ACTIONS.has(action)) {
+      try {
+        return await deps.teambition.withNativeWriteLock(async () => {
+          const guarded = await guardTeambitionTeamWrite(c, action, body, ctx, deps);
+          if (guarded) return guarded;
+
+          const duplicateMsg = await checkDuplicate(action, body, ctx, deps);
+          if (duplicateMsg) {
+            return respondControlError(c, 409, duplicateMsg);
+          }
+
+          const envelope = await deps.metaKernel.invoke(action, body, ctx);
+          return respondEnvelope(c, envelope);
+        });
+      } catch (err) {
+        if (err instanceof PanelTeambitionError) {
+          return respondControlError(c, err.status, err.code);
+        }
+        throw err;
+      }
+    }
+
     const guarded = await guardTeambitionTeamWrite(c, action, body, ctx, deps);
     if (guarded) return guarded;
 

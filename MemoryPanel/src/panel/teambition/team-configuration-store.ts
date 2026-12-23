@@ -249,6 +249,15 @@ export class FileTeambitionTeamConfigurationStore {
     });
   }
 
+  /**
+   * Holds the same interprocess lock as configuration commits while a native
+   * task write is checked and forwarded. This closes the activation window
+   * between the final native claim check and the effective configuration.
+   */
+  async withNativeWriteLock<T>(update: () => T | Promise<T>): Promise<T> {
+    return withStoreFileLock(this.filePath, `${this.filePath}.lock`, update);
+  }
+
   private assertReadable(): void {
     if (this.unavailable) {
       throw new PanelTeambitionError('TB_CONFIGURATION_UNAVAILABLE', 503);

@@ -73,6 +73,7 @@ import {
   FileTeambitionTeamConfigurationStore,
   type TeambitionConfigurationAuditRecord,
 } from './team-configuration-store.js';
+import { TeambitionStoreLockError } from './store-file-lock.js';
 import { FileTeambitionStatusDefaultsStore } from './status-defaults-store.js';
 import {
   PanelTeambitionStatusDefaultsService,
@@ -1234,6 +1235,23 @@ export class PanelTeambitionService {
    */
   isIntegratedTeam(teamId: string, instanceId: string): boolean {
     return !!this.teamScope(teamId, '', instanceId)?.defaultProjectId;
+  }
+
+  /**
+   * Runs a native task write under the configuration lock. The lock spans the
+   * guard, duplicate checks and the kernel write, so a concurrent activation
+   * cannot change the effective source between those steps.
+   */
+  async withNativeWriteLock<T>(update: () => T | Promise<T>): Promise<T> {
+    if (!this.resolvedConfig) return update();
+    try {
+      return await this.configurationStore.withNativeWriteLock(update);
+    } catch (error) {
+      if (error instanceof TeambitionStoreLockError) {
+        throw new PanelTeambitionError('TB_CONFIGURATION_STORE_LOCK_BUSY', 503);
+      }
+      throw error;
+    }
   }
 
   /** True when at least one configured team is Teambition-integrated. */

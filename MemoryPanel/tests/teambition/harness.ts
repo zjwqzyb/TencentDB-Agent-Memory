@@ -190,6 +190,8 @@ export interface HarnessOptions {
    * attachments and other Panel state stay in the harness's own directory.
    */
   sharedStoreDirectory?: string;
+  /** Share the page-managed team configuration store across Panel processes. */
+  configurationStorePath?: string;
   /** Tasks visible to both simulated TB accounts, e.g. one task bound by two members. */
   sharedTasks?: TbTaskFixture[];
   /** Enable the simulated write path. Production defaults to false. */
@@ -492,6 +494,7 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
   let dependencyRequestCount = 0;
   let writeVersion = 0;
   let nextTaskNumber = 1;
+  let nextNativeIssueNumber = 1;
   let nextCommentNumber = 1;
   let nextActivityNumber = 1;
   let nextUploadNumber = 1;
@@ -623,6 +626,27 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
       }
       if (action === 'task/list') {
         return ok({ items: localTasks, total: localTasks.length, limit: body.limit ?? 20, offset: body.offset ?? 0 });
+      }
+      if (action === 'issue/create') {
+        const issueInput = body.issue && typeof body.issue === 'object'
+          ? body.issue as { stage?: unknown; assignee_agent_id?: unknown }
+          : {};
+        const stage = typeof issueInput.stage === 'string' ? issueInput.stage : 'todo';
+        const assigneeAgentId = issueInput.assignee_agent_id;
+        const nativeIssue: NativeIssueFixture = {
+          task_id: `task-native-created-${nextNativeIssueNumber}`,
+          team_id: String(body.team_id),
+          title: typeof body.title === 'string' ? body.title : '',
+          status: ['done', 'cancelled'].includes(stage) ? 'completed' : 'running',
+          updated_at: new Date(clock.now).toISOString(),
+          issue: {
+            stage,
+            assignee_agent_id: typeof assigneeAgentId === 'string' ? assigneeAgentId : null,
+          },
+        };
+        nextNativeIssueNumber += 1;
+        localIssues.push(nativeIssue);
+        return ok({ task_id: nativeIssue.task_id, team_id: nativeIssue.team_id });
       }
       if (action === 'task-agent/list') return ok({ items: [] });
       if (action === 'issue/list') {
@@ -1376,6 +1400,9 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
     taskUrlTemplate: options.taskUrlTemplate ?? '',
     publicBaseUrl: options.publicBaseUrl ?? '',
     migrationPath: options.migrationPath ?? '',
+    ...(options.configurationStorePath
+      ? { configurationStorePath: options.configurationStorePath }
+      : {}),
     ...(options.sharedStoreDirectory
       ? {
           bindingStorePath: join(options.sharedStoreDirectory, 'bindings.json'),
