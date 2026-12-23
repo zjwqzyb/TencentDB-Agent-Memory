@@ -260,6 +260,72 @@ export interface TeambitionManagementStatus
   management_source: TeambitionManagementSource;
   default_project_id: string | null;
   candidate: TeambitionCandidateView | null;
+  configuration_revision?: number;
+  project?: TeambitionCandidateProject | null;
+}
+
+export interface TeambitionNativeActivationTask {
+  task_id: string;
+  title: string;
+  stage: string;
+  assignee_agent_id: string | null;
+  session_ids: string[];
+}
+
+export interface TeambitionActivationPreview {
+  configuration_revision: number;
+  management_source: TeambitionManagementSource;
+  project: TeambitionCandidateProject;
+  default_project_id: string;
+  status_map: Record<string, string>;
+  native_tasks: {
+    total: number;
+    claimed: TeambitionNativeActivationTask[];
+    unclaimed_bound: TeambitionNativeActivationTask[];
+    participation_associations: number;
+  };
+  sessions: {
+    total: number;
+    items: Array<{
+      task_id: string;
+      agent_id: string;
+      user_id: string;
+      session_id: string;
+    }>;
+  };
+  impact: {
+    native_task_entry: 'hidden';
+    native_task_writes: 'rejected';
+    default_project_id: string;
+    allowed_project_ids: string[];
+    history: 'preserved';
+    member_authorization: 'each_member_separately';
+  };
+}
+
+export interface TeambitionActivationResult {
+  configuration_revision: number;
+  management_source: 'page';
+  previous_revision: number;
+  project: Pick<TeambitionCandidateProject, 'id' | 'organization_id'>;
+  default_project_id: string;
+  allowed_project_ids: string[];
+  audit: TeambitionConfigurationAuditView;
+}
+
+export interface TeambitionConfigurationAuditView {
+  request_id: string;
+  instance_id: string;
+  team_id: string;
+  memhub_user_id: string;
+  action: 'activate';
+  organization_id: string;
+  project_id: string;
+  before_revision: number;
+  after_revision: number;
+  result: 'applied' | 'failed';
+  error_code?: string;
+  created_at: string;
 }
 
 export interface TeambitionBindInput {
@@ -691,7 +757,10 @@ export interface TeambitionTraceView extends TeambitionIssueView {
 export interface TeambitionAuthorizedAccess {
   caller: TeambitionCaller;
   memhubUserId: string;
-  scope: TeambitionQueryScope & { instanceId: string };
+  scope: TeambitionQueryScope & {
+    instanceId: string;
+    statusMap?: Record<string, string>;
+  };
   query: TeambitionQueryService;
   authorization: TeambitionAuthorizationIdentity;
   /** False when Panel writes are disabled or the personal grant lacks `task:write`. */

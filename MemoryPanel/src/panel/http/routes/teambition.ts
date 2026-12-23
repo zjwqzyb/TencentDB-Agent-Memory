@@ -1,4 +1,5 @@
 import type { Context, Hono } from 'hono';
+import { randomUUID } from 'node:crypto';
 import type { PanelDeps } from '../../panel-deps.js';
 import type { TeambitionCaller } from '../../teambition/contracts.js';
 import { PanelTeambitionError, statusForTeambitionCode } from '../../teambition/contracts.js';
@@ -76,6 +77,17 @@ function requiredVersion(body: Record<string, unknown>): number {
   return value as number;
 }
 
+function requiredExpectedRevision(body: Record<string, unknown>): number {
+  const value = body.expected_revision;
+  if (value === undefined) {
+    throw new PanelTeambitionError('MISSING_EXPECTED_REVISION', 400);
+  }
+  if (!Number.isInteger(value) || (value as number) < 0) {
+    throw new PanelTeambitionError('INVALID_EXPECTED_REVISION', 400);
+  }
+  return value as number;
+}
+
 const ISSUE_STAGES = new Set(['backlog', 'todo', 'in_progress', 'in_review', 'done', 'cancelled']);
 
 function requiredStage(body: Record<string, unknown>): string {
@@ -131,6 +143,31 @@ export function registerTeambitionRoutes(api: Hono, deps: PanelDeps): void {
   api.post('/teambition/admin/status', auth, async (c) => {
     const body = await readBody(c);
     return run(c, deps, async () => deps.teambition!.managementStatus(callerFrom(c, body)));
+  });
+
+  api.post('/teambition/admin/activation/preview', auth, async (c) => {
+    const body = await readBody(c);
+    return run(c, deps, async () => deps.teambition!.activationPreview(callerFrom(c, body), {
+      candidateId: requiredId(body, 'candidate_id'),
+      version: requiredVersion(body),
+    }));
+  });
+
+  api.post('/teambition/admin/activation/activate', auth, async (c) => {
+    const body = await readBody(c);
+    return run(c, deps, async () => deps.teambition!.activate(callerFrom(c, body), {
+      candidateId: requiredId(body, 'candidate_id'),
+      version: requiredVersion(body),
+      expectedRevision: requiredExpectedRevision(body),
+      requestId: c.get('reqId') ?? randomUUID(),
+    }));
+  });
+
+  api.post('/teambition/admin/activation/audit', auth, async (c) => {
+    const body = await readBody(c);
+    return run(c, deps, async () => deps.teambition!.activationAudit(callerFrom(c, body), {
+      ...(body.request_id === undefined ? {} : { requestId: optionalId(body, 'request_id') }),
+    }));
   });
 
   api.post('/teambition/status-defaults', auth, async (c) => {
