@@ -23,7 +23,8 @@
 
 ._memory-task-source-heading h2,
 ._memory-task-source-candidate h3,
-._memory-task-source-form h3 {
+._memory-task-source-form h3,
+._memory-task-source-defaults h3 {
   margin: 0;
   color: var(--tea-color-text-primary);
   font-size: 14px;
@@ -124,10 +125,84 @@
   gap: 12px;
 }
 
+._memory-task-source-defaults {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px 0;
+  border-top: 1px solid var(--tea-color-border-primary-default);
+  border-bottom: 1px solid var(--tea-color-border-primary-default);
+}
+
+._memory-task-source-defaults-heading p {
+  margin: 4px 0 0;
+  color: var(--tea-color-text-tertiary);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+._memory-task-source-default-list {
+  border-top: 1px solid var(--tea-color-border-secondary-default);
+}
+
+._memory-task-source-default-row {
+  display: grid;
+  grid-template-columns: minmax(160px, 1fr) minmax(190px, 1.2fr) minmax(160px, 0.8fr);
+  align-items: center;
+  gap: 12px;
+  min-height: 56px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--tea-color-border-secondary-default);
+}
+
+._memory-task-source-default-stage {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+._memory-task-source-default-stage strong {
+  color: var(--tea-color-text-primary);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+._memory-task-source-default-stage span,
+._memory-task-source-default-resolution {
+  color: var(--tea-color-text-secondary);
+  font-size: 12px;
+  line-height: 18px;
+  overflow-wrap: anywhere;
+}
+
+._memory-task-source-default-resolution[data-state='team_default'] {
+  color: #087443;
+}
+
+._memory-task-source-default-resolution[data-state='inactive'],
+._memory-task-source-default-resolution[data-state='ambiguous'],
+._memory-task-source-default-resolution[data-state='unmapped'] {
+  color: #a43c0b;
+}
+
+._memory-task-source-default-actions {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+._memory-task-source-default-actions > :only-child {
+  grid-column: 1 / -1;
+}
+
 @media (max-width: 760px) {
   ._memory-task-source-summary,
   ._memory-task-source-project,
-  ._memory-task-source-form-grid {
+  ._memory-task-source-form-grid,
+  ._memory-task-source-default-row {
     grid-template-columns: minmax(0, 1fr);
   }
 

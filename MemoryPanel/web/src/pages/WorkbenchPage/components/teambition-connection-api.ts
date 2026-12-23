@@ -62,6 +62,27 @@ export interface TeambitionManagementStatus {
   candidate: TeambitionCandidate | null;
 }
 
+export type TeambitionStatusResolution =
+  | 'team_default'
+  | 'unique_candidate'
+  | 'ambiguous'
+  | 'unmapped';
+
+export interface TeambitionStatusDefaultStage {
+  stage: TeambitionIssueStage;
+  candidates: string[];
+  default_status_id: string | null;
+  default_effective: boolean;
+  resolution: TeambitionStatusResolution;
+}
+
+export interface TeambitionStatusDefaultsView {
+  configured: boolean;
+  can_manage: boolean;
+  project_id: string | null;
+  stages: TeambitionStatusDefaultStage[];
+}
+
 export interface TeambitionCandidateStart {
   candidate_id: string;
   version: number;
@@ -143,6 +164,7 @@ export interface TeambitionIssueView {
     project_id: string;
     external_id: string;
     updated: string;
+    tfs_id?: string | null;
     mapped_stage?: TeambitionIssueStage | null;
     is_done: boolean;
     is_archived: boolean;
@@ -226,6 +248,17 @@ export interface TeambitionBindInput {
 export interface TeambitionIssueSource {
   project_id: string;
   external_id: string;
+}
+
+export interface TeambitionIssueUpdateInput {
+  task_id: string;
+  expected_revision: number;
+  updated: string;
+  request_id: string;
+  issue: {
+    stage: TeambitionIssueStage;
+    status_id?: string;
+  };
 }
 
 interface TeambitionStartResult {
@@ -484,6 +517,14 @@ function parseIssueView(value: unknown): TeambitionIssueView {
       project_id: stringValue(external.project_id, 'external.project_id'),
       external_id: stringValue(external.external_id, 'external.external_id'),
       updated: stringValue(external.updated, 'external.updated', true),
+      ...(external.tfs_id === undefined
+        ? {}
+        : {
+            tfs_id:
+              external.tfs_id === null
+                ? null
+                : stringValue(external.tfs_id, 'external.tfs_id'),
+          }),
       ...(mappedStage === undefined ? {} : { mapped_stage: mappedStage }),
       is_done: booleanValue(external.is_done, 'external.is_done'),
       is_archived: booleanValue(external.is_archived, 'external.is_archived'),
@@ -800,6 +841,75 @@ function parseManagementStatus(value: unknown): TeambitionManagementStatus {
   };
 }
 
+const STATUS_DEFAULT_STAGES: TeambitionIssueStage[] = [
+  'backlog',
+  'todo',
+  'in_progress',
+  'in_review',
+  'done',
+  'cancelled',
+];
+
+function parseStatusDefaults(value: unknown): TeambitionStatusDefaultsView {
+  const view = objectValue(value, 'status defaults');
+  const configured = booleanValue(view.configured, 'configured');
+  const projectId = view.project_id;
+  if (
+    projectId !== null &&
+    (typeof projectId !== 'string' || !projectId.trim())
+  ) {
+    throw new Error('Invalid Teambition response field: project_id');
+  }
+  const stages = objectArray(view.stages, 'stages');
+  if (!configured && (projectId !== null || stages.length > 0)) {
+    throw new Error('Invalid Teambition status defaults scope');
+  }
+  if (configured && stages.length !== STATUS_DEFAULT_STAGES.length) {
+    throw new Error('Invalid Teambition status defaults stages');
+  }
+  return {
+    configured,
+    can_manage: booleanValue(view.can_manage, 'can_manage'),
+    project_id: projectId,
+    stages: stages.map((value, index) => {
+      const expectedStage = STATUS_DEFAULT_STAGES[index]!;
+      const stage = parseIssueStage(value.stage, `stages[${index}].stage`);
+      if (configured && stage !== expectedStage) {
+        throw new Error('Invalid Teambition status defaults stage order');
+      }
+      const candidates = stringArray(value.candidates, `stages[${index}].candidates`);
+      const defaultStatusId = value.default_status_id;
+      if (
+        defaultStatusId !== null &&
+        (typeof defaultStatusId !== 'string' || !defaultStatusId.trim())
+      ) {
+        throw new Error(`Invalid Teambition response field: stages[${index}].default_status_id`);
+      }
+      const effective = booleanValue(
+        value.default_effective,
+        `stages[${index}].default_effective`,
+      );
+      const resolution = stringValue(value.resolution, `stages[${index}].resolution`);
+      if (!['team_default', 'unique_candidate', 'ambiguous', 'unmapped'].includes(resolution)) {
+        throw new Error(`Invalid Teambition response field: stages[${index}].resolution`);
+      }
+      if (
+        effective !== (defaultStatusId !== null && candidates.includes(defaultStatusId)) ||
+        (resolution === 'team_default') !== effective
+      ) {
+        throw new Error('Invalid Teambition status defaults resolution');
+      }
+      return {
+        stage,
+        candidates,
+        default_status_id: defaultStatusId,
+        default_effective: effective,
+        resolution: resolution as TeambitionStatusResolution,
+      };
+    }),
+  };
+}
+
 function parseCandidateStart(value: unknown): TeambitionCandidateStart {
   const result = objectValue(value, 'candidate start');
   if (result.status !== 'authorization_pending') {
@@ -958,6 +1068,26 @@ export const teambitionAdminApi = {
   ) => parseCandidate(await post<unknown>('admin/candidates/cancel', teamId, input, signal)),
 };
 
+export const teambitionStatusDefaultsApi = {
+  view: async (teamId: string, signal?: AbortSignal) =>
+    parseStatusDefaults(await post<unknown>('status-defaults', teamId, {}, signal)),
+
+  set: async (
+    teamId: string,
+    input: { stage: TeambitionIssueStage; status_id: string },
+    signal?: AbortSignal,
+  ) => parseStatusDefaults(await post<unknown>('admin/status-defaults', teamId, input, signal)),
+
+  clear: async (
+    teamId: string,
+    input: { stage: TeambitionIssueStage },
+    signal?: AbortSignal,
+  ) =>
+    parseStatusDefaults(
+      await post<unknown>('admin/status-defaults/clear', teamId, input, signal),
+    ),
+};
+
 /** The browser only receives booleans and a one-time authorization URL, never tokens. */
 export const teambitionConnectionApi = {
   status: async (teamId: string, signal?: AbortSignal) =>
@@ -1062,6 +1192,32 @@ export const teambitionConnectionApi = {
         taskId,
         ...(source ? { projectId: source.project_id, externalId: source.external_id } : {}),
       },
+    ),
+
+  updateIssue: async (
+    teamId: string,
+    agentId: string,
+    input: TeambitionIssueUpdateInput,
+    signal?: AbortSignal,
+  ) =>
+    verifyIssueScope(
+      parseIssueView(
+        await post<unknown>(
+          'issue',
+          teamId,
+          {
+            operation: 'update',
+            agent_id: agentId,
+            task_id: input.task_id,
+            expected_revision: input.expected_revision,
+            teambition: { updated: input.updated },
+            request_id: input.request_id,
+            issue: input.issue,
+          },
+          signal,
+        ),
+      ),
+      { teamId, taskId: input.task_id },
     ),
 
   trace: async (teamId: string, agentId: string, taskId: string, signal?: AbortSignal) => {
