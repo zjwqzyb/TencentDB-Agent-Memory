@@ -1578,131 +1578,54 @@ export class PanelTeambitionCollaborationService {
     if (request.issue?.status_id !== undefined) {
       // An invalid explicit completion target is refused before the summary is
       // written, so it can never fall back to a default or leave a half request.
+      const explicitStatusId = request.issue.status_id;
       resolveStatusTarget({
         mapping: this.statusMapping(access.caller.teamId),
         stage: 'done',
-        explicitStatusId: request.issue.status_id,
+        explicitStatusId,
       });
-    }
-    const now = new Date(this.now()).toISOString();
-    const currentClaim = claims[claimIndex]!;
-    const startedAt = currentClaim.claimedAt;
-    // The end is the acceptance time. A clock that went backwards would
-    // place it before the claim, so the completion is refused instead of
-    // recording an impossible interval.
-    const startedMs = Date.parse(startedAt);
-    if (!Number.isFinite(Date.parse(now)) || !Number.isFinite(startedMs) || Date.parse(now) < startedMs) {
-      throw new PanelTeambitionError('TB_CLOCK_SKEW', 409, 'request_failed', {
-        started_at: startedAt,
-        completed_at: now,
-      });
-    }
-    const summary = this.acceptanceSummary({
-      taskId: target.record.taskId,
-      agentId: request.agentId,
-      startedAt,
-      completedAt: now,
-      acceptance: completedItems,
-      evidence,
-      marker,
-    });
-    let writeback: TeambitionAcceptanceRecord['writeback'];
-    let foundComment: TeambitionCommentView | null = null;
-    let write: TeambitionWriteService | undefined;
-    if (!this.config.writeEnabled) {
-      writeback = { state: 'disabled', at: now, detail: 'write_disabled' };
-    } else {
-      this.requireWrite(access);
-      access.assertGrantUnchanged();
-      write = this.writeFactory(access.callTool);
-      try {
-        writeStarted();
-        const result = await write.commentTask({
-          taskId: target.record.externalId,
-          content: summary,
-          expectedUpdated: detail.updated ?? target.link?.updated,
-        });
-        const comments = await write.readComments(target.record.externalId);
-        const found =
-          comments.find((comment) => comment.id === result.commentId) ??
-          comments.find((comment) => comment.content.includes(marker));
-        foundComment = found ?? null;
-        writeback = found
-          ? { state: 'applied', at: now, commentId: found.id }
-          : {
-              state: 'indeterminate',
-              at: now,
-              detail: 'comment_not_found_after_write',
-            };
-      } catch (error) {
-        writeback = {
-          state: 'indeterminate',
-          at: now,
-          detail: error instanceof PanelTeambitionError ? error.code : 'TB_WRITE_FAILED',
-        };
+      if (this.config.writeEnabled) {
+        this.requireWrite(access);
+        let available: Awaited<ReturnType<typeof readTeambitionAvailableStatuses>>;
+        try {
+          available = await readTeambitionAvailableStatuses(
+            access.callTool,
+            target.record.externalId,
+          );
+          access.assertGrantUnchanged();
+        } catch (error) {
+          if (
+            error instanceof PanelTeambitionError &&
+            GRANT_LOST_CODES.has(error.code)
+          ) {
+            throw error;
+          }
+          throw new PanelTeambitionError(
+            'TB_STATUS_TARGET_UNVERIFIED',
+            409,
+            'request_failed',
+            {
+              stage: 'done',
+              status_id: explicitStatusId,
+              reason: 'available_statuses_unreadable',
+            },
+          );
+        }
+        if (!available.statusIds.includes(explicitStatusId)) {
+          throw new PanelTeambitionError(
+            'TB_STATUS_TARGET_UNAVAILABLE',
+            409,
+            'request_failed',
+            {
+              stage: 'done',
+              status_id: explicitStatusId,
+              candidates: available.statusIds,
+            },
+          );
+        }
       }
     }
-    access.assertGrantUnchanged();
-    const summaryTimes = this.summaryTimesState(
-      { startedAt, submittedAt: now },
-      writeback,
-      foundComment,
-    );
-    // The business completion is a separate write, attempted only after the
-    // summary is confirmed. Teambition's completion time is then read from
-    // the task as it stands after that transition, under the same grant. A
-    // failed read says nothing about the writes, which `writeback` and
-    // `transition` report on their own.
-    const completion =
-      writeback.state === 'applied' && write
-        ? await this.transitionToDone(
-            access,
-            target.record,
-            request,
-            target.record.externalId,
-            detail,
-            write,
-            receipt,
-            startedAt,
-          )
-        : {
-            transition: {
-              state: 'skipped' as const,
-              at: new Date(this.now()).toISOString(),
-              status_id: null,
-              detail: this.config.writeEnabled
-                ? `summary_${writeback.state}`
-                : 'write_disabled',
-            },
-            detail,
-            accomplishment: this.observeAccomplishTime(
-              detail,
-              new Date(this.now()).toISOString(),
-              startedAt,
-            ),
-          };
-    // Every branch above, including the ones that sent nothing, must still
-    // run under the grant this request started with before anything is saved.
-    access.assertGrantUnchanged();
-    const acceptance: TeambitionAcceptanceRecord = {
-      taskId: target.record.taskId,
-      teamId: target.record.teamId,
-      requestId: request.requestId!,
-      agentId: request.agentId,
-      userId: access.memhubUserId,
-      state: 'accepted',
-      startedAt,
-      submittedAt: now,
-      items: completedItems,
-      evidence,
-      evidenceSha256: sha256(evidence),
-      summary,
-      remoteUpdated: completion.detail.updated ?? detail.updated ?? target.link?.updated ?? '',
-      writeback,
-      accomplishTime: completion.accomplishment,
-      summaryTimes,
-      transition: completion.transition,
-    };
+    let view!: TeambitionIssueView;
     try {
       await this.store.withClaimLock(this.claimScopeKey(target.record), async () => {
         access.assertGrantUnchanged();
@@ -1721,6 +1644,128 @@ export class PanelTeambitionCollaborationService {
             expected_revision: workItem.revision,
           });
         }
+        const now = new Date(this.now()).toISOString();
+        const startedAt = currentClaim.claimedAt;
+        // The end is the acceptance time. A clock that went backwards would
+        // place it before the claim, so the completion is refused instead of
+        // recording an impossible interval.
+        const startedMs = Date.parse(startedAt);
+        if (
+          !Number.isFinite(Date.parse(now)) ||
+          !Number.isFinite(startedMs) ||
+          Date.parse(now) < startedMs
+        ) {
+          throw new PanelTeambitionError('TB_CLOCK_SKEW', 409, 'request_failed', {
+            started_at: startedAt,
+            completed_at: now,
+          });
+        }
+        const summary = this.acceptanceSummary({
+          taskId: target.record.taskId,
+          agentId: request.agentId,
+          startedAt,
+          completedAt: now,
+          acceptance: completedItems,
+          evidence,
+          marker,
+        });
+        let writeback: TeambitionAcceptanceRecord['writeback'];
+        let foundComment: TeambitionCommentView | null = null;
+        let write: TeambitionWriteService | undefined;
+        if (!this.config.writeEnabled) {
+          writeback = { state: 'disabled', at: now, detail: 'write_disabled' };
+        } else {
+          this.requireWrite(access);
+          access.assertGrantUnchanged();
+          write = this.writeFactory(access.callTool);
+          try {
+            writeStarted();
+            const result = await write.commentTask({
+              taskId: target.record.externalId,
+              content: summary,
+              expectedUpdated: detail.updated ?? target.link?.updated,
+            });
+            const comments = await write.readComments(target.record.externalId);
+            const found =
+              comments.find((comment) => comment.id === result.commentId) ??
+              comments.find((comment) => comment.content.includes(marker));
+            foundComment = found ?? null;
+            writeback = found
+              ? { state: 'applied', at: now, commentId: found.id }
+              : {
+                  state: 'indeterminate',
+                  at: now,
+                  detail: 'comment_not_found_after_write',
+                };
+          } catch (error) {
+            writeback = {
+              state: 'indeterminate',
+              at: now,
+              detail: error instanceof PanelTeambitionError ? error.code : 'TB_WRITE_FAILED',
+            };
+          }
+        }
+        access.assertGrantUnchanged();
+        const summaryTimes = this.summaryTimesState(
+          { startedAt, submittedAt: now },
+          writeback,
+          foundComment,
+        );
+        // The business completion is a separate write, attempted only after the
+        // summary is confirmed. Teambition's completion time is then read from
+        // the task as it stands after that transition, under the same grant. A
+        // failed read says nothing about the writes, which `writeback` and
+        // `transition` report on their own.
+        const completion =
+          writeback.state === 'applied' && write
+            ? await this.transitionToDone(
+                access,
+                target.record,
+                request,
+                target.record.externalId,
+                detail,
+                write,
+                receipt,
+                startedAt,
+              )
+            : {
+                transition: {
+                  state: 'skipped' as const,
+                  at: new Date(this.now()).toISOString(),
+                  status_id: null,
+                  detail: this.config.writeEnabled
+                    ? `summary_${writeback.state}`
+                    : 'write_disabled',
+                },
+                detail,
+                accomplishment: this.observeAccomplishTime(
+                  detail,
+                  new Date(this.now()).toISOString(),
+                  startedAt,
+                ),
+              };
+        // Every branch above, including the ones that sent nothing, must still
+        // run under the grant this request started with before anything is saved.
+        access.assertGrantUnchanged();
+        const acceptance: TeambitionAcceptanceRecord = {
+          taskId: target.record.taskId,
+          teamId: target.record.teamId,
+          requestId: request.requestId!,
+          agentId: request.agentId,
+          userId: access.memhubUserId,
+          state: 'accepted',
+          startedAt,
+          submittedAt: now,
+          items: completedItems,
+          evidence,
+          evidenceSha256: sha256(evidence),
+          summary,
+          remoteUpdated: completion.detail.updated ?? detail.updated ?? target.link?.updated ?? '',
+          writeback,
+          accomplishTime: completion.accomplishment,
+          summaryTimes,
+          transition: completion.transition,
+        };
         const ownClaims = this.store.getClaims(target.record.taskId);
         const ownClaimIndex = ownClaims.findIndex(
           (claim) =>
@@ -1753,6 +1798,25 @@ export class PanelTeambitionCollaborationService {
             updatedAt: now,
           },
         );
+        receipt.taskId = target.record.taskId;
+        receipt.resultRef = {
+          taskId: target.record.taskId,
+          commentId: writeback.commentId,
+          remoteUpdated: acceptance.remoteUpdated,
+        };
+        view = await this.buildView({
+          access,
+          caller: access.caller,
+          record: target.record,
+          link: target.link,
+          detail: completion.detail,
+          agentId: request.agentId,
+          userId: access.memhubUserId,
+          includeChildren: true,
+          readinessMode: 'full',
+          acceptance,
+          accomplishObservation: completion.accomplishment,
+        });
       });
     } catch (error) {
       if (error instanceof TeambitionClaimLockError) {
@@ -1760,25 +1824,7 @@ export class PanelTeambitionCollaborationService {
       }
       throw error;
     }
-    receipt.taskId = target.record.taskId;
-    receipt.resultRef = {
-      taskId: target.record.taskId,
-      commentId: writeback.commentId,
-      remoteUpdated: acceptance.remoteUpdated,
-    };
-    return this.buildView({
-      access,
-      caller: access.caller,
-      record: target.record,
-      link: target.link,
-      detail: completion.detail,
-      agentId: request.agentId,
-      userId: access.memhubUserId,
-      includeChildren: true,
-      readinessMode: 'full',
-      acceptance,
-      accomplishObservation: completion.accomplishment,
-    });
+    return view;
   }
 
   /**

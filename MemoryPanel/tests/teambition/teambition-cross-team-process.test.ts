@@ -160,6 +160,82 @@ describe('cross-process Teambition claims', () => {
     }
   }, 30_000);
 
+  it('lets only completion operate the original claim when release races from another process', async () => {
+    const sharedStoreDirectory = mkdtempSync(join(tmpdir(), 'tb64-complete-release-'));
+    directories.push(sharedStoreDirectory);
+    const claimant = await startWorker({
+      teamId: 'team-a',
+      agentId: 'agent-a',
+      user: 'a',
+      sharedStoreDirectory,
+    });
+    const releaser = await startWorker({
+      teamId: 'team-a',
+      agentId: 'agent-b',
+      user: 'b',
+      sharedStoreDirectory,
+      prepare: false,
+    });
+
+    const bound = nextMessage<WorkerResponse & { type: 'bind-result' }>(
+      releaser.child,
+      'bind-result',
+    );
+    releaser.child.send({ type: 'bind', externalId: 'task-cross-team-process' });
+    expect((await bound).status).toBe(200);
+
+    const claimed = nextMessage<WorkerResponse & { type: 'claim-result' }>(
+      claimant.child,
+      'claim-result',
+    );
+    claimant.child.send({ type: 'claim', requestId: 'claim-before-complete-release-race' });
+    expect((await claimed).status).toBe(200);
+
+    const paused = nextMessage(claimant.child, 'paused');
+    const completed = nextMessage<WorkerResponse & { type: 'complete-result' }>(
+      claimant.child,
+      'complete-result',
+    );
+    claimant.child.send({
+      type: 'complete',
+      requestId: 'complete-before-release-race',
+      expectedRevision: 1,
+      pauseBeforeWrite: true,
+    });
+    await paused;
+
+    const released = nextMessage<WorkerResponse & { type: 'release-result' }>(
+      releaser.child,
+      'release-result',
+    );
+    releaser.child.send({
+      type: 'release',
+      requestId: 'release-during-complete-race',
+      expectedRevision: 1,
+      reason: 'testing completion and release ownership',
+    });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    claimant.child.send({ type: 'resume' });
+    const completeResult = await completed;
+    const releaseResult = await released;
+    expect(completeResult.status).toBe(200);
+    expect(completeResult.body!.data!.acceptance!.writeback.state).toBe('applied');
+    expect(completeResult.body!.data!.work_item).toMatchObject({ stage: 'done' });
+    expect(releaseResult.status).toBe(409);
+    expect(releaseResult.body!.message).toBe('TB_NOT_CLAIMED');
+
+    const observed = nextMessage<WorkerResponse & { type: 'get-result' }>(
+      claimant.child,
+      'get-result',
+    );
+    claimant.child.send({ type: 'get' });
+    const view = (await observed).body!.data!;
+    expect(view.work_item).toMatchObject({ stage: 'done' });
+    expect(view.acceptance).not.toBeNull();
+    expect(view.external).toMatchObject({ is_done: true });
+  }, 30_000);
+
   it('keeps a claim when another process commits an ordinary write from its old snapshot', async () => {
     const sharedStoreDirectory = mkdtempSync(join(tmpdir(), 'tb64-cross-process-write-'));
     directories.push(sharedStoreDirectory);

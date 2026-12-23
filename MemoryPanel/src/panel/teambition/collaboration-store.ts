@@ -248,8 +248,10 @@ export class FileTeambitionCollaborationStore {
 
   /**
    * Serializes claim transitions between Panel processes that share this
-   * store. The callback must only perform local reads and writes; Teambition
-   * calls stay outside the lock. The store is reloaded after the lock is won.
+   * store. Completion intentionally holds this lock across its Teambition
+   * writes so release cannot interleave with the original claim. Other
+   * callbacks should keep Teambition calls outside the lock. The store is
+   * reloaded after the lock is won.
    */
   async withClaimLock<T>(scopeKey: string, update: () => T | Promise<T>): Promise<T> {
     if (!CLAIM_SCOPE_KEY.test(scopeKey)) throw new Error('invalid Teambition claim scope');

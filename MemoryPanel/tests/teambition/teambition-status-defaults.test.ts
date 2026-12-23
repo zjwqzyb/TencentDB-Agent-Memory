@@ -420,6 +420,62 @@ describe('Teambition writeback status targets', () => {
     expect(after.claim!.state).toBe('claimed');
   });
 
+  it('rejects a mapped completion status unavailable to the operator before the summary write', async () => {
+    const h = await connected([
+      {
+        ...SHARED_MAPPING,
+        statusMap: {
+          start: 'todo',
+          dev: 'in_progress',
+          joint: 'in_progress',
+          first: 'done',
+          second: 'done',
+          cancelled: 'cancelled',
+        },
+      },
+    ]);
+    const created = await createTask(h, 'Unavailable completion target');
+    const taskId = created.task_id as string;
+    h.setAvailableStatuses(created.external!.external_id, ['first']);
+    const claimed = await h.post('issue', 'a', {
+      operation: 'claim',
+      agent_id: 'agent-a',
+      task_id: taskId,
+      expected_revision: created.work_item.revision,
+      request_id: requestId('claim'),
+    });
+    expect(claimed.response.status).toBe(200);
+    const comments = h.mcpCalls.filter((call) => call.tool === 'teambition.task.comment').length;
+    const statusWriteCount = statusWrites(h);
+
+    const refused = await h.post('issue', 'a', {
+      operation: 'complete',
+      agent_id: 'agent-a',
+      task_id: taskId,
+      expected_revision: claimed.body.data!.work_item.revision,
+      issue: {
+        acceptance: [{ text: 'A', done: true }],
+        evidence: 'verified',
+        status_id: 'second',
+      },
+      request_id: requestId('complete'),
+    });
+
+    expect(refused.response.status).toBe(409);
+    expect(refused.body.message).toBe('TB_STATUS_TARGET_UNAVAILABLE');
+    expect(refused.body.data).toEqual({
+      stage: 'done',
+      status_id: 'second',
+      candidates: ['first'],
+    });
+    expect(h.mcpCalls.filter((call) => call.tool === 'teambition.task.comment')).toHaveLength(comments);
+    expect(statusWrites(h)).toBe(statusWriteCount);
+    const after = await get(h, taskId);
+    expect(after.acceptance).toBeNull();
+    expect(after.claim!.state).toBe('claimed');
+    expect(after.external.tfs_id).toBe('start');
+  });
+
   it('lets members read defaults but only managers change them', async () => {
     const h = await connected();
     h.memberRoles.set('usr-b', 'member');
