@@ -345,7 +345,10 @@ export interface TeambitionHarness {
    * Without an override every mapped status except the current one is offered.
    * `null` answers with a shape the Panel cannot recognise.
    */
-  setAvailableStatuses(taskId: string, statuses: string[] | null): void;
+  setAvailableStatuses(
+    taskId: string,
+    statuses: Array<string | Record<string, unknown>> | null,
+  ): void;
   /** OAuth code -> Teambition user. Change it to simulate another TB account. */
   oauthAccount(code: HarnessUser, tbUserId: string): void;
   advance(milliseconds: number): void;
@@ -409,7 +412,7 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
   const members = new Set(['usr-a', 'usr-b']);
   const memberStatus = new Map<string, string>([['usr-a', 'active'], ['usr-b', 'active']]);
   const memberRoles = new Map<string, string>([['usr-a', 'admin'], ['usr-b', 'admin']]);
-  const availableStatuses = new Map<string, string[] | null>();
+  const availableStatuses = new Map<string, Array<string | Record<string, unknown>> | null>();
   let teamOwnerUserId = 'usr-a';
   let teamStatus = 'active';
   const tokenUsers = new Map<string, string>();
@@ -778,7 +781,9 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
             structuredContent = {
               result: {
                 currentStatus: task.tfsId,
-                options: offered.map((id) => ({ taskflowstatusId: id })),
+                options: offered.map((option) =>
+                  typeof option === 'string' ? { taskflowstatusId: option } : option,
+                ),
               },
             };
           }
