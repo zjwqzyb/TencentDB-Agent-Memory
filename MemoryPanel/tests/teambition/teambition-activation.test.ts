@@ -664,6 +664,53 @@ describe('Teambition team project activation', () => {
     expect(status.body.message).toBe('TB_CONFIGURATION_UNAVAILABLE');
   });
 
+  it('rejects a committed version-two file with semantically invalid records', async () => {
+    const h = harness();
+    const invalid = activeConfiguration('');
+    invalid.version = 2;
+    invalid.commitState = 'committed';
+    invalid.configurations[0]!.statusMap = { tfs: 123 };
+    invalid.audits.push({} as unknown as TeambitionConfigurationAuditRecord);
+    writeFileSync(
+      join(h.directory, 'team-configuration.json'),
+      JSON.stringify(invalid),
+    );
+
+    const status = await h.post('admin/status', 'a', {});
+    expect(status.response.status).toBe(503);
+    expect(status.body.message).toBe('TB_CONFIGURATION_UNAVAILABLE');
+
+    const nativeWrite = await h.app.request('/api/v1/meta/issue/create', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Tdai-Service-Id': 'instance-a',
+        'X-Tdai-User-Key': 'key-a',
+      },
+      body: JSON.stringify({ team_id: 'team-a', title: 'native after invalid config' }),
+    });
+    expect(nativeWrite.status).toBe(503);
+    expect(await nativeWrite.json()).toMatchObject({
+      message: 'TB_CONFIGURATION_UNAVAILABLE',
+    });
+  });
+
+  it('rejects duplicate instance and team records in a configuration file', async () => {
+    const h = harness();
+    const duplicate = activeConfiguration(PROJECT);
+    duplicate.version = 2;
+    duplicate.commitState = 'committed';
+    duplicate.configurations.push({ ...duplicate.configurations[0]!, projectId: 'project-other' });
+    writeFileSync(
+      join(h.directory, 'team-configuration.json'),
+      JSON.stringify(duplicate),
+    );
+
+    const status = await h.post('admin/status', 'a', {});
+    expect(status.response.status).toBe(503);
+    expect(status.body.message).toBe('TB_CONFIGURATION_UNAVAILABLE');
+  });
+
   it('rolls back a primary rename that did not reach the commit marker', async () => {
     const h = harness();
     const previous = activeConfiguration('project-previous');

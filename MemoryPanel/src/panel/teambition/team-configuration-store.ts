@@ -60,6 +60,15 @@ interface ConfigurationTransaction {
   next: ConfigurationFile;
 }
 
+const CONFIGURATION_STAGES = new Set([
+  'backlog',
+  'todo',
+  'in_progress',
+  'in_review',
+  'done',
+  'cancelled',
+]);
+
 /** Page-managed team associations and their audit trail, shared by Panel processes on one host. */
 export class FileTeambitionTeamConfigurationStore {
   private configurations = new Map<string, TeambitionTeamConfigurationRecord>();
@@ -309,7 +318,7 @@ export class FileTeambitionTeamConfigurationStore {
       if (!line) continue;
       try {
         const audit = JSON.parse(line) as TeambitionConfigurationAuditRecord;
-        if (validateAudit(audit)) this.failureAudits.push(audit);
+        if (validateFailureAudit(audit)) this.failureAudits.push(audit);
       } catch {
         // Invalid best-effort audit lines are skipped, not treated as configuration damage.
       }
@@ -443,24 +452,48 @@ function validateFile(file: ConfigurationFile): void {
   ) {
     throw new Error('invalid Teambition team configuration store');
   }
+  const configurationKeys = new Set<string>();
   for (const record of file.configurations) {
     if (
       !record ||
       typeof record.instanceId !== 'string' ||
+      !record.instanceId ||
       typeof record.teamId !== 'string' ||
+      !record.teamId ||
       !Number.isInteger(record.revision) ||
       record.revision < 1 ||
       record.managementSource !== 'page' ||
       !['active', 'disconnected'].includes(record.state) ||
       typeof record.organizationId !== 'string' ||
+      !record.organizationId ||
       typeof record.projectId !== 'string' ||
+      !record.projectId ||
       typeof record.projectName !== 'string' ||
       typeof record.uniqueIdPrefix !== 'string' ||
       !record.statusMap ||
+      typeof record.statusMap !== 'object' ||
+      Array.isArray(record.statusMap) ||
       typeof record.updatedByUserId !== 'string' ||
-      typeof record.updatedAt !== 'string'
+      !record.updatedByUserId ||
+      typeof record.updatedAt !== 'string' ||
+      !record.updatedAt
     ) {
       throw new Error('invalid Teambition team configuration record');
+    }
+    for (const [statusId, stage] of Object.entries(record.statusMap)) {
+      if (!statusId || typeof stage !== 'string' || !CONFIGURATION_STAGES.has(stage)) {
+        throw new Error('invalid Teambition team configuration record');
+      }
+    }
+    const recordKey = key(record.instanceId, record.teamId);
+    if (configurationKeys.has(recordKey)) {
+      throw new Error('duplicate Teambition team configuration record');
+    }
+    configurationKeys.add(recordKey);
+  }
+  for (const audit of file.audits) {
+    if (!validateAudit(audit)) {
+      throw new Error('invalid Teambition team configuration audit');
     }
   }
 }
@@ -481,19 +514,36 @@ function validateAudit(audit: TeambitionConfigurationAuditRecord): boolean {
   return (
     !!audit &&
     typeof audit.requestId === 'string' &&
+    !!audit.requestId &&
     typeof audit.instanceId === 'string' &&
+    !!audit.instanceId &&
     typeof audit.teamId === 'string' &&
+    !!audit.teamId &&
     typeof audit.memhubUserId === 'string' &&
+    !!audit.memhubUserId &&
     audit.action === 'activate' &&
     typeof audit.organizationId === 'string' &&
+    !!audit.organizationId &&
     typeof audit.projectId === 'string' &&
+    !!audit.projectId &&
     Number.isInteger(audit.beforeRevision) &&
     audit.beforeRevision >= 0 &&
     Number.isInteger(audit.afterRevision) &&
     audit.afterRevision >= 0 &&
+    (audit.result === 'applied' || audit.result === 'failed') &&
+    (audit.result !== 'failed' || (typeof audit.errorCode === 'string' && !!audit.errorCode)) &&
+    (audit.result !== 'applied' || audit.errorCode === undefined) &&
+    typeof audit.createdAt === 'string' &&
+    !!audit.createdAt
+  );
+}
+
+function validateFailureAudit(audit: TeambitionConfigurationAuditRecord): boolean {
+  return (
+    validateAudit(audit) &&
     audit.result === 'failed' &&
     typeof audit.errorCode === 'string' &&
-    typeof audit.createdAt === 'string'
+    !!audit.errorCode
   );
 }
 
