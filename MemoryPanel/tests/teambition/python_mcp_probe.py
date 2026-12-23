@@ -5,6 +5,8 @@ usage: python_mcp_probe.py CONNECTION_JSON USER SCENARIO [TASK_ID]
 scenarios
   full     project_session: choices (projects, two task pages) -> confirm_assets ->
            select_team -> select_agent_task with a Teambition selection -> get_project_agent
+  resume   read the existing session state and continue only from its current
+           generation and state; used after authorization changes
   rebind   select_agent_task with a Teambition selection on the already bound session
   select   confirm_assets -> select_team -> select_agent_task with task_id only (fresh session)
   context  get_project_agent on the existing bound session
@@ -173,6 +175,68 @@ def main():
             task_id=("task", "task_id"),
             remote_changed=("task", "remote_changed"),
         )
+    elif scenario == "resume":
+        state_response = session("status")
+        state = pick(state_response.get("data") or {}, ("session", "state"))
+        generation = pick(state_response.get("data") or {}, ("session", "generation"))
+        step(
+            "existing_status",
+            state_response,
+            state=("session", "state"),
+            generation=("session", "generation"),
+        )
+        if state == "asset_confirm":
+            confirmed = session(
+                "confirm_assets",
+                expected_generation=generation,
+                confirmed=True,
+            )
+            step(
+                "confirm_assets",
+                confirmed,
+                state=("session", "state"),
+                generation=("session", "generation"),
+            )
+            state = pick(confirmed.get("data") or {}, ("session", "state"))
+            generation = pick(confirmed.get("data") or {}, ("session", "generation"))
+        if state == "team_select":
+            selected = session(
+                "select_team",
+                expected_generation=generation,
+                team_id=connection["team_id"],
+            )
+            step(
+                "select_team",
+                selected,
+                state=("session", "state"),
+                generation=("session", "generation"),
+            )
+            state = pick(selected.get("data") or {}, ("session", "state"))
+            generation = pick(selected.get("data") or {}, ("session", "generation"))
+        if state == "agent_task_select":
+            bound = session(
+                "select_agent_task",
+                expected_generation=generation,
+                agent_id=profile["agent_id"],
+                teambition=selection,
+            )
+            step(
+                "resume_bind",
+                bound,
+                task_id=("task", "task_id"),
+                title=("task", "title"),
+                remote_changed=("task", "remote_changed"),
+            )
+        elif state == "initialized":
+            step(
+                "context",
+                call("get_project_agent", {"session_id": session_id}),
+                task_id=("task", "task_id"),
+                title=("task", "title"),
+                remote_changed=("task", "remote_changed"),
+            )
+        else:
+            raise SystemExit("cannot resume session state: " + str(state))
     elif scenario == "select":
         if not task_id_argument:
             raise SystemExit("select scenario requires a task_id argument")

@@ -217,6 +217,90 @@ describe('Teambition harness over real HTTP with the Python MCP adapter', () => 
     expect(otherContext.task_id).toBe(sharedTaskId);
     expect(harness!.mcpCalls.slice(before).some((call) => call.token === 'access-b' && call.tool === 'teambition.task.query')).toBe(true);
   });
+
+  it('routes a page-activated team through the Python adapter and isolates a disconnected member', async (ctx) => {
+    if (blocked) return ctx.skip(blocked);
+    const pageHarness = createTeambitionHarness({
+      scopes: [],
+      writeEnabled: true,
+      attachmentWriteEnabled: true,
+      sharedTasks: [taskFixture({
+        id: 'task-shared',
+        content: 'Page-managed shared task',
+        note: 'Page-managed shared task body',
+      })],
+    });
+    try {
+      const pending = await pageHarness.startCandidate('a', PROJECT, { organizationId: ORG });
+      await pageHarness.callback(pending);
+      const confirmed = await pageHarness.post('admin/candidates/confirm', 'a', {
+        candidate_id: pending.candidateId,
+        version: pending.version,
+      });
+      expect(confirmed.response.status).toBe(200);
+      const activated = await pageHarness.post('admin/activation/activate', 'a', {
+        candidate_id: pending.candidateId,
+        version: pending.version,
+        expected_revision: 0,
+      });
+      expect(activated.response.status).toBe(200);
+
+      const pageConnectionFile = join(pageHarness.directory, 'connection-page.json');
+      const pageBaseUrl = (
+        await pageHarness.startServer({ connectionFile: pageConnectionFile, authorize: ['b'] })
+      ).baseUrl;
+
+      const unauthorized = await runProbe(pageConnectionFile, 'a', 'full');
+      const projects = step(unauthorized, 'projects');
+      expect(projects.ok).toBe(false);
+      expect(projects.error).toContain('TB_NOT_CONNECTED');
+
+      const memberB = await runProbe(pageConnectionFile, 'b', 'full');
+      for (const item of memberB.steps) {
+        expect(item, `b ${item.step}: ${item.error ?? ''}`).toMatchObject({ ok: true });
+      }
+
+      await pageHarness.callback(await pageHarness.start('a'));
+      // The failed full probe leaves the real persisted session at
+      // agent_task_select. Resume reads that state instead of clearing it.
+      const resumed = await runProbe(pageConnectionFile, 'a', 'resume');
+      for (const item of resumed.steps) {
+        expect(item, `a resume ${item.step}: ${item.error ?? ''}`).toMatchObject({ ok: true });
+      }
+      const existingStatus = step(resumed, 'existing_status');
+      expect(existingStatus.state).toBe('agent_task_select');
+      const boundTaskId = step(resumed, 'resume_bind').task_id;
+      expect(boundTaskId).toMatch(TASK_ID);
+
+      const before = pageHarness.mcpCalls.length;
+      const disconnected = await fetch(`${pageBaseUrl}${API_PREFIX}/teambition/disconnect`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Tdai-Service-Id': INSTANCE,
+          'X-Tdai-User-Key': 'key-a',
+        },
+        body: JSON.stringify({ team_id: TEAM }),
+      });
+      expect(disconnected.status).toBe(200);
+      expect(((await disconnected.json()) as { data: { connected: boolean } }).data.connected).toBe(false);
+
+      const revoked = await runProbe(pageConnectionFile, 'a', 'context');
+      const revokedContext = step(revoked, 'context');
+      expect(revokedContext.ok).toBe(false);
+      expect(revokedContext.error).toContain('TB_NOT_CONNECTED');
+      expect(pageHarness.mcpCalls.slice(before).filter((call) => call.token === 'access-a')).toHaveLength(0);
+
+      const other = await runProbe(pageConnectionFile, 'b', 'context');
+      const otherContext = step(other, 'context');
+      expect(otherContext.ok).toBe(true);
+      expect(otherContext.task_id).toBe(boundTaskId);
+      expect(pageHarness.mcpCalls.slice(before).some((call) => call.token === 'access-b')).toBe(true);
+    } finally {
+      await pageHarness.closeServer();
+      pageHarness.dispose();
+    }
+  });
 });
 
 describe('Teambition historical task-* resolution over real HTTP with the Python MCP adapter', () => {
