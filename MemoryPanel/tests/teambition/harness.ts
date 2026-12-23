@@ -215,6 +215,11 @@ export interface HarnessOptions {
   migrationPath?: string;
   /** Replaces the official write adapter around the same simulated MCP. */
   writeFactory?: TeambitionWriteServiceFactory;
+  /**
+   * Simulated TB project-management role data. The verifier is server-side
+   * and keyed by the authenticated TB user id; callers never self-report it.
+   */
+  projectManagers?: Record<string, string[]>;
 }
 
 export function taskFixture(overrides: Partial<TbTaskFixture> = {}): TbTaskFixture {
@@ -258,6 +263,7 @@ export function teambitionConfig(
     bindingStorePath: join(directory, 'bindings.json'),
     collaborationStorePath: join(directory, 'collaboration.json'),
     statusDefaultsStorePath: join(directory, 'status-defaults.json'),
+    statusMappingStorePath: join(directory, 'status-mapping.json'),
     configurationStorePath: join(directory, 'team-configuration.json'),
     secret: 'test-only-teambition-secret',
     stateTtlSeconds: 300,
@@ -1482,6 +1488,7 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
           bindingStorePath: join(options.sharedStoreDirectory, 'bindings.json'),
           collaborationStorePath: join(options.sharedStoreDirectory, 'collaboration.json'),
           statusDefaultsStorePath: join(options.sharedStoreDirectory, 'status-defaults.json'),
+          statusMappingStorePath: join(options.sharedStoreDirectory, 'status-mapping.json'),
         }
       : {}),
   };
@@ -1501,6 +1508,10 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
     now: () => clock.now,
     attachmentRoot: join(directory, 'attachments'),
     writeFactory: options.writeFactory,
+    projectManagementVerifier: options.projectManagers === undefined
+      ? undefined
+      : async ({ tbUserId, projectId }) =>
+          options.projectManagers?.[tbUserId]?.includes(projectId) ?? false,
   });
   let server: HarnessServer | undefined;
   let httpServer: ReturnType<typeof serve> | undefined;
@@ -1709,6 +1720,10 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
         now: () => clock.now,
         attachmentRoot: join(directory, 'attachments'),
         writeFactory: options.writeFactory,
+        projectManagementVerifier: options.projectManagers === undefined
+          ? undefined
+          : async ({ tbUserId, projectId }) =>
+              options.projectManagers?.[tbUserId]?.includes(projectId) ?? false,
       });
       config = nextConfig;
       teambition = nextService;
