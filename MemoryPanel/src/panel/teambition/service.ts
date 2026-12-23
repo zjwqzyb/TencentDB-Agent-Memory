@@ -26,6 +26,10 @@ import {
   type TeambitionCandidateView,
   type TeambitionCandidateProject,
   type TeambitionCandidateFailure,
+  type TeambitionActivationPreview,
+  type TeambitionActivationResult,
+  type TeambitionConfigurationAuditView,
+  type TeambitionManagementSource,
   type TeambitionContextInput,
   type TeambitionConnectionView,
   type TeambitionDiagnostic,
@@ -65,6 +69,11 @@ import {
 } from './official-mcp.js';
 import { loadCreateUserTbQueryService } from './query-loader.js';
 import { PanelTeambitionCollaborationService } from './collaboration-service.js';
+import {
+  FileTeambitionTeamConfigurationStore,
+  type TeambitionConfigurationAuditRecord,
+} from './team-configuration-store.js';
+import { TeambitionStoreLockError } from './store-file-lock.js';
 import { FileTeambitionStatusDefaultsStore } from './status-defaults-store.js';
 import {
   PanelTeambitionStatusDefaultsService,
@@ -164,6 +173,7 @@ type PanelTeambitionScope = TeambitionQueryScope & {
   instanceId: string;
   /** Set for an integrated team; every task operation stays inside this project. */
   defaultProjectId?: string;
+  statusMap?: Record<string, string>;
 };
 
 export interface PanelTeambitionDependencies {
@@ -201,7 +211,7 @@ export class PanelTeambitionService {
   private grantStoreInstance: TeambitionGrantStore | undefined;
   private bindingStoreInstance: TeambitionBindingStore | undefined;
   private statusDefaultsStoreInstance: FileTeambitionStatusDefaultsStore | undefined;
-  private migrationStoreInstance: TeambitionMigrationStore | undefined;
+  private configurationStoreInstance: FileTeambitionTeamConfigurationStore | undefined;
   private readonly resolvedConfig: ResolvedTeambitionConfig | null;
   private readonly pending = new Map<string, PendingAuthorization>();
   private readonly candidatePending = new Map<string, PendingCandidateAuthorization>();
@@ -235,23 +245,12 @@ export class PanelTeambitionService {
       this.logger.warn('Teambition personal authorization is closed because configuration is invalid');
       this.resolvedConfig = null;
     }
-    // Enabled: load both stores now so a damaged file fails closed at startup and
-    // is never overwritten. Disabled: the files are not read at all, so an old
-    // damaged mapping cannot stop the rest of Panel from starting.
+    // Enabled: grant and binding stores are loaded now so damaged files fail
+    // closed. Migration mapping is loaded per resolve against the effective
+    // team configuration, because page-managed scopes change without restart.
     if (this.config.enabled) {
       void this.grantStore;
       void this.bindingStore;
-      try {
-        this.loadMigrationStore();
-      } catch (err) {
-        // A bad mapping closes historical resolution only; the reason is safe
-        // to log because it names an entry and a rule, never a tenant id.
-        if (!(err instanceof TeambitionMigrationError)) throw err;
-        this.logger.warn(
-          'Teambition migration mapping is invalid; historical task resolution is closed',
-          { reason: err.message },
-        );
-      }
     }
   }
 
@@ -267,23 +266,25 @@ export class PanelTeambitionService {
     return this.bindingStoreInstance;
   }
 
+  private get configurationStore(): FileTeambitionTeamConfigurationStore {
+    this.configurationStoreInstance ??= new FileTeambitionTeamConfigurationStore(
+      this.config.configurationStorePath ??
+        `${this.config.bindingStorePath.replace(/\.json$/, '')}.team-configuration.json`,
+    );
+    return this.configurationStoreInstance;
+  }
+
   /**
    * The migration mapping is optional. When a path is configured the file is
    * read once and validated against the team scopes; an invalid file closes
    * historical resolution instead of serving a partial or contradictory map.
    */
-  private loadMigrationStore(): TeambitionMigrationStore | null {
+  private loadMigrationStore(instanceId: string): TeambitionMigrationStore | null {
     if (!this.config.migrationPath || !this.resolvedConfig) return null;
-    if (this.migrationStoreInstance) return this.migrationStoreInstance;
-    this.migrationStoreInstance = loadTeambitionMigrationStore(
+    return loadTeambitionMigrationStore(
       this.config.migrationPath,
-      this.resolvedConfig.teamScopes,
+      this.effectiveTeamScopes(instanceId),
     );
-    this.logger.info(
-      'Teambition migration mapping loaded',
-      { links: this.migrationStoreInstance.size },
-    );
-    return this.migrationStoreInstance;
   }
 
   /** Collaboration facade for the unified issue endpoint and trace. */
@@ -335,15 +336,14 @@ export class PanelTeambitionService {
     const memhubUserId = await this.authenticateTeamMember(caller);
     const management = await this.readTeamManagement(caller, memhubUserId);
     const scope = this.teamScope(caller.teamId, memhubUserId, caller.instanceId);
-    const configured = this.resolvedConfig.teamScopes.get(caller.teamId);
     return {
       memhubUserId,
       canManage: management.canManage,
       scope:
-        scope && configured
+        scope
           ? {
               projectId: scope.defaultProjectId ?? (scope.projectIds.length === 1 ? scope.projectIds[0]! : null),
-              statusMap: configured.statusMap ?? {},
+              statusMap: scope.statusMap ?? {},
             }
           : null,
     };
@@ -387,7 +387,13 @@ export class PanelTeambitionService {
     const memhubUserId = await this.authenticateTeamMember(caller);
     const management = await this.readTeamManagement(caller, memhubUserId);
     const scope = this.teamScope(caller.teamId, memhubUserId, caller.instanceId);
-    const configured = !!scope;
+    const record = this.configurationStore.get(caller.instanceId, caller.teamId);
+    const managementSource: TeambitionManagementSource = record
+      ? 'page'
+      : this.resolvedConfig.teamScopes.has(caller.teamId)
+        ? 'deployment'
+        : 'none';
+    const configured = !!scope || !!record;
     const candidate = management.canManage
       ? this.currentCandidateRecord(caller, memhubUserId)
       : null;
@@ -396,10 +402,204 @@ export class PanelTeambitionService {
       connected: configured ? this.memberConnected(scope!) : false,
       oauth_available: true,
       can_manage: management.canManage,
-      management_source: configured ? 'deployment' : 'none',
+      management_source: managementSource,
       default_project_id: scope?.defaultProjectId ?? null,
+      ...(record ? { configuration_revision: record.revision } : {}),
+      ...(record?.state === 'active'
+        ? {
+            project: {
+              id: record.projectId,
+              organization_id: record.organizationId,
+              name: record.projectName,
+              unique_id_prefix: record.uniqueIdPrefix,
+            },
+          }
+        : {}),
       candidate: candidate ? this.candidateView(candidate) : null,
     };
+  }
+
+  /** Shows the immutable impact of the first page-managed activation. */
+  async activationPreview(
+    caller: TeambitionCaller,
+    input: { candidateId: string; version: number },
+  ): Promise<TeambitionActivationPreview> {
+    const memhubUserId = await this.requireTeamManager(caller);
+    const candidate = this.verifiedCandidate(caller, memhubUserId, input);
+    this.assertConfigurationAvailableForActivation(caller);
+    const record = this.configurationStore.get(caller.instanceId, caller.teamId);
+    const impact = await this.nativeActivationImpact(caller);
+    return {
+      configuration_revision: record?.revision ?? 0,
+      management_source: record ? 'page' : 'none',
+      project: candidate.project!,
+      default_project_id: candidate.projectId,
+      status_map: record?.statusMap ?? {},
+      ...impact,
+      impact: {
+        native_task_entry: 'hidden',
+        native_task_writes: 'rejected',
+        default_project_id: candidate.projectId,
+        allowed_project_ids: [candidate.projectId],
+        history: 'preserved',
+        member_authorization: 'each_member_separately',
+      },
+    };
+  }
+
+  /** Persists the first page-managed association and makes it effective immediately. */
+  async activate(
+    caller: TeambitionCaller,
+    input: {
+      candidateId: string;
+      version: number;
+      expectedRevision: number;
+      requestId: string;
+    },
+  ): Promise<TeambitionActivationResult> {
+    const memhubUserId = await this.authenticateTeamMember(caller);
+    try {
+      return await this.activateInternal(caller, input, memhubUserId);
+    } catch (err) {
+      if (err instanceof PanelTeambitionError) {
+        if (err.details) err.details.request_id = input.requestId;
+        this.appendActivationFailure(caller, input, memhubUserId, err.code);
+      }
+      throw err;
+    }
+  }
+
+  private async activateInternal(
+    caller: TeambitionCaller,
+    input: {
+      candidateId: string;
+      version: number;
+      expectedRevision: number;
+      requestId: string;
+    },
+    expectedUserId: string,
+  ): Promise<TeambitionActivationResult> {
+    const memhubUserId = await this.requireTeamManager(caller, expectedUserId);
+    let candidate = this.verifiedCandidate(caller, memhubUserId, input);
+    const identity = await this.verifyTeambitionUser(
+      candidate.tokenSet!.accessToken,
+      candidate.project?.organization_id ?? candidate.requestedOrganizationId ?? undefined,
+    );
+    if (identity.userId !== candidate.tbUserId) {
+      throw new PanelTeambitionError('TB_CANDIDATE_CHANGED', 409, 'authorization_changed');
+    }
+    const project = await this.readCandidateProject(candidate, identity, candidate.tokenSet!);
+    if (
+      project.id !== candidate.projectId ||
+      project.organization_id !== candidate.project?.organization_id
+    ) {
+      throw new PanelTeambitionError('TB_CANDIDATE_CHANGED', 409, 'authorization_changed');
+    }
+    await this.requireTeamManager(caller, memhubUserId);
+    candidate = this.verifiedCandidate(caller, memhubUserId, input);
+    this.assertConfigurationAvailableForActivation(caller);
+    await this.assertNoNativeClaims(caller);
+
+    const record = await this.configurationStore.activate({
+      instanceId: caller.instanceId,
+      teamId: caller.teamId,
+      expectedRevision: input.expectedRevision,
+      organizationId: project.organization_id,
+      project,
+      userId: memhubUserId,
+      requestId: input.requestId,
+      now: new Date(this.now()).toISOString(),
+      beforeCommit: async () => {
+        await this.requireTeamManager(caller, memhubUserId);
+        this.verifiedCandidate(caller, memhubUserId, input);
+        this.assertConfigurationAvailableForActivation(caller);
+        await this.assertNoNativeClaims(caller);
+      },
+    });
+    this.removeCandidateForOwner(
+      candidateOwnerKey(caller.instanceId, caller.teamId, memhubUserId),
+    );
+    return {
+      configuration_revision: record.revision,
+      management_source: 'page',
+      previous_revision: record.revision - 1,
+      project: { id: project.id, organization_id: project.organization_id },
+      default_project_id: project.id,
+      allowed_project_ids: [project.id],
+      audit: this.auditView(this.configurationStore.auditsFor(
+        caller.instanceId,
+        caller.teamId,
+        input.requestId,
+      )[0]!),
+    };
+  }
+
+  /** Audits are administrator-visible and contain no OAuth credentials. */
+  async activationAudit(
+    caller: TeambitionCaller,
+    input: { requestId?: string },
+  ): Promise<{ items: TeambitionConfigurationAuditView[] }> {
+    await this.requireTeamManager(caller);
+    return {
+      items: this.configurationStore.auditsFor(
+        caller.instanceId,
+        caller.teamId,
+        input.requestId,
+      ).map((audit) => this.auditView(audit)),
+    };
+  }
+
+  private auditView(audit: TeambitionConfigurationAuditRecord): TeambitionConfigurationAuditView {
+    return {
+      request_id: audit.requestId,
+      instance_id: audit.instanceId,
+      team_id: audit.teamId,
+      memhub_user_id: audit.memhubUserId,
+      action: audit.action,
+      organization_id: audit.organizationId,
+      project_id: audit.projectId,
+      before_revision: audit.beforeRevision,
+      after_revision: audit.afterRevision,
+      result: audit.result,
+      ...(audit.errorCode ? { error_code: audit.errorCode } : {}),
+      created_at: audit.createdAt,
+    };
+  }
+
+  private appendActivationFailure(
+    caller: TeambitionCaller,
+    input: { candidateId: string; requestId: string },
+    memhubUserId: string,
+    errorCode: string,
+  ): void {
+    const candidate = this.candidates.get(input.candidateId);
+    const candidateForThisRequest =
+      candidate &&
+      candidate.instanceId === caller.instanceId &&
+      candidate.teamId === caller.teamId &&
+      candidate.memhubUserId === memhubUserId
+        ? candidate
+        : null;
+    let beforeRevision = 0;
+    try {
+      beforeRevision = this.configurationStore.get(caller.instanceId, caller.teamId)?.revision ?? 0;
+    } catch {
+      beforeRevision = 0;
+    }
+    this.configurationStore.appendFailure({
+      instanceId: caller.instanceId,
+      teamId: caller.teamId,
+      memhubUserId,
+      organizationId: candidateForThisRequest?.project?.organization_id ??
+        candidateForThisRequest?.requestedOrganizationId ??
+        '',
+      projectId: candidateForThisRequest?.projectId ?? '',
+      beforeRevision,
+      afterRevision: beforeRevision,
+      errorCode,
+      requestId: input.requestId,
+      now: new Date(this.now()).toISOString(),
+    });
   }
 
   /**
@@ -633,6 +833,213 @@ export class PanelTeambitionService {
     return record;
   }
 
+  private verifiedCandidate(
+    caller: TeambitionCaller,
+    memhubUserId: string,
+    input: { candidateId: string; version: number },
+  ): CandidateRecord & { project: TeambitionCandidateProject; tokenSet: TokenSet; tbUserId: string } {
+    this.pruneCandidateState();
+    const record = this.candidateForCaller(caller, memhubUserId, input.candidateId);
+    this.assertCandidateRecordCurrent(record);
+    if (record.version !== input.version || record.status !== 'confirmed') {
+      throw new PanelTeambitionError('TB_CANDIDATE_CHANGED', 409, 'authorization_changed');
+    }
+    if (record.expiresAt <= this.now()) {
+      throw new PanelTeambitionError('TB_CANDIDATE_NOT_FOUND', 404);
+    }
+    if (!record.project || !record.tokenSet || !record.tbUserId) {
+      throw new PanelTeambitionError('TB_CANDIDATE_CHANGED', 409, 'authorization_changed');
+    }
+    return record as CandidateRecord & {
+      project: TeambitionCandidateProject;
+      tokenSet: TokenSet;
+      tbUserId: string;
+    };
+  }
+
+  private assertConfigurationAvailableForActivation(caller: TeambitionCaller): void {
+    if (!this.resolvedConfig || !this.config.enabled) {
+      throw new PanelTeambitionError('TB_OAUTH_DISABLED', 503);
+    }
+    if (this.configurationStore.isDegraded()) {
+      throw new PanelTeambitionError('TB_CONFIGURATION_STORE_INVALID', 503);
+    }
+    if (this.resolvedConfig.teamScopes.has(caller.teamId)) {
+      throw new PanelTeambitionError('TB_DEPLOYMENT_MANAGED', 409);
+    }
+    const record = this.configurationStore.get(caller.instanceId, caller.teamId);
+    if (record?.state === 'active') {
+      throw new PanelTeambitionError('TB_ALREADY_ACTIVE', 409, 'request_failed', {
+        current_revision: record.revision,
+      });
+    }
+  }
+
+  private async nativeActivationImpact(caller: TeambitionCaller): Promise<
+    Pick<TeambitionActivationPreview, 'native_tasks' | 'sessions'>
+  > {
+    const context = this.callContext(caller);
+    const issues = await this.listNativeIssues(caller.teamId, context);
+    const participations = await this.listNativeParticipations(caller.teamId, context);
+    const participationsByTask = new Map<string, typeof participations>();
+    for (const participation of participations) {
+      const existing = participationsByTask.get(participation.task_id) ?? [];
+      existing.push(participation);
+      participationsByTask.set(participation.task_id, existing);
+    }
+    const sessionItems: TeambitionActivationPreview['sessions']['items'] = [];
+    let participationAssociations = 0;
+    for (const participation of participations) {
+      participationAssociations += 1;
+      const sessionId = participation.session_id;
+      if (sessionId) {
+        sessionItems.push({
+          task_id: participation.task_id,
+          agent_id: participation.agent_id,
+          user_id: participation.user_id,
+          session_id: sessionId,
+        });
+      }
+    }
+    const claimed: TeambitionActivationPreview['native_tasks']['claimed'] = [];
+    const unclaimedBound: TeambitionActivationPreview['native_tasks']['unclaimed_bound'] = [];
+    for (const issue of issues) {
+      const records = participationsByTask.get(issue.task_id) ?? [];
+      const sessionIds = [...new Set(records.map((record) => record.session_id).filter(Boolean))] as string[];
+      const task = {
+        task_id: issue.task_id,
+        title: issue.title,
+        stage: issue.stage,
+        assignee_agent_id: issue.assignee_agent_id,
+        session_ids: sessionIds,
+      };
+      const open = !['done', 'cancelled'].includes(issue.stage);
+      if (open && issue.assignee_agent_id) claimed.push(task);
+      else if (!issue.assignee_agent_id && records.length > 0) unclaimedBound.push(task);
+    }
+    return {
+      native_tasks: {
+        total: issues.length,
+        claimed,
+        unclaimed_bound: unclaimedBound,
+        participation_associations: participationAssociations,
+      },
+      sessions: {
+        total: sessionItems.length,
+        items: sessionItems,
+      },
+    };
+  }
+
+  private async assertNoNativeClaims(caller: TeambitionCaller): Promise<void> {
+    const impact = await this.nativeActivationImpact(caller);
+    if (impact.native_tasks.claimed.length > 0) {
+      throw new PanelTeambitionError('TB_NATIVE_CLAIMS_ACTIVE', 409, 'request_failed', {
+        claimed: impact.native_tasks.claimed,
+      });
+    }
+  }
+
+  private async listNativeIssues(
+    teamId: string,
+    context: MetaCallContext,
+  ): Promise<Array<Omit<TeambitionActivationPreview['native_tasks']['claimed'][number], 'session_ids'>>> {
+    const items: Array<
+      Omit<TeambitionActivationPreview['native_tasks']['claimed'][number], 'session_ids'>
+    > = [];
+    const seenOffsets = new Set<number>();
+    let offset = 0;
+    let complete = false;
+    while (seenOffsets.size < 100 && items.length < 10_000) {
+      seenOffsets.add(offset);
+      const result = await this.metaKernel.invoke('issue/list', {
+        team_id: teamId,
+        limit: 100,
+        offset,
+      }, context);
+      if (result.code !== 0 || !result.data || typeof result.data !== 'object') {
+        throw new PanelTeambitionError('TB_NATIVE_PREVIEW_UNAVAILABLE', 503);
+      }
+      const data = result.data as {
+        items?: unknown;
+        total?: unknown;
+        limit?: unknown;
+        offset?: unknown;
+      };
+      if (!Array.isArray(data.items)) {
+        throw new PanelTeambitionError('TB_NATIVE_PREVIEW_UNAVAILABLE', 503);
+      }
+      const page: Array<
+        Omit<TeambitionActivationPreview['native_tasks']['claimed'][number], 'session_ids'>
+      > = [];
+      for (const item of data.items) {
+        const parsed = parseNativeIssue(item);
+        if (!parsed) {
+          throw new PanelTeambitionError('TB_NATIVE_PREVIEW_UNAVAILABLE', 503);
+        }
+        page.push(parsed);
+      }
+      items.push(...page);
+      const total = typeof data.total === 'number' ? data.total : items.length;
+      const nextOffset = typeof data.offset === 'number' ? data.offset + page.length : offset + page.length;
+      if (page.length === 0 || (total <= items.length && nextOffset >= total)) {
+        complete = total <= items.length;
+        break;
+      }
+      if (seenOffsets.has(nextOffset)) {
+        complete = total <= items.length;
+        break;
+      }
+      offset = nextOffset;
+    }
+    if (!complete) {
+      throw new PanelTeambitionError('TB_NATIVE_PREVIEW_UNAVAILABLE', 503);
+    }
+    return items;
+  }
+
+  private async listNativeParticipations(
+    teamId: string,
+    context: MetaCallContext,
+  ): Promise<Array<{
+    task_id: string;
+    agent_id: string;
+    user_id: string;
+    session_id?: string;
+  }>> {
+    const items: Array<{
+      task_id: string;
+      agent_id: string;
+      user_id: string;
+      session_id?: string;
+    }> = [];
+    const seenOffsets = new Set<number>();
+    let offset = 0;
+    while (seenOffsets.size < 100 && items.length < 10_000) {
+      seenOffsets.add(offset);
+      const result = await this.metaKernel.invoke('participation-log/list', {
+        team_id: teamId,
+        limit: 100,
+        offset,
+      }, context);
+      if (result.code !== 0 || !result.data || typeof result.data !== 'object') {
+        throw new PanelTeambitionError('TB_NATIVE_PREVIEW_UNAVAILABLE', 503);
+      }
+      const data = result.data as { items?: unknown; total?: unknown; offset?: unknown };
+      if (!Array.isArray(data.items)) {
+        throw new PanelTeambitionError('TB_NATIVE_PREVIEW_UNAVAILABLE', 503);
+      }
+      const page = data.items.map(parseNativeParticipation).filter((item) => item !== null);
+      items.push(...page);
+      const total = typeof data.total === 'number' ? data.total : items.length;
+      const nextOffset = typeof data.offset === 'number' ? data.offset + page.length : offset + page.length;
+      if (page.length === 0 || (total <= items.length && nextOffset >= total)) break;
+      if (seenOffsets.has(nextOffset)) break;
+      offset = nextOffset;
+    }
+    return items;
+  }
+
   private isCandidateRecordCurrent(record: CandidateRecord): boolean {
     const ownerKey = candidateOwnerKey(record.instanceId, record.teamId, record.memhubUserId);
     return this.candidateOwners.get(ownerKey) === record.candidateId &&
@@ -826,13 +1233,31 @@ export class PanelTeambitionService {
    * command to Teambition. Native issue/task writes for such a team are
    * rejected by the Panel meta proxy; teams without a default keep native tasks.
    */
-  isIntegratedTeam(teamId: string): boolean {
-    return !!this.resolvedConfig?.teamScopes.get(teamId)?.defaultProjectId;
+  isIntegratedTeam(teamId: string, instanceId: string): boolean {
+    return !!this.teamScope(teamId, '', instanceId)?.defaultProjectId;
+  }
+
+  /**
+   * Runs a native task write under the configuration lock. The lock spans the
+   * guard, duplicate checks and the kernel write, so a concurrent activation
+   * cannot change the effective source between those steps.
+   */
+  async withNativeWriteLock<T>(update: () => T | Promise<T>): Promise<T> {
+    if (!this.resolvedConfig) return update();
+    try {
+      return await this.configurationStore.withNativeWriteLock(update);
+    } catch (error) {
+      if (error instanceof TeambitionStoreLockError) {
+        throw new PanelTeambitionError('TB_CONFIGURATION_STORE_LOCK_BUSY', 503);
+      }
+      throw error;
+    }
   }
 
   /** True when at least one configured team is Teambition-integrated. */
   hasIntegratedTeams(): boolean {
     if (!this.resolvedConfig) return false;
+    if (this.configurationStore.hasActiveTeams()) return true;
     for (const scope of this.resolvedConfig.teamScopes.values()) {
       if (scope.defaultProjectId) return true;
     }
@@ -1309,7 +1734,7 @@ export class PanelTeambitionService {
     const query = await this.authorizedQuery(caller);
     let migration: TeambitionMigrationStore | null;
     try {
-      migration = this.loadMigrationStore();
+      migration = this.loadMigrationStore(caller.instanceId);
     } catch (err) {
       if (!(err instanceof TeambitionMigrationError)) throw err;
       throw new PanelTeambitionError('TB_MIGRATION_INVALID', 503, 'request_failed', {
@@ -2022,6 +2447,19 @@ export class PanelTeambitionService {
   }
 
   private teamScope(teamId: string, memhubUserId: string, instanceId: string): PanelTeambitionScope | null {
+    const record = this.configurationStore.get(instanceId, teamId);
+    if (record) {
+      if (record.state !== 'active') return null;
+      return {
+        instanceId,
+        teamId,
+        memhubUserId,
+        organizationId: record.organizationId,
+        projectIds: [record.projectId],
+        defaultProjectId: record.projectId,
+        statusMap: { ...record.statusMap },
+      };
+    }
     const configured = this.resolvedConfig?.teamScopes.get(teamId);
     if (!configured) return null;
     return {
@@ -2031,7 +2469,26 @@ export class PanelTeambitionService {
       organizationId: configured.organizationId,
       projectIds: configured.projectIds,
       ...(configured.defaultProjectId ? { defaultProjectId: configured.defaultProjectId } : {}),
+      ...(configured.statusMap ? { statusMap: { ...configured.statusMap } } : {}),
     };
+  }
+
+  private effectiveTeamScopes(instanceId: string): Map<string, PanelTeambitionTeamScope> {
+    const scopes = new Map(this.resolvedConfig?.teamScopes ?? []);
+    for (const record of this.configurationStore.list(instanceId)) {
+      if (record.state !== 'active') {
+        scopes.delete(record.teamId);
+        continue;
+      }
+      scopes.set(record.teamId, {
+        teamId: record.teamId,
+        organizationId: record.organizationId,
+        projectIds: [record.projectId],
+        defaultProjectId: record.projectId,
+        statusMap: { ...record.statusMap },
+      });
+    }
+    return scopes;
   }
 
   private assertConfiguredScope(scope: PanelTeambitionScope): void {
@@ -2200,6 +2657,78 @@ function resolveConfig(config: PanelTeambitionConfig): ResolvedTeambitionConfig 
 
 function candidateOwnerKey(instanceId: string, teamId: string, memhubUserId: string): string {
   return `${instanceId}\n${teamId}\n${memhubUserId}`;
+}
+
+function parseNativeIssue(value: unknown): {
+  task_id: string;
+  title: string;
+  stage: string;
+  assignee_agent_id: string | null;
+} | null {
+  if (!value || typeof value !== 'object') return null;
+  const item = value as {
+    task_id?: unknown;
+    title?: unknown;
+    issue?: { stage?: unknown; assignee_agent_id?: unknown } | null;
+  };
+  if (
+    typeof item.task_id !== 'string' ||
+    !item.task_id ||
+    typeof item.title !== 'string' ||
+    !item.issue ||
+    typeof item.issue.stage !== 'string' ||
+    (item.issue.assignee_agent_id !== null && typeof item.issue.assignee_agent_id !== 'string')
+  ) {
+    return null;
+  }
+  return {
+    task_id: item.task_id,
+    title: item.title,
+    stage: item.issue.stage,
+    assignee_agent_id: item.issue.assignee_agent_id,
+  };
+}
+
+function parseNativeParticipation(value: unknown): {
+  task_id: string;
+  agent_id: string;
+  user_id: string;
+  session_id?: string;
+} | null {
+  if (!value || typeof value !== 'object') return null;
+  const item = value as {
+    task_id?: unknown;
+    agent_id?: unknown;
+    user_id?: unknown;
+    metadata_json?: unknown;
+  };
+  if (
+    typeof item.task_id !== 'string' ||
+    !item.task_id ||
+    typeof item.agent_id !== 'string' ||
+    !item.agent_id ||
+    typeof item.user_id !== 'string' ||
+    !item.user_id
+  ) {
+    return null;
+  }
+  let sessionId: string | undefined;
+  if (typeof item.metadata_json === 'string' && item.metadata_json) {
+    try {
+      const metadata = JSON.parse(item.metadata_json) as { session_id?: unknown };
+      if (typeof metadata.session_id === 'string' && metadata.session_id) {
+        sessionId = metadata.session_id;
+      }
+    } catch {
+      // Only verifiable session ids are reported. Invalid metadata is ignored.
+    }
+  }
+  return {
+    task_id: item.task_id,
+    agent_id: item.agent_id,
+    user_id: item.user_id,
+    ...(sessionId ? { session_id: sessionId } : {}),
+  };
 }
 
 /**

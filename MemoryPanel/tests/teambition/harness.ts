@@ -25,6 +25,7 @@ import type { PanelTeambitionConfig, PanelTeambitionTeamScope } from '../../src/
 import { respondEnvelope } from '../../src/panel/http/envelope.js';
 import { registerTaskRoutes } from '../../src/panel/http/routes/task.js';
 import { registerTaskAttachmentRoutes } from '../../src/panel/http/routes/task-attachments.js';
+import { registerMetaProxyRoutes } from '../../src/panel/http/routes/meta/proxy.js';
 import { registerTeambitionRoutes } from '../../src/panel/http/routes/teambition.js';
 import { validatePanelMetaHeaders } from '../../src/panel/http/middleware/validate-panel-headers.js';
 import type { PanelDeps } from '../../src/panel/panel-deps.js';
@@ -96,6 +97,30 @@ export interface TbAgentFixture {
   owner_user_id: string;
   status: string;
   name: string;
+}
+
+export interface NativeIssueFixture {
+  task_id: string;
+  team_id: string;
+  title: string;
+  status: string;
+  updated_at: string;
+  issue: {
+    stage: string;
+    assignee_agent_id: string | null;
+  };
+}
+
+export interface ParticipationFixture {
+  id: string;
+  team_id: string;
+  task_id: string;
+  agent_id: string;
+  user_id: string;
+  source: string;
+  metadata_json: string;
+  created_at: string;
+  updated_at: string;
 }
 
 export interface TbCommentFixture {
@@ -176,6 +201,8 @@ export interface HarnessOptions {
    * attachments and other Panel state stay in the harness's own directory.
    */
   sharedStoreDirectory?: string;
+  /** Share the page-managed team configuration store across Panel processes. */
+  configurationStorePath?: string;
   /** Tasks visible to both simulated TB accounts, e.g. one task bound by two members. */
   sharedTasks?: TbTaskFixture[];
   /** Enable the simulated write path. Production defaults to false. */
@@ -231,6 +258,7 @@ export function teambitionConfig(
     bindingStorePath: join(directory, 'bindings.json'),
     collaborationStorePath: join(directory, 'collaboration.json'),
     statusDefaultsStorePath: join(directory, 'status-defaults.json'),
+    configurationStorePath: join(directory, 'team-configuration.json'),
     secret: 'test-only-teambition-secret',
     stateTtlSeconds: 300,
     timeoutMs: 1000,
@@ -307,6 +335,8 @@ export interface TeambitionHarness {
   readonly projects: Map<string, TbProjectFixture>;
   readonly agents: Map<string, TbAgentFixture>;
   readonly localTasks: Record<string, unknown>[];
+  readonly localIssues: NativeIssueFixture[];
+  readonly participationLogs: ParticipationFixture[];
   readonly comments: Map<string, TbCommentFixture[]>;
   /** Official task.activity rows, including non-comment activities. */
   readonly activities: Map<string, TbActivityFixture[]>;
@@ -406,7 +436,12 @@ export interface TeambitionHarness {
     instanceId?: string,
   ): Promise<{
     response: Response;
-    body: { data?: Record<string, unknown>; code?: number; message?: string };
+    body: {
+      data?: Record<string, unknown>;
+      code?: number;
+      message?: string;
+      request_id?: string;
+    };
   }>;
   startServer(options?: { connectionFile?: string; authorize?: HarnessUser[] }): Promise<HarnessServer>;
   closeServer(): Promise<void>;
@@ -459,6 +494,8 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
     ['agent-b', { agent_id: 'agent-b', team_id: teamId, owner_user_id: 'usr-b', status: 'active', name: 'Agent B' }],
   ]);
   const localTasks: Record<string, unknown>[] = [];
+  const localIssues: NativeIssueFixture[] = [];
+  const participationLogs: ParticipationFixture[] = [];
   const metaCalls: MetaCall[] = [];
   const tokenBodies: URLSearchParams[] = [];
   const revokedBodies: URLSearchParams[] = [];
@@ -495,6 +532,7 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
   let dependencyRequestCount = 0;
   let writeVersion = 0;
   let nextTaskNumber = 1;
+  let nextNativeIssueNumber = 1;
   let nextCommentNumber = 1;
   let nextActivityNumber = 1;
   let nextUploadNumber = 1;
@@ -642,8 +680,53 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
       if (action === 'task/list') {
         return ok({ items: localTasks, total: localTasks.length, limit: body.limit ?? 20, offset: body.offset ?? 0 });
       }
+      if (action === 'issue/create') {
+        const issueInput = body.issue && typeof body.issue === 'object'
+          ? body.issue as { stage?: unknown; assignee_agent_id?: unknown }
+          : {};
+        const stage = typeof issueInput.stage === 'string' ? issueInput.stage : 'todo';
+        const assigneeAgentId = issueInput.assignee_agent_id;
+        const nativeIssue: NativeIssueFixture = {
+          task_id: `task-native-created-${nextNativeIssueNumber}`,
+          team_id: String(body.team_id),
+          title: typeof body.title === 'string' ? body.title : '',
+          status: ['done', 'cancelled'].includes(stage) ? 'completed' : 'running',
+          updated_at: new Date(clock.now).toISOString(),
+          issue: {
+            stage,
+            assignee_agent_id: typeof assigneeAgentId === 'string' ? assigneeAgentId : null,
+          },
+        };
+        nextNativeIssueNumber += 1;
+        localIssues.push(nativeIssue);
+        return ok({ task_id: nativeIssue.task_id, team_id: nativeIssue.team_id });
+      }
       if (action === 'task-agent/list') return ok({ items: [] });
-      if (action === 'task/get' || action === 'issue/get' || action === 'issue/list') {
+      if (action === 'issue/list') {
+        const offset = Number(body.offset ?? 0);
+        const limit = Number(body.limit ?? 20);
+        const items = localIssues
+          .filter((issue) => issue.team_id === body.team_id)
+          .slice(offset, offset + limit);
+        return ok({ items, total: localIssues.length, limit, offset });
+      }
+      if (action === 'participation-log/list') {
+        const offset = Number(body.offset ?? 0);
+        const limit = Number(body.limit ?? 20);
+        const filtered = participationLogs.filter((log) => (
+          log.team_id === body.team_id &&
+          (body.task_id === undefined || log.task_id === body.task_id) &&
+          (body.agent_id === undefined || log.agent_id === body.agent_id) &&
+          (body.user_id === undefined || log.user_id === body.user_id)
+        ));
+        return ok({
+          items: filtered.slice(offset, offset + limit),
+          total: filtered.length,
+          limit,
+          offset,
+        });
+      }
+      if (action === 'task/get' || action === 'issue/get') {
         return ok({ items: [], total: 0 });
       }
       throw new Error(`unexpected kernel action: ${action}`);
@@ -1391,6 +1474,9 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
     taskUrlTemplate: options.taskUrlTemplate ?? '',
     publicBaseUrl: options.publicBaseUrl ?? '',
     migrationPath: options.migrationPath ?? '',
+    ...(options.configurationStorePath
+      ? { configurationStorePath: options.configurationStorePath }
+      : {}),
     ...(options.sharedStoreDirectory
       ? {
           bindingStorePath: join(options.sharedStoreDirectory, 'bindings.json'),
@@ -1439,20 +1525,7 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
     root.get('/health', (c) => c.json({ status: 'ok' }));
     const api = new Hono();
     const panelDeps = deps();
-    // Harness-only pass-through so the Python adapter's session flow can run
-    // its meta calls against the same simulated kernel.
-    api.post('/meta/:action{.+}', validatePanelMetaHeaders(panelDeps), async (c) => {
-      const meta = c.get('panelMeta');
-      const body = await c.req.json<Record<string, unknown>>().catch(() => ({}) as Record<string, unknown>);
-      const envelope = await metaKernel.invoke(c.req.param('action'), body, {
-        instanceId: meta.instanceId,
-        gatewayEndpoint: meta.gatewayEndpoint,
-        gatewayApiKey: meta.gatewayApiKey,
-        userKey: meta.userKey,
-        reqId: c.get('reqId'),
-      });
-      return respondEnvelope(c, envelope);
-    });
+    registerMetaProxyRoutes(api, panelDeps);
     registerTaskRoutes(api, panelDeps);
     registerTaskAttachmentRoutes(api, panelDeps);
     registerTeambitionRoutes(api, panelDeps);
@@ -1516,6 +1589,8 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
     projects,
     agents,
     localTasks,
+    localIssues,
+    participationLogs,
     comments,
     activities,
     dependencies,
@@ -1707,7 +1782,15 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
         body: JSON.stringify({ team_id: teamId, ...body }),
         headers: { ...headers(user), 'X-Tdai-Service-Id': requestInstanceId },
       });
-      return { response, body: await response.json() as { data?: Record<string, unknown>; code?: number; message?: string } };
+      return {
+        response,
+        body: await response.json() as {
+          data?: Record<string, unknown>;
+          code?: number;
+          message?: string;
+          request_id?: string;
+        },
+      };
     },
     async startServer(serverOptions = {}) {
       if (server) throw new Error('harness server already running');
