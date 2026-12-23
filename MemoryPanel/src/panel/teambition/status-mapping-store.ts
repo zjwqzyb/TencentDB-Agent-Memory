@@ -33,6 +33,7 @@ export interface TeambitionStatusMappingRecord {
 export interface TeambitionStatusMappingAuditRecord {
   requestId: string;
   instanceId: string;
+  teamId: string;
   organizationId: string;
   projectId: string;
   memhubUserId: string;
@@ -49,13 +50,38 @@ export interface TeambitionStatusMappingPublishStoreResult {
   previousRevision: number;
 }
 
+export type TeambitionStatusMappingRequestReplay =
+  | { result: 'miss' }
+  | { result: 'conflict' }
+  | {
+      result: 'applied';
+      record: TeambitionStatusMappingRecord;
+      previousRevision: number;
+    }
+  | {
+      result: 'failed';
+      errorCode: string;
+      errorStatus: number;
+      errorCallbackReason: string;
+      errorDetails: Record<string, unknown> | null;
+    };
+
 interface TeambitionStatusMappingRequestRecord {
   requestId: string;
   instanceId: string;
+  teamId: string;
   organizationId: string;
   projectId: string;
   memhubUserId: string;
-  record: TeambitionStatusMappingRecord;
+  expectedRevision: number;
+  statusMap: Record<string, TeambitionIssueStage>;
+  result: 'applied' | 'failed';
+  record: TeambitionStatusMappingRecord | null;
+  revision: number;
+  errorCode?: string;
+  errorStatus?: number;
+  errorCallbackReason?: string;
+  errorDetails?: Record<string, unknown> | null;
   createdAt: string;
 }
 
@@ -94,6 +120,7 @@ export class FileTeambitionStatusMappingStore {
 
   auditsFor(
     instanceId: string,
+    teamId: string,
     organizationId: string,
     projectId: string,
     requestId?: string,
@@ -102,6 +129,7 @@ export class FileTeambitionStatusMappingStore {
     return this.audits
       .filter((audit) => (
         audit.instanceId === instanceId &&
+        audit.teamId === teamId &&
         audit.organizationId === organizationId &&
         audit.projectId === projectId &&
         (requestId === undefined || audit.requestId === requestId)
@@ -112,6 +140,7 @@ export class FileTeambitionStatusMappingStore {
 
   async publish(input: {
     instanceId: string;
+    teamId: string;
     organizationId: string;
     projectId: string;
     expectedRevision: number;
@@ -124,17 +153,19 @@ export class FileTeambitionStatusMappingStore {
       const target = key(input.instanceId, input.organizationId, input.projectId);
       const existingRequest = this.requests.get(input.requestId);
       if (existingRequest) {
-        const existingTarget = key(
-          existingRequest.instanceId,
-          existingRequest.organizationId,
-          existingRequest.projectId,
-        );
-        if (existingTarget !== target) {
+        if (!requestMatches(existingRequest, input)) {
           throw new PanelTeambitionError('TB_REQUEST_CONFLICT', 409, 'request_failed');
         }
+        if (existingRequest.result === 'failed') {
+          throw requestError(existingRequest);
+        }
+        const existingRecord = existingRequest.record;
+        if (!existingRecord) {
+          throw new Error('invalid Teambition status mapping request');
+        }
         return {
-          record: { ...existingRequest.record, statusMap: { ...existingRequest.record.statusMap } },
-          previousRevision: existingRequest.record.revision - 1,
+          record: { ...existingRecord, statusMap: { ...existingRecord.statusMap } },
+          previousRevision: existingRecord.revision - 1,
         };
       }
 
@@ -158,15 +189,21 @@ export class FileTeambitionStatusMappingStore {
       const request: TeambitionStatusMappingRequestRecord = {
         requestId: input.requestId,
         instanceId: input.instanceId,
+        teamId: input.teamId,
         organizationId: input.organizationId,
         projectId: input.projectId,
         memhubUserId: input.memhubUserId,
+        expectedRevision: input.expectedRevision,
+        statusMap: { ...input.statusMap },
+        result: 'applied',
         record,
+        revision: record.revision,
         createdAt: input.now,
       };
       const audit: TeambitionStatusMappingAuditRecord = {
         requestId: input.requestId,
         instanceId: input.instanceId,
+        teamId: input.teamId,
         organizationId: input.organizationId,
         projectId: input.projectId,
         memhubUserId: input.memhubUserId,
@@ -189,19 +226,52 @@ export class FileTeambitionStatusMappingStore {
 
   async appendFailure(input: {
     instanceId: string;
+    teamId: string;
     organizationId: string;
     projectId: string;
     memhubUserId: string;
     requestId: string;
+    expectedRevision: number;
+    statusMap: Record<string, TeambitionIssueStage>;
     errorCode: string;
+    errorStatus: number;
+    errorCallbackReason: string;
+    errorDetails: Record<string, unknown> | null;
     now: string;
   }): Promise<void> {
     await this.commit(() => {
-      const current = this.records.get(key(input.instanceId, input.organizationId, input.projectId));
+      const existingRequest = this.requests.get(input.requestId);
+      if (existingRequest && requestMatches(existingRequest, input)) {
+        return;
+      }
+      const target = key(input.instanceId, input.organizationId, input.projectId);
+      const current = this.records.get(target);
       const revision = current?.revision ?? 0;
+      const errorCode = existingRequest ? 'TB_REQUEST_CONFLICT' : input.errorCode;
+      if (!existingRequest) {
+        this.requests.set(input.requestId, {
+          requestId: input.requestId,
+          instanceId: input.instanceId,
+          teamId: input.teamId,
+          organizationId: input.organizationId,
+          projectId: input.projectId,
+          memhubUserId: input.memhubUserId,
+          expectedRevision: input.expectedRevision,
+          statusMap: { ...input.statusMap },
+          result: 'failed',
+          record: null,
+          revision,
+          errorCode: input.errorCode,
+          errorStatus: input.errorStatus,
+          errorCallbackReason: input.errorCallbackReason,
+          errorDetails: input.errorDetails,
+          createdAt: input.now,
+        });
+      }
       this.audits.push({
         requestId: input.requestId,
         instanceId: input.instanceId,
+        teamId: input.teamId,
         organizationId: input.organizationId,
         projectId: input.projectId,
         memhubUserId: input.memhubUserId,
@@ -209,10 +279,40 @@ export class FileTeambitionStatusMappingStore {
         beforeRevision: revision,
         afterRevision: revision,
         result: 'failed',
-        errorCode: input.errorCode,
+        errorCode,
         createdAt: input.now,
       });
     });
+  }
+
+  replay(input: {
+    requestId: string;
+    instanceId: string;
+    teamId: string;
+    organizationId: string;
+    projectId: string;
+    memhubUserId: string;
+    expectedRevision: number;
+    statusMap: Record<string, TeambitionIssueStage>;
+  }): TeambitionStatusMappingRequestReplay {
+    this.refresh();
+    const request = this.requests.get(input.requestId);
+    if (!request) return { result: 'miss' };
+    if (!requestMatches(request, input)) return { result: 'conflict' };
+    if (request.result === 'failed') {
+      return {
+        result: 'failed',
+        errorCode: request.errorCode!,
+        errorStatus: request.errorStatus!,
+        errorCallbackReason: request.errorCallbackReason!,
+        errorDetails: request.errorDetails ?? null,
+      };
+    }
+    return {
+      result: 'applied',
+      record: { ...request.record!, statusMap: { ...request.record!.statusMap } },
+      previousRevision: request.record!.revision - 1,
+    };
   }
 
   private async commit<T>(change: () => T | Promise<T>): Promise<T> {
@@ -232,7 +332,11 @@ export class FileTeambitionStatusMappingStore {
           audits: this.audits.map((audit) => ({ ...audit })),
           requests: [...this.requests.values()].map((request) => ({
             ...request,
-            record: { ...request.record, statusMap: { ...request.record.statusMap } },
+            record: request.record
+              ? { ...request.record, statusMap: { ...request.record.statusMap } }
+              : null,
+            statusMap: { ...request.statusMap },
+            ...(request.errorDetails === undefined ? {} : { errorDetails: { ...request.errorDetails } }),
           })),
         };
         validateFile(file);
@@ -342,15 +446,55 @@ function validateFile(file: StatusMappingFile): void {
       !request ||
       !ID.test(request.requestId) ||
       !ID.test(request.instanceId) ||
+      !ID.test(request.teamId) ||
       !ID.test(request.organizationId) ||
       !ID.test(request.projectId) ||
       !ID.test(request.memhubUserId) ||
+      !Number.isInteger(request.expectedRevision) ||
+      request.expectedRevision < 0 ||
+      !request.statusMap ||
+      typeof request.statusMap !== 'object' ||
+      Array.isArray(request.statusMap) ||
+      !Number.isInteger(request.revision) ||
+      request.revision < 0 ||
       !TIME.test(request.createdAt) ||
-      !request.record ||
-      !Number.isInteger(request.record.revision) ||
-      request.record.revision < 1
+      (request.result !== 'applied' && request.result !== 'failed')
     ) {
       throw new Error('invalid Teambition status mapping request');
+    }
+    if (
+      request.result === 'applied' &&
+      (
+        !request.record ||
+        request.record.revision !== request.revision ||
+        request.record.instanceId !== request.instanceId ||
+        request.record.organizationId !== request.organizationId ||
+        request.record.projectId !== request.projectId ||
+        request.record.updatedByUserId !== request.memhubUserId ||
+        !sameStatusMap(request.record.statusMap, request.statusMap)
+      )
+    ) {
+      throw new Error('invalid Teambition status mapping request');
+    }
+    if (
+      request.result === 'failed' && (
+        request.record !== null ||
+        !ID.test(request.errorCode ?? '') ||
+        typeof request.errorStatus !== 'number' ||
+        request.errorStatus < 400 ||
+        request.errorStatus > 599 ||
+        !ID.test(request.errorCallbackReason ?? '') ||
+        request.errorDetails === undefined ||
+        typeof request.errorDetails !== 'object' ||
+        Array.isArray(request.errorDetails)
+      )
+    ) {
+      throw new Error('invalid Teambition status mapping request');
+    }
+    for (const [statusId, stage] of Object.entries(request.statusMap)) {
+      if (!ID.test(statusId) || !STAGES.has(stage)) {
+        throw new Error('invalid Teambition status mapping request');
+      }
     }
     if (requestIds.has(request.requestId)) {
       throw new Error('duplicate Teambition status mapping request');
@@ -364,6 +508,7 @@ function validateAudit(audit: TeambitionStatusMappingAuditRecord): boolean {
     !!audit &&
     ID.test(audit.requestId) &&
     ID.test(audit.instanceId) &&
+    ID.test(audit.teamId) &&
     ID.test(audit.organizationId) &&
     ID.test(audit.projectId) &&
     ID.test(audit.memhubUserId) &&
@@ -377,4 +522,56 @@ function validateAudit(audit: TeambitionStatusMappingAuditRecord): boolean {
     (audit.result !== 'applied' || audit.errorCode === undefined) &&
     TIME.test(audit.createdAt)
   );
+}
+
+function requestMatches(
+  request: TeambitionStatusMappingRequestRecord,
+  input: {
+    instanceId: string;
+    teamId: string;
+    organizationId: string;
+    projectId: string;
+    memhubUserId: string;
+    expectedRevision: number;
+    statusMap: Record<string, TeambitionIssueStage>;
+  },
+): boolean {
+  return (
+    request.instanceId === input.instanceId &&
+    request.teamId === input.teamId &&
+    request.organizationId === input.organizationId &&
+    request.projectId === input.projectId &&
+    request.memhubUserId === input.memhubUserId &&
+    request.expectedRevision === input.expectedRevision &&
+    sameStatusMap(request.statusMap, input.statusMap)
+  );
+}
+
+function requestError(request: TeambitionStatusMappingRequestRecord): PanelTeambitionError {
+  const { errorCode, errorStatus, errorCallbackReason, errorDetails } = request;
+  if (
+    !errorCode ||
+    typeof errorStatus !== 'number' ||
+    !errorCallbackReason
+  ) {
+    throw new Error('invalid Teambition status mapping request');
+  }
+  return new PanelTeambitionError(
+    errorCode,
+    errorStatus,
+    errorCallbackReason,
+    errorDetails ?? null,
+  );
+}
+
+function sameStatusMap(
+  left: Record<string, TeambitionIssueStage>,
+  right: Record<string, TeambitionIssueStage>,
+): boolean {
+  const leftEntries = Object.entries(left).sort(([a], [b]) => a.localeCompare(b));
+  const rightEntries = Object.entries(right).sort(([a], [b]) => a.localeCompare(b));
+  return leftEntries.length === rightEntries.length &&
+    leftEntries.every(([statusId, stage], index) => (
+      rightEntries[index]?.[0] === statusId && rightEntries[index]?.[1] === stage
+    ));
 }

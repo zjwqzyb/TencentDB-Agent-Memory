@@ -47,6 +47,7 @@ export interface TeambitionStatusMappingPublishResult extends TeambitionStatusMa
 export interface TeambitionStatusMappingAuditView {
   request_id: string;
   instance_id: string;
+  team_id: string;
   organization_id: string;
   project_id: string;
   memhub_user_id: string;
@@ -145,6 +146,39 @@ export class PanelTeambitionStatusMappingService {
       const projectId = context.scope.projectId;
       const organizationId = context.scope.organizationId;
       const statusMap = normalizeStatusMap(input.statusMap);
+      const replay = this.deps.store.replay({
+        requestId: input.requestId,
+        instanceId: caller.instanceId,
+        teamId: caller.teamId,
+        organizationId,
+        projectId,
+        memhubUserId: context.memhubUserId,
+        expectedRevision: input.expectedRevision,
+        statusMap,
+      });
+      if (replay.result === 'conflict') {
+        throw new PanelTeambitionError('TB_REQUEST_CONFLICT', 409, 'request_failed');
+      }
+      if (replay.result === 'applied') {
+        return {
+          configured: true,
+          can_manage: true,
+          management_source: 'page',
+          project_id: projectId,
+          published: true,
+          revision: replay.record.revision,
+          previous_revision: replay.previousRevision,
+          status_map: { ...replay.record.statusMap },
+        };
+      }
+      if (replay.result === 'failed') {
+        throw new PanelTeambitionError(
+          replay.errorCode,
+          replay.errorStatus,
+          replay.errorCallbackReason,
+          replay.errorDetails,
+        );
+      }
       const access = await this.deps.access(caller);
       if (Object.keys(statusMap).length > 0) {
         await this.verifyWorkflowStatuses(access, projectId, statusMap);
@@ -167,6 +201,7 @@ export class PanelTeambitionStatusMappingService {
       }
       const { record, previousRevision } = await this.deps.store.publish({
         instanceId: caller.instanceId,
+        teamId: caller.teamId,
         organizationId,
         projectId,
         expectedRevision: input.expectedRevision,
@@ -194,11 +229,17 @@ export class PanelTeambitionStatusMappingService {
         try {
           await this.deps.store.appendFailure({
             instanceId: caller.instanceId,
+          teamId: caller.teamId,
             organizationId: context.scope.organizationId,
             projectId: context.scope.projectId,
             memhubUserId: context.memhubUserId,
             requestId: input.requestId,
+          expectedRevision: input.expectedRevision,
+          statusMap: normalizeStatusMap(input.statusMap),
             errorCode: err.code,
+          errorStatus: err.status,
+          errorCallbackReason: err.callbackReason,
+          errorDetails: err.details,
             now: this.nowIso(),
           });
         } catch {
@@ -222,6 +263,7 @@ export class PanelTeambitionStatusMappingService {
     }
     const items = this.deps.store.auditsFor(
       caller.instanceId,
+      caller.teamId,
       context.scope.organizationId,
       context.scope.projectId,
       input.requestId,
@@ -230,6 +272,7 @@ export class PanelTeambitionStatusMappingService {
       items: items.map((item) => ({
         request_id: item.requestId,
         instance_id: item.instanceId,
+        team_id: item.teamId,
         organization_id: item.organizationId,
         project_id: item.projectId,
         memhub_user_id: item.memhubUserId,

@@ -120,6 +120,169 @@ describe('Teambition shared status mapping', () => {
     ]);
   });
 
+  it('rejects a request id reused by another team or member', async () => {
+    const shared = mkdtempSync(join(tmpdir(), 'tb64-status-mapping-request-'));
+    sharedDirectories.push(shared);
+    const sharedTasks = [taskFixture({ id: 'mapping-shared', content: 'Mapping shared', tfsId: 'start' })];
+    const first = createTeambitionHarness({
+      scopes: [],
+      writeEnabled: true,
+      sharedTasks,
+      sharedStoreDirectory: shared,
+      projectManagers: { 'tb-a': [PROJECT], 'tb-b': [PROJECT] },
+    });
+    const second = createTeambitionHarness({
+      scopes: [],
+      writeEnabled: true,
+      sharedTasks,
+      sharedStoreDirectory: shared,
+      teamId: 'team-b',
+      projectManagers: { 'tb-b': [PROJECT] },
+    });
+    harnesses.push(first, second);
+    await activate(first);
+    await activate(second, 'team-b');
+    await first.callback(await first.start('a'));
+    await first.callback(await first.start('b'));
+    await second.callback(await second.start('b'));
+    for (const h of [first, second]) {
+      h.setAvailableStatuses('task-tb-a', ['start', 'dev', 'done', 'cancelled']);
+      h.setAvailableStatuses('task-tb-b', ['start', 'dev', 'done', 'cancelled']);
+      h.setAvailableStatuses('mapping-shared', ['start', 'dev', 'done', 'cancelled']);
+    }
+    const statusMap = {
+      start: 'todo',
+      dev: 'in_progress',
+      done: 'done',
+      cancelled: 'cancelled',
+    };
+
+    const published = await first.post('admin/status-mapping/publish', 'a', {
+      expected_revision: 0,
+      request_id: 'mapping-request-reuse',
+      status_map: statusMap,
+    });
+    expect(published.response.status).toBe(200);
+
+    const sameTeamOtherMember = await first.post('admin/status-mapping/publish', 'b', {
+      expected_revision: 0,
+      request_id: 'mapping-request-reuse',
+      status_map: statusMap,
+    });
+    expect(sameTeamOtherMember.response.status).toBe(409);
+    expect(sameTeamOtherMember.body.message).toBe('TB_REQUEST_CONFLICT');
+
+    const otherTeam = await second.post('admin/status-mapping/publish', 'b', {
+      expected_revision: 0,
+      request_id: 'mapping-request-reuse',
+      status_map: statusMap,
+    });
+    expect(otherTeam.response.status).toBe(409);
+    expect(otherTeam.body.message).toBe('TB_REQUEST_CONFLICT');
+
+    const secondView = await second.post('status-mapping', 'b', {});
+    expect(secondView.body.data).toMatchObject({
+      published: true,
+      revision: 1,
+      status_map: statusMap,
+    });
+  });
+
+  it('replays a failed publish when retry conditions later become valid', async () => {
+    const h = createTeambitionHarness({
+      scopes: [],
+      writeEnabled: true,
+      projectManagers: { 'tb-a': [PROJECT] },
+    });
+    harnesses.push(h);
+    await activate(h);
+    await h.callback(await h.start('a'));
+    h.setAvailableStatuses('task-tb-a', ['start', 'done', 'cancelled']);
+    const input = {
+      expected_revision: 0,
+      request_id: 'mapping-failed-retry',
+      status_map: {
+        start: 'todo',
+        dev: 'in_progress',
+        done: 'done',
+        cancelled: 'cancelled',
+      },
+    };
+
+    const failed = await h.post('admin/status-mapping/publish', 'a', input);
+    expect(failed.response.status).toBe(409);
+    expect(failed.body.message).toBe('TB_STATUS_WORKFLOW_UNVERIFIED');
+
+    h.setAvailableStatuses('task-tb-a', ['start', 'dev', 'done', 'cancelled']);
+    const replay = await h.post('admin/status-mapping/publish', 'a', input);
+    expect(replay.response.status).toBe(409);
+    expect(replay.body.message).toBe('TB_STATUS_WORKFLOW_UNVERIFIED');
+
+    const view = await h.post('status-mapping', 'a', {});
+    expect(view.body.data).toMatchObject({ published: false, revision: 0, status_map: {} });
+    const audit = await h.post('admin/status-mapping/audit', 'a', {
+      request_id: 'mapping-failed-retry',
+    });
+    expect(audit.response.status).toBe(200);
+    expect(audit.body.data!.items).toHaveLength(1);
+    expect(audit.body.data!.items[0]).toMatchObject({
+      request_id: 'mapping-failed-retry',
+      result: 'failed',
+      error_code: 'TB_STATUS_WORKFLOW_UNVERIFIED',
+    });
+  });
+
+  it('reports distinct reasons when workflow status verification fails', async () => {
+    const h = createTeambitionHarness({
+      scopes: [],
+      writeEnabled: true,
+      projectManagers: { 'tb-a': [PROJECT] },
+    });
+    harnesses.push(h);
+    await activate(h);
+    await h.callback(await h.start('a'));
+    const input = {
+      expected_revision: 0,
+      status_map: {
+        start: 'todo',
+        dev: 'in_progress',
+        done: 'done',
+        cancelled: 'cancelled',
+      },
+    };
+
+    h.removeTask('task-tb-a');
+    const noTask = await h.post('admin/status-mapping/publish', 'a', {
+      ...input,
+      request_id: 'mapping-workflow-no-task',
+    });
+    expect(noTask.response.status).toBe(409);
+    expect(noTask.body.message).toBe('TB_STATUS_WORKFLOW_UNVERIFIED');
+    expect(noTask.body.data).toMatchObject({ reason: 'no_task_available' });
+
+    h.upsertTask(taskFixture({ id: 'task-tb-a', content: 'Workflow task' }));
+    h.setAvailableStatuses('task-tb-a', null);
+    const unrecognizedShape = await h.post('admin/status-mapping/publish', 'a', {
+      ...input,
+      request_id: 'mapping-workflow-unrecognized',
+    });
+    expect(unrecognizedShape.response.status).toBe(409);
+    expect(unrecognizedShape.body.message).toBe('TB_STATUS_WORKFLOW_UNVERIFIED');
+    expect(unrecognizedShape.body.data).toMatchObject({ reason: 'status_shape_unrecognized' });
+
+    h.setAvailableStatuses('task-tb-a', ['start', 'done', 'cancelled']);
+    const notOffered = await h.post('admin/status-mapping/publish', 'a', {
+      ...input,
+      request_id: 'mapping-workflow-not-offered',
+    });
+    expect(notOffered.response.status).toBe(409);
+    expect(notOffered.body.message).toBe('TB_STATUS_WORKFLOW_UNVERIFIED');
+    expect(notOffered.body.data).toMatchObject({
+      reason: 'status_not_offered_by_workflow',
+      missing_status_ids: ['dev'],
+    });
+  });
+
   it('publishes one mapping that both page-managed teams read', async () => {
     const shared = mkdtempSync(join(tmpdir(), 'tb64-status-mapping-'));
     sharedDirectories.push(shared);
@@ -284,11 +447,16 @@ describe('Teambition shared status mapping', () => {
     expect(loser.body.message).toBe('TB_STATUS_MAPPING_CHANGED');
     expect(winner.body.data).toMatchObject({ revision: 1, previous_revision: 0 });
 
-    const audit = await first.post('admin/status-mapping/audit', 'a', {});
-    expect(audit.response.status).toBe(200);
-    expect(audit.body.data!.items).toHaveLength(2);
-    const applied = audit.body.data!.items.find((item) => item.result === 'applied')!;
-    const failed = audit.body.data!.items.find((item) => item.result === 'failed')!;
+    const firstAudit = await first.post('admin/status-mapping/audit', 'a', {});
+    const secondAudit = await second.post('admin/status-mapping/audit', 'b', {});
+    expect(firstAudit.response.status).toBe(200);
+    expect(secondAudit.response.status).toBe(200);
+    expect(firstAudit.body.data!.items).toHaveLength(1);
+    expect(secondAudit.body.data!.items).toHaveLength(1);
+    const applied = firstAudit.body.data!.items.find((item) => item.result === 'applied') ??
+      secondAudit.body.data!.items.find((item) => item.result === 'applied')!;
+    const failed = firstAudit.body.data!.items.find((item) => item.result === 'failed') ??
+      secondAudit.body.data!.items.find((item) => item.result === 'failed')!;
     expect(applied).toMatchObject({
       action: 'publish',
       before_revision: 0,
@@ -298,7 +466,8 @@ describe('Teambition shared status mapping', () => {
       action: 'publish',
       error_code: 'TB_STATUS_MAPPING_CHANGED',
     });
-    expect(JSON.stringify(audit.body.data)).not.toContain('access');
+    expect(JSON.stringify(firstAudit.body.data)).not.toContain('access');
+    expect(JSON.stringify(secondAudit.body.data)).not.toContain('access');
   });
 
   it('marks a team default inactive when a revised shared mapping removes its status', async () => {
