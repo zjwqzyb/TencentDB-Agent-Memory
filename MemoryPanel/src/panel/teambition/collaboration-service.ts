@@ -876,6 +876,7 @@ export class PanelTeambitionCollaborationService {
       noteSha256: note === undefined ? undefined : sha256(note),
       parentExternalId: parentExternalId === undefined ? undefined : parentExternalId,
       ...(statusId === undefined ? {} : { statusId }),
+      ...(localStage === undefined ? {} : { stage: localStage }),
       ...this.expectedAttachments(request),
     };
     const write = this.writeFactory(access.callTool);
@@ -2371,7 +2372,7 @@ export class PanelTeambitionCollaborationService {
       this.assertAttachmentsSettled(record.taskId, receipt, this.store.getAttachments(record.taskId));
       // A stage change is mirrored into the local work item in the direct
       // path; a confirmed retry must leave the same local state behind.
-      const stage = request.issue?.stage;
+      const stage = request.issue?.stage ?? receipt.intent?.stage;
       if (stage) {
         await this.store.updateWorkItem(record.taskId, (current) =>
           current && current.stage !== stage
@@ -2547,7 +2548,10 @@ export class PanelTeambitionCollaborationService {
     if (!taskId) throw new PanelTeambitionError('TB_WRITE_INDETERMINATE', 409);
     const record = access.binding(taskId);
     if (!record) throw new PanelTeambitionError('TB_BINDING_NOT_FOUND', 404);
-    const link = this.linkFor(record, access, request.agentId, true);
+    const link =
+      request.operation === 'release'
+        ? this.linkFor(record, access, request.agentId, false)
+        : this.linkFor(record, access, request.agentId, true);
     const detail = await access.readTask(record.externalId);
     access.assertGrantUnchanged();
     let confirmed = true;
@@ -2556,7 +2560,13 @@ export class PanelTeambitionCollaborationService {
     } else if (request.operation === 'claim') {
       confirmed = this.activeClaim(record, request.agentId) !== null;
     } else if (request.operation === 'release') {
-      confirmed = this.activeClaim(record, request.agentId) === null;
+      confirmed = this.effectiveClaims(record).some(
+        (claim) =>
+          claim.teamId === record.teamId &&
+          claim.release?.requestId === receipt.requestId &&
+          claim.release.userId === receipt.userId &&
+          claim.release.agentId === receipt.agentId,
+      );
     } else if (request.operation === 'dependency') {
       const expected = receipt.intent?.dependsOn ?? [];
       const edges = await readTeambitionDependencyEdges(access.callReadTool, [record.externalId]);

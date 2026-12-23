@@ -1,8 +1,9 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  DEFAULT_UPDATED,
   INSTANCE,
   ORG,
   PROJECT,
@@ -21,6 +22,12 @@ const directories: string[] = [];
 interface ClaimedTask {
   harness: TeambitionHarness;
   taskId: string;
+}
+
+interface StoredCollaboration {
+  operations: Array<Record<string, unknown>>;
+  claims: Array<Record<string, unknown>>;
+  workItems: Array<Record<string, unknown>>;
 }
 
 function scope(teamId: string) {
@@ -81,6 +88,41 @@ async function claimedTask(sharedStoreDirectory?: string): Promise<ClaimedTask> 
   expect(claimed.response.status).toBe(200);
   expect(claimed.body.data!.work_item!.revision).toBe(1);
   return { harness: created, taskId };
+}
+
+function markOperationPending(harness: TeambitionHarness, requestId: string): void {
+  const storePath = harness.config.collaborationStorePath;
+  const stored = JSON.parse(readFileSync(storePath, 'utf8')) as StoredCollaboration;
+  const receipt = stored.operations.find((item) => item.requestId === requestId)!;
+  receipt.state = 'pending';
+  delete receipt.reconciliation;
+  delete receipt.resultRef;
+  writeFileSync(storePath, JSON.stringify(stored));
+  harness.restart();
+}
+
+function restoreClaimedState(
+  harness: TeambitionHarness,
+  taskId: string,
+  requestId: string,
+): void {
+  const storePath = harness.config.collaborationStorePath;
+  const stored = JSON.parse(readFileSync(storePath, 'utf8')) as StoredCollaboration;
+  const receipt = stored.operations.find((item) => item.requestId === requestId)!;
+  receipt.state = 'pending';
+  delete receipt.reconciliation;
+  delete receipt.resultRef;
+  const claim = stored.claims.find(
+    (item) => item.taskId === taskId && item.release?.requestId === requestId,
+  )!;
+  claim.state = 'claimed';
+  claim.updatedAt = claim.claimedAt;
+  delete claim.release;
+  const workItem = stored.workItems.find((item) => item.taskId === taskId)!;
+  workItem.assigneeAgentId = claim.agentId;
+  workItem.revision = 1;
+  writeFileSync(storePath, JSON.stringify(stored));
+  harness.restart();
 }
 
 afterEach(() => {
@@ -181,6 +223,80 @@ describe('Teambition claim release', () => {
       'released',
       'claimed',
     ]);
+  });
+
+  it('reconciles an unbound administrator release from the original request record', async () => {
+    const { harness: created, taskId } = await claimedTask();
+    const body = {
+      operation: 'release',
+      agent_id: 'agent-b',
+      task_id: taskId,
+      expected_revision: 1,
+      request_id: 'unbound-admin-pending-release',
+      reason: REASON,
+    };
+    const released = await created.post('issue', 'b', body);
+    expect(released.response.status).toBe(200);
+
+    markOperationPending(created, 'unbound-admin-pending-release');
+    const retry = await created.post('issue', 'b', body);
+    expect(retry.response.status).toBe(200);
+    expect(retry.body.data!.claim).toBeNull();
+    expect(retry.body.data!.work_item).toMatchObject({
+      assignee_agent_id: null,
+      revision: 2,
+    });
+    expect(retry.body.data!.trace.claims).toEqual([
+      expect.objectContaining({
+        agent_id: 'agent-a',
+        state: 'released',
+        release: expect.objectContaining({
+          user_id: 'usr-b',
+          agent_id: 'agent-b',
+          request_id: 'unbound-admin-pending-release',
+        }),
+      }),
+    ]);
+  });
+
+  it('keeps a bound administrator pending release unknown until the original record exists', async () => {
+    const { harness: created, taskId } = await claimedTask();
+    const bound = await created.post('bind', 'b', {
+      agent_id: 'agent-b',
+      project_id: PROJECT,
+      external_id: EXTERNAL_ID,
+      updated: DEFAULT_UPDATED,
+    });
+    expect(bound.response.status).toBe(200);
+    const body = {
+      operation: 'release',
+      agent_id: 'agent-b',
+      task_id: taskId,
+      expected_revision: 1,
+      request_id: 'bound-admin-pending-release',
+      reason: REASON,
+    };
+    const released = await created.post('issue', 'b', body);
+    expect(released.response.status).toBe(200);
+
+    restoreClaimedState(created, taskId, 'bound-admin-pending-release');
+    const retry = await created.post('issue', 'b', body);
+    expect(retry.response.status).toBe(409);
+    expect(retry.body.message).toBe('TB_WRITE_INDETERMINATE');
+    expect(retry.body.data).toMatchObject({ reconciliation: 'not_found' });
+    const current = await created.post('issue', 'a', {
+      operation: 'get',
+      agent_id: 'agent-a',
+      task_id: taskId,
+    });
+    expect(current.body.data!.claim).toMatchObject({
+      agent_id: 'agent-a',
+      state: 'claimed',
+    });
+    expect(current.body.data!.work_item).toMatchObject({
+      assignee_agent_id: 'agent-a',
+      revision: 1,
+    });
   });
 
   it('requires a reason when an administrator ends another agent\'s claim', async () => {

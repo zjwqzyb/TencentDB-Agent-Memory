@@ -775,6 +775,8 @@ export interface TeambitionOperationReceipt {
     noteSha256?: string;
     parentExternalId?: string | null;
     statusId?: string;
+    /** The stage the status resolved to when the request was first accepted. */
+    stage?: TeambitionIssueStage;
     /** External ids only, used to reconcile a dependency write. */
     dependsOn?: string[];
     /** Names, content hashes and positions of the images this operation must get confirmed. */
