@@ -167,9 +167,12 @@ describe('Teambition collaboration writes and claims', () => {
     expect(completed.response.status).toBe(200);
     expect(completed.body.data!.acceptance!.writeback.state).toBe('applied');
     expect(completed.body.data!.work_item).toMatchObject({ stage: 'done', revision: 2 });
-    // The Teambition business status is left to Teambition.
-    expect(completed.body.data!.external!.is_done).toBe(false);
-    expect(completed.body.data!.external!.tfs_id).toBe('start');
+    expect(completed.body.data!.acceptance!.transition).toMatchObject({
+      state: 'applied',
+      status_id: 'done',
+    });
+    expect(completed.body.data!.external!.is_done).toBe(true);
+    expect(completed.body.data!.external!.tfs_id).toBe('done');
 
     const comments = h.comments.get(externalId) ?? [];
     const summary = comments.at(-1)!.content;

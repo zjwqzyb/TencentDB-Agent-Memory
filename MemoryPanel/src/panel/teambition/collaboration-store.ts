@@ -16,6 +16,7 @@ import type {
   TeambitionAcceptanceRecord,
   TeambitionAttachmentRecord,
   TeambitionClaimRecord,
+  TeambitionClaimRelease,
   TeambitionLocalDescription,
   TeambitionOperationReceipt,
   TeambitionSessionRecord,
@@ -147,6 +148,28 @@ export class FileTeambitionCollaborationStore {
     });
   }
 
+  /**
+   * Applies a work item change to the latest record under the store lock. A
+   * caller that read the item before a slow remote call must not write the
+   * claim's assignee back to null or reuse the revision the claim advanced to.
+   * Returning null leaves the item unchanged.
+   */
+  async updateWorkItem(
+    taskId: string,
+    update: (current: TeambitionWorkItemRecord | null) => TeambitionWorkItemRecord | null,
+  ): Promise<void> {
+    await this.commit((current) => {
+      const record = update(current.workItems.get(taskId) ?? null);
+      if (!record) return {};
+      if (!isWorkItem(record) || record.taskId !== taskId) {
+        throw new Error('invalid Teambition work item');
+      }
+      const next = new Map(current.workItems);
+      next.set(taskId, record);
+      return { workItems: next };
+    });
+  }
+
   getClaims(taskId: string): TeambitionClaimRecord[] {
     return (this.claims.get(taskId) ?? []).map((claim) => ({ ...claim }));
   }
@@ -225,8 +248,10 @@ export class FileTeambitionCollaborationStore {
 
   /**
    * Serializes claim transitions between Panel processes that share this
-   * store. The callback must only perform local reads and writes; Teambition
-   * calls stay outside the lock. The store is reloaded after the lock is won.
+   * store. Completion intentionally holds this lock across its Teambition
+   * writes so release cannot interleave with the original claim. Other
+   * callbacks should keep Teambition calls outside the lock. The store is
+   * reloaded after the lock is won.
    */
   async withClaimLock<T>(scopeKey: string, update: () => T | Promise<T>): Promise<T> {
     if (!CLAIM_SCOPE_KEY.test(scopeKey)) throw new Error('invalid Teambition claim scope');
@@ -532,6 +557,7 @@ function isWorkItem(value: unknown): value is TeambitionWorkItemRecord {
 function isClaim(value: unknown): value is TeambitionClaimRecord {
   if (!value || typeof value !== 'object') return false;
   const claim = value as Partial<TeambitionClaimRecord>;
+  const release = claim.release;
   return (
     TASK_ID.test(String(claim.taskId)) &&
     isId(claim.teamId) &&
@@ -540,7 +566,24 @@ function isClaim(value: unknown): value is TeambitionClaimRecord {
     (claim.scopeKey === undefined || CLAIM_SCOPE_KEY.test(claim.scopeKey)) &&
     ['claimed', 'released', 'accepted'].includes(String(claim.state)) &&
     isTime(claim.claimedAt) &&
-    isTime(claim.updatedAt)
+    isTime(claim.updatedAt) &&
+    (release === undefined || isClaimRelease(release))
+  );
+}
+
+function isClaimRelease(value: unknown): boolean {
+  if (!value || typeof value !== 'object') return false;
+  const release = value as Partial<TeambitionClaimRelease>;
+  return (
+    isId(release.userId) &&
+    isId(release.agentId) &&
+    ['claimant', 'owner', 'admin'].includes(String(release.role)) &&
+    (release.reason === undefined ||
+      (typeof release.reason === 'string' &&
+        release.reason.trim().length > 0 &&
+        release.reason.length <= 500)) &&
+    typeof release.requestId === 'string' &&
+    release.requestId.length > 0
   );
 }
 

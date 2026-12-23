@@ -618,16 +618,16 @@ describe('Teambition schedule, mapped stage and closure separation', () => {
     expect(accepted.response.status).toBe(200);
     expect(accepted.body.data!.work_item).toMatchObject({ stage: 'done' });
     expect(accepted.body.data!.external).toMatchObject({
-      mapped_stage: 'todo',
-      is_done: false,
-      tfs_id: 'start',
+      mapped_stage: 'done',
+      is_done: true,
+      tfs_id: 'done',
     });
-    expect(accepted.body.data!.status).toBe('in_progress');
-    expect(fixture(h, externalId).tfsId).toBe('start');
-    expect(fixture(h, externalId).isDone).toBe(false);
+    expect(accepted.body.data!.status).toBe('completed');
+    expect(fixture(h, externalId).tfsId).toBe('done');
+    expect(fixture(h, externalId).isDone).toBe(true);
     const live = await getTask(h, taskId);
-    expect(live.external!.mapped_stage).toBe('todo');
-    expect(live.issue!.stage).toBe('todo');
+    expect(live.external!.mapped_stage).toBe('done');
+    expect(live.issue!.stage).toBe('done');
 
     // An unmapped Teambition status is unknown, not the local stage.
     h.upsertTask(taskFixture({ id: 'task-tb-a', content: 'Unmapped', tfsId: 'unset' }));

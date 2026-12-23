@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   ORG,
@@ -245,6 +245,231 @@ describe('Teambition acceptance failure, close and write-back timeout', () => {
     const trace = await h.post('trace', 'a', { task_id: taskId, agent_id: 'agent-a' });
     expect(trace.body.data!.trace!.acceptances[0]!.writeback).toBe('indeterminate');
     expect(h.comments.get(created.external!.external_id as string) ?? []).toHaveLength(0);
+  });
+
+  it('restores the local completion after a crash before the final save', async () => {
+    const h = await connected({ writeEnabled: true, scopes: [STATUS_SCOPE] });
+    const created = await createTask(h, 'Crash before completion save');
+    const taskId = created.task_id as string;
+    await prepare(h, taskId, [{ text: 'ITEM', done: false }]);
+    await claim(h, taskId);
+    const requestId = 'complete-crash-before-save';
+    const body = {
+      operation: 'complete',
+      agent_id: 'agent-a',
+      task_id: taskId,
+      expected_revision: 1,
+      issue: {
+        acceptance: [{ text: 'ITEM', done: true }],
+        evidence: 'evidence',
+      },
+      request_id: requestId,
+    };
+
+    const completed = await h.post('issue', 'a', body);
+    expect(completed.response.status).toBe(200);
+    const commentWritesBefore = commentCalls(h);
+    const statusWritesBefore = h.mcpCalls.filter(
+      (call) => call.tool === 'teambition.task.update-status',
+    ).length;
+
+    const stored = JSON.parse(readFileSync(h.config.collaborationStorePath, 'utf8')) as {
+      acceptances: Array<{ taskId: string; requestId: string }>;
+      claims: Array<{ taskId: string; agentId: string; teamId: string; state: string; updatedAt: string }>;
+      workItems: Array<{
+        taskId: string;
+        stage: string;
+        acceptance: Array<{ text: string; done: boolean }>;
+        revision: number;
+        updatedAt: string;
+      }>;
+      operations: Array<{
+        requestId: string;
+        state: string;
+        marker?: string;
+        reconciliation?: unknown;
+        resultRef?: unknown;
+      }>;
+    };
+    const receipt = stored.operations.find((item) => item.requestId === requestId)!;
+    receipt.state = 'pending';
+    delete receipt.marker;
+    delete receipt.reconciliation;
+    delete receipt.resultRef;
+    stored.acceptances = stored.acceptances.filter(
+      (item) => !(item.taskId === taskId && item.requestId === requestId),
+    );
+    const storedClaim = stored.claims.find(
+      (item) => item.taskId === taskId && item.agentId === 'agent-a',
+    )!;
+    storedClaim.state = 'claimed';
+    storedClaim.updatedAt = storedClaim.updatedAt;
+    const workItem = stored.workItems.find((item) => item.taskId === taskId)!;
+    workItem.stage = 'todo';
+    workItem.acceptance = workItem.acceptance.map((item) => ({ ...item, done: false }));
+    workItem.revision = 1;
+    workItem.updatedAt = workItem.updatedAt;
+    writeFileSync(h.config.collaborationStorePath, JSON.stringify(stored));
+    h.restart({ writeEnabled: true, scopes: [STATUS_SCOPE] });
+
+    const retry = await h.post('issue', 'a', body);
+    expect(retry.response.status).toBe(200);
+    expect(commentCalls(h)).toBe(commentWritesBefore);
+    expect(
+      h.mcpCalls.filter((call) => call.tool === 'teambition.task.update-status'),
+    ).toHaveLength(statusWritesBefore);
+
+    const after = await h.post('issue', 'a', {
+      operation: 'get',
+      agent_id: 'agent-a',
+      task_id: taskId,
+    });
+    expect(after.response.status).toBe(200);
+    expect(after.body.data!.acceptance!.writeback.state).toBe('applied');
+    expect(after.body.data!.work_item).toMatchObject({ stage: 'done', revision: 2 });
+  });
+
+  it('keeps a crashed completion unknown when the current claim is newer than the receipt', async () => {
+    const h = await connected({ writeEnabled: true, scopes: [STATUS_SCOPE] });
+    const created = await createTask(h, 'Crash with replaced claim');
+    const taskId = created.task_id as string;
+    await prepare(h, taskId, [{ text: 'ITEM', done: false }]);
+    await claim(h, taskId);
+    const requestId = 'complete-crash-new-claim';
+    const body = {
+      operation: 'complete',
+      agent_id: 'agent-a',
+      task_id: taskId,
+      expected_revision: 1,
+      issue: {
+        acceptance: [{ text: 'ITEM', done: true }],
+        evidence: 'evidence',
+      },
+      request_id: requestId,
+    };
+    const completed = await h.post('issue', 'a', body);
+    expect(completed.response.status).toBe(200);
+    const commentWritesBefore = commentCalls(h);
+
+    const stored = JSON.parse(readFileSync(h.config.collaborationStorePath, 'utf8')) as {
+      acceptances: Array<{ taskId: string; requestId: string }>;
+      claims: Array<{ taskId: string; agentId: string; state: string; updatedAt: string }>;
+      workItems: Array<{
+        taskId: string;
+        stage: string;
+        acceptance: Array<{ text: string; done: boolean }>;
+        revision: number;
+      }>;
+      operations: Array<{ requestId: string; state: string; updatedAt: string }>;
+    };
+    const receipt = stored.operations.find((item) => item.requestId === requestId)!;
+    receipt.state = 'pending';
+    stored.acceptances = stored.acceptances.filter(
+      (item) => !(item.taskId === taskId && item.requestId === requestId),
+    );
+    const storedClaim = stored.claims.find(
+      (item) => item.taskId === taskId && item.agentId === 'agent-a',
+    )!;
+    storedClaim.state = 'claimed';
+    storedClaim.updatedAt = '2999-01-01T00:00:00.000Z';
+    const workItem = stored.workItems.find((item) => item.taskId === taskId)!;
+    workItem.stage = 'todo';
+    workItem.acceptance = workItem.acceptance.map((item) => ({ ...item, done: false }));
+    workItem.revision = 1;
+    writeFileSync(h.config.collaborationStorePath, JSON.stringify(stored));
+    h.restart({ writeEnabled: true, scopes: [STATUS_SCOPE] });
+
+    const retry = await h.post('issue', 'a', body);
+    expect(retry.response.status).toBe(409);
+    expect(retry.body.message).toBe('TB_WRITE_INDETERMINATE');
+    expect(retry.body.data).toMatchObject({ pending: ['claim'] });
+    expect(commentCalls(h)).toBe(commentWritesBefore);
+    const after = await h.post('issue', 'a', {
+      operation: 'get',
+      agent_id: 'agent-a',
+      task_id: taskId,
+    });
+    expect(after.body.data!.acceptance).toBeNull();
+    expect(after.body.data!.work_item!.stage).toBe('todo');
+  });
+
+  it('keeps a crashed completion unknown when a recorded status target is unconfirmed', async () => {
+    const h = await connected({ writeEnabled: true, scopes: [STATUS_SCOPE] });
+    const created = await createTask(h, 'Crash with unconfirmed status');
+    const taskId = created.task_id as string;
+    const externalId = created.external!.external_id as string;
+    await prepare(h, taskId, [{ text: 'ITEM', done: false }]);
+    await claim(h, taskId);
+    const requestId = 'complete-crash-status-unconfirmed';
+    const body = {
+      operation: 'complete',
+      agent_id: 'agent-a',
+      task_id: taskId,
+      expected_revision: 1,
+      issue: {
+        acceptance: [{ text: 'ITEM', done: true }],
+        evidence: 'evidence',
+      },
+      request_id: requestId,
+    };
+    const completed = await h.post('issue', 'a', body);
+    expect(completed.response.status).toBe(200);
+    const commentWritesBefore = commentCalls(h);
+    const statusWritesBefore = h.mcpCalls.filter(
+      (call) => call.tool === 'teambition.task.update-status',
+    ).length;
+
+    const stored = JSON.parse(readFileSync(h.config.collaborationStorePath, 'utf8')) as {
+      acceptances: Array<{ taskId: string; requestId: string }>;
+      claims: Array<{ taskId: string; agentId: string; state: string; updatedAt: string }>;
+      workItems: Array<{
+        taskId: string;
+        stage: string;
+        acceptance: Array<{ text: string; done: boolean }>;
+        revision: number;
+      }>;
+      operations: Array<{
+        requestId: string;
+        state: string;
+        intent?: { statusId?: string };
+        reconciliation?: unknown;
+        resultRef?: unknown;
+      }>;
+    };
+    const receipt = stored.operations.find((item) => item.requestId === requestId)!;
+    receipt.state = 'pending';
+    delete receipt.reconciliation;
+    delete receipt.resultRef;
+    stored.acceptances = stored.acceptances.filter(
+      (item) => !(item.taskId === taskId && item.requestId === requestId),
+    );
+    const storedClaim = stored.claims.find(
+      (item) => item.taskId === taskId && item.agentId === 'agent-a',
+    )!;
+    storedClaim.state = 'claimed';
+    const workItem = stored.workItems.find((item) => item.taskId === taskId)!;
+    workItem.stage = 'todo';
+    workItem.acceptance = workItem.acceptance.map((item) => ({ ...item, done: false }));
+    workItem.revision = 1;
+    writeFileSync(h.config.collaborationStorePath, JSON.stringify(stored));
+    h.setTaskStatus(externalId, { tfsId: 'start', isDone: false, accomplishTime: '' });
+    h.restart({ writeEnabled: true, scopes: [STATUS_SCOPE] });
+
+    const retry = await h.post('issue', 'a', body);
+    expect(retry.response.status).toBe(200);
+    expect(retry.body.data!.acceptance!.transition).toMatchObject({
+      state: 'indeterminate',
+      status_id: 'done',
+    });
+    expect(commentCalls(h)).toBe(commentWritesBefore);
+    expect(
+      h.mcpCalls.filter((call) => call.tool === 'teambition.task.update-status'),
+    ).toHaveLength(statusWritesBefore);
+
+    const trace = await h.post('trace', 'a', { task_id: taskId, agent_id: 'agent-a' });
+    expect(trace.body.data!.trace.operations).toContainEqual(
+      expect.objectContaining({ operation: 'complete', state: 'pending' }),
+    );
   });
 
   it('keeps raw evidence and item text out of the Teambition summary and the operation receipt', async () => {
@@ -512,6 +737,74 @@ describe('Teambition acceptance failure, close and write-back timeout', () => {
     });
     expect(reused.response.status).toBe(409);
     expect(reused.body.message).toBe('TB_REQUEST_ID_REUSED');
+  });
+
+  it('persists dependency intent before the remote write and fails closed without it', async () => {
+    const h = await connected({
+      writeEnabled: true,
+      dependencyWriteEnabled: true,
+      scopes: [STATUS_SCOPE],
+    });
+    const first = await createTask(h, 'Dependency intent A');
+    const second = await createTask(h, 'Dependency intent B');
+    const requestId = 'dependency-crash-before-final-save';
+    const body = {
+      operation: 'dependency',
+      expected_revision: 0,
+      agent_id: 'agent-a',
+      task_id: first.task_id as string,
+      issue: { blocked_by: [second.task_id as string] },
+      teambition: { updated: first.external!.updated as string },
+      request_id: requestId,
+    };
+    let intentAtRemoteWrite: unknown;
+    h.beforeTool.set('teambition.task.dependency-create', () => {
+      const stored = JSON.parse(readFileSync(h.config.collaborationStorePath, 'utf8')) as {
+        operations: Array<{ requestId: string; intent?: unknown }>;
+      };
+      intentAtRemoteWrite = stored.operations.find((item) => item.requestId === requestId)?.intent;
+    });
+
+    const applied = await h.post('issue', 'a', body);
+    expect(applied.response.status).toBe(200);
+    expect(intentAtRemoteWrite).toEqual({
+      dependsOn: [second.external!.external_id],
+    });
+    const dependencyWritesBefore = h.mcpCalls.filter(
+      (call) => call.tool === 'teambition.task.dependency-create',
+    ).length;
+
+    const stored = JSON.parse(readFileSync(h.config.collaborationStorePath, 'utf8')) as {
+      operations: Array<{
+        requestId: string;
+        state: string;
+        intent?: unknown;
+        reconciliation?: unknown;
+        resultRef?: unknown;
+      }>;
+    };
+    const receipt = stored.operations.find((item) => item.requestId === requestId)!;
+    receipt.state = 'pending';
+    delete receipt.reconciliation;
+    delete receipt.resultRef;
+    delete receipt.intent;
+    writeFileSync(h.config.collaborationStorePath, JSON.stringify(stored));
+    h.restart({
+      writeEnabled: true,
+      dependencyWriteEnabled: true,
+      scopes: [STATUS_SCOPE],
+    });
+
+    const retry = await h.post('issue', 'a', body);
+    expect(retry.response.status).toBe(409);
+    expect(retry.body.message).toBe('TB_WRITE_INDETERMINATE');
+    expect(retry.body.data).toMatchObject({
+      reconciliation: 'partial',
+      pending: ['intent'],
+    });
+    expect(
+      h.mcpCalls.filter((call) => call.tool === 'teambition.task.dependency-create'),
+    ).toHaveLength(dependencyWritesBefore);
   });
 
   it('prevents direct and transitive dependency cycles', async () => {

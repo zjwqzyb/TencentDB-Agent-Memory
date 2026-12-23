@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -170,6 +170,68 @@ describe('Teambition writeback status targets', () => {
     expect(after.work_item!.stage).toBe('todo');
   });
 
+  it('uses the only status the operator can currently move to when no default is set', async () => {
+    const h = await connected();
+    const created = await createTask(h, 'Single current option');
+    const taskId = created.task_id as string;
+    h.setAvailableStatuses(created.external.external_id, ['dev']);
+
+    const result = await updateStage(h, taskId, { stage: 'in_progress' });
+
+    expect(result.response.status).toBe(200);
+    const after = await get(h, taskId);
+    expect(after.external.tfs_id).toBe('dev');
+    expect(after.work_item!.stage).toBe('in_progress');
+  });
+
+  it('refuses when no mapped status is currently available', async () => {
+    const h = await connected();
+    const created = await createTask(h, 'No current option');
+    const taskId = created.task_id as string;
+    h.setAvailableStatuses(created.external.external_id, []);
+
+    const result = await updateStage(h, taskId, { stage: 'in_progress' });
+
+    expect(result.response.status).toBe(409);
+    expect(result.body.message).toBe('TB_STATUS_TARGET_UNAVAILABLE');
+    expect(result.body.data).toEqual({
+      stage: 'in_progress',
+      status_id: null,
+      candidates: [],
+    });
+    expect((await get(h, taskId)).external.tfs_id).toBe('start');
+  });
+
+  it('refuses an unspecified target when available statuses cannot be verified', async () => {
+    const h = await connected();
+    const created = await createTask(h, 'Unverified choices');
+    const taskId = created.task_id as string;
+    h.setAvailableStatuses(created.external.external_id, null);
+
+    const result = await updateStage(h, taskId, { stage: 'in_progress' });
+
+    expect(result.response.status).toBe(409);
+    expect(result.body.message).toBe('TB_STATUS_TARGET_UNVERIFIED');
+    expect(result.body.data).toMatchObject({ stage: 'in_progress' });
+    expect((await get(h, taskId)).external.tfs_id).toBe('start');
+  });
+
+  it('refuses an unspecified target when one available option is unreadable', async () => {
+    const h = await connected();
+    const created = await createTask(h, 'Partially unreadable options');
+    const taskId = created.task_id as string;
+    h.setAvailableStatuses(created.external.external_id, ['dev', {}]);
+    const before = statusWrites(h);
+
+    const result = await updateStage(h, taskId, { stage: 'in_progress' });
+
+    expect(result.response.status).toBe(409);
+    expect(result.body.message).toBe('TB_STATUS_TARGET_UNVERIFIED');
+    expect(result.body.data).toMatchObject({ stage: 'in_progress' });
+    expect(statusWrites(h)).toBe(before);
+    expect((await get(h, taskId)).external.tfs_id).toBe('start');
+  });
+
   it('writes the status a request names explicitly and keeps it to that one write', async () => {
     const h = await connected();
     const created = await createTask(h, 'Explicit');
@@ -181,6 +243,7 @@ describe('Teambition writeback status targets', () => {
     const after = await get(h, taskId);
     expect(after.external.tfs_id).toBe('joint');
     expect(after.work_item!.stage).toBe('in_progress');
+    h.setAvailableStatuses(created.external.external_id, ['dev', 'joint']);
     const next = await updateStage(h, taskId, { stage: 'in_progress' });
     expect(next.body.message).toBe('TB_STATUS_AMBIGUOUS');
   });
@@ -270,6 +333,147 @@ describe('Teambition writeback status targets', () => {
       default_effective: true,
       resolution: 'team_default',
     });
+  });
+
+  it('uses an explicit completion status ahead of the team default', async () => {
+    const h = await connected([
+      {
+        ...SHARED_MAPPING,
+        statusMap: {
+          start: 'todo',
+          dev: 'in_progress',
+          joint: 'in_progress',
+          first: 'done',
+          second: 'done',
+          cancelled: 'cancelled',
+        },
+      },
+    ]);
+    const created = await createTask(h, 'Explicit completion');
+    const taskId = created.task_id as string;
+    expect((await setDefault(h, 'done', 'first')).response.status).toBe(200);
+    const claimed = await h.post('issue', 'a', {
+      operation: 'claim',
+      agent_id: 'agent-a',
+      task_id: taskId,
+      expected_revision: created.work_item.revision,
+      request_id: requestId('claim'),
+    });
+    expect(claimed.response.status).toBe(200);
+
+    const completed = await h.post('issue', 'a', {
+      operation: 'complete',
+      agent_id: 'agent-a',
+      task_id: taskId,
+      expected_revision: claimed.body.data!.work_item.revision,
+      issue: {
+        acceptance: [{ text: 'A', done: true }],
+        evidence: 'verified',
+        status_id: 'second',
+      },
+      request_id: requestId('complete'),
+    });
+
+    expect(completed.response.status).toBe(200);
+    expect(completed.body.data!.acceptance!.transition).toMatchObject({
+      state: 'applied',
+      status_id: 'second',
+    });
+    expect((await get(h, taskId)).external.tfs_id).toBe('second');
+  });
+
+  it('rejects an invalid explicit completion status before the summary write', async () => {
+    const h = await connected();
+    const created = await createTask(h, 'Invalid completion target');
+    const taskId = created.task_id as string;
+    expect((await setDefault(h, 'in_progress', 'dev')).response.status).toBe(200);
+    const claimed = await h.post('issue', 'a', {
+      operation: 'claim',
+      agent_id: 'agent-a',
+      task_id: taskId,
+      expected_revision: created.work_item.revision,
+      request_id: requestId('claim'),
+    });
+    expect(claimed.response.status).toBe(200);
+    const comments = h.mcpCalls.filter((call) => call.tool === 'teambition.task.comment').length;
+    const statusWriteCount = statusWrites(h);
+
+    const refused = await h.post('issue', 'a', {
+      operation: 'complete',
+      agent_id: 'agent-a',
+      task_id: taskId,
+      expected_revision: claimed.body.data!.work_item.revision,
+      issue: {
+        acceptance: [{ text: 'A', done: true }],
+        evidence: 'verified',
+        status_id: 'bogus',
+      },
+      request_id: requestId('complete'),
+    });
+
+    expect(refused.response.status).toBe(409);
+    expect(refused.body.message).toBe('TB_STATUS_TARGET_INVALID');
+    expect(h.mcpCalls.filter((call) => call.tool === 'teambition.task.comment')).toHaveLength(comments);
+    expect(statusWrites(h)).toBe(statusWriteCount);
+    const after = await get(h, taskId);
+    expect(after.acceptance).toBeNull();
+    expect(after.claim!.state).toBe('claimed');
+  });
+
+  it('rejects a mapped completion status unavailable to the operator before the summary write', async () => {
+    const h = await connected([
+      {
+        ...SHARED_MAPPING,
+        statusMap: {
+          start: 'todo',
+          dev: 'in_progress',
+          joint: 'in_progress',
+          first: 'done',
+          second: 'done',
+          cancelled: 'cancelled',
+        },
+      },
+    ]);
+    const created = await createTask(h, 'Unavailable completion target');
+    const taskId = created.task_id as string;
+    h.setAvailableStatuses(created.external!.external_id, ['first']);
+    const claimed = await h.post('issue', 'a', {
+      operation: 'claim',
+      agent_id: 'agent-a',
+      task_id: taskId,
+      expected_revision: created.work_item.revision,
+      request_id: requestId('claim'),
+    });
+    expect(claimed.response.status).toBe(200);
+    const comments = h.mcpCalls.filter((call) => call.tool === 'teambition.task.comment').length;
+    const statusWriteCount = statusWrites(h);
+
+    const refused = await h.post('issue', 'a', {
+      operation: 'complete',
+      agent_id: 'agent-a',
+      task_id: taskId,
+      expected_revision: claimed.body.data!.work_item.revision,
+      issue: {
+        acceptance: [{ text: 'A', done: true }],
+        evidence: 'verified',
+        status_id: 'second',
+      },
+      request_id: requestId('complete'),
+    });
+
+    expect(refused.response.status).toBe(409);
+    expect(refused.body.message).toBe('TB_STATUS_TARGET_UNAVAILABLE');
+    expect(refused.body.data).toEqual({
+      stage: 'done',
+      status_id: 'second',
+      candidates: ['first'],
+    });
+    expect(h.mcpCalls.filter((call) => call.tool === 'teambition.task.comment')).toHaveLength(comments);
+    expect(statusWrites(h)).toBe(statusWriteCount);
+    const after = await get(h, taskId);
+    expect(after.acceptance).toBeNull();
+    expect(after.claim!.state).toBe('claimed');
+    expect(after.external.tfs_id).toBe('start');
   });
 
   it('lets members read defaults but only managers change them', async () => {
@@ -373,5 +577,234 @@ describe('Teambition writeback status targets', () => {
     expect(refused.response.status).toBe(409);
     expect(refused.body.message).toBe('TB_STATUS_TARGET_INVALID');
     expect(h.mcpCalls.filter((call) => call.tool === 'teambition.task.create').length).toBe(creates);
+  });
+
+  it('restores the derived stage of a status-only update after a lost response', async () => {
+    const h = await connected();
+    const created = await createTask(h, 'Lost status response');
+    const taskId = created.task_id as string;
+    const before = await get(h, taskId);
+    const statusWritesBefore = statusWrites(h);
+    h.failNext.set('teambition.task.update-status', 'lost');
+
+    const updated = await h.post('issue', 'a', {
+      operation: 'update',
+      agent_id: 'agent-a',
+      task_id: taskId,
+      expected_revision: before.work_item.revision,
+      teambition: { updated: before.external.updated },
+      issue: { status_id: 'joint' },
+      request_id: 'status-only-lost-response',
+    });
+    expect(updated.response.status).toBe(200);
+    expect(statusWrites(h)).toBe(statusWritesBefore + 1);
+
+    h.restart({
+      scopes: [{
+        ...SHARED_MAPPING,
+        statusMap: { ...SHARED_MAPPING.statusMap, joint: 'todo' },
+      }],
+    });
+    const after = await get(h, taskId);
+    expect(after.external.tfs_id).toBe('joint');
+    expect(after.work_item!.stage).toBe('in_progress');
+  });
+
+  it('persists update intent before the remote write and recovers a crash before the final save', async () => {
+    const h = await connected();
+    const created = await createTask(h, 'Crash before final receipt');
+    const taskId = created.task_id as string;
+    const before = await get(h, taskId);
+    const statusWritesBefore = statusWrites(h);
+    const requestId = 'status-only-crash-before-final-save';
+    let intentAtRemoteWrite: unknown;
+    h.beforeTool.set('teambition.task.update-status', () => {
+      const stored = JSON.parse(readFileSync(h.config.collaborationStorePath, 'utf8')) as {
+        operations: Array<{ requestId: string; intent?: unknown }>;
+      };
+      intentAtRemoteWrite = stored.operations.find((item) => item.requestId === requestId)?.intent;
+    });
+    const body = {
+      operation: 'update',
+      agent_id: 'agent-a',
+      task_id: taskId,
+      expected_revision: before.work_item.revision,
+      teambition: { updated: before.external.updated },
+      issue: { status_id: 'joint' },
+      request_id: requestId,
+    };
+
+    const updated = await h.post('issue', 'a', body);
+    expect(updated.response.status).toBe(200);
+    expect(intentAtRemoteWrite).toEqual({
+      statusId: 'joint',
+      stage: 'in_progress',
+    });
+
+    const stored = JSON.parse(readFileSync(h.config.collaborationStorePath, 'utf8')) as {
+      operations: Array<{
+        requestId: string;
+        state: string;
+        intent?: unknown;
+        reconciliation?: unknown;
+        resultRef?: unknown;
+      }>;
+      workItems: Array<{ taskId: string; stage: string }>;
+    };
+    const receipt = stored.operations.find((item) => item.requestId === requestId)!;
+    receipt.state = 'pending';
+    delete receipt.reconciliation;
+    delete receipt.resultRef;
+    stored.workItems.find((item) => item.taskId === taskId)!.stage = 'todo';
+    writeFileSync(h.config.collaborationStorePath, JSON.stringify(stored));
+    h.restart();
+
+    const retry = await h.post('issue', 'a', body);
+    expect(retry.response.status).toBe(200);
+    expect(statusWrites(h)).toBe(statusWritesBefore + 1);
+    const after = await get(h, taskId);
+    expect(after.external.tfs_id).toBe('joint');
+    expect(after.work_item!.stage).toBe('in_progress');
+  });
+
+  it('keeps a legacy status-only receipt unknown when its derived stage was not persisted', async () => {
+    const h = await connected();
+    const created = await createTask(h, 'Legacy status receipt');
+    const taskId = created.task_id as string;
+    const before = await get(h, taskId);
+    const body = {
+      operation: 'update',
+      agent_id: 'agent-a',
+      task_id: taskId,
+      expected_revision: before.work_item.revision,
+      teambition: { updated: before.external.updated },
+      issue: { status_id: 'joint' },
+      request_id: 'legacy-status-only-receipt',
+    };
+    const updated = await h.post('issue', 'a', body);
+    expect(updated.response.status).toBe(200);
+
+    const stored = JSON.parse(readFileSync(h.config.collaborationStorePath, 'utf8')) as {
+      operations: Array<{
+        requestId: string;
+        state: string;
+        intent?: { stage?: string };
+        reconciliation?: unknown;
+        resultRef?: unknown;
+      }>;
+      workItems: Array<{ taskId: string; stage: string }>;
+    };
+    const receipt = stored.operations.find(
+      (item) => item.requestId === 'legacy-status-only-receipt',
+    )!;
+    receipt.state = 'pending';
+    delete receipt.reconciliation;
+    delete receipt.resultRef;
+    delete receipt.intent?.stage;
+    stored.workItems.find((item) => item.taskId === taskId)!.stage = 'todo';
+    writeFileSync(h.config.collaborationStorePath, JSON.stringify(stored));
+    h.restart();
+
+    const retry = await h.post('issue', 'a', body);
+    expect(retry.response.status).toBe(409);
+    expect(retry.body.message).toBe('TB_WRITE_INDETERMINATE');
+    expect(retry.body.data).toMatchObject({ pending: ['stage'] });
+    const after = await get(h, taskId);
+    expect(after.external.tfs_id).toBe('joint');
+    expect(after.work_item!.stage).toBe('todo');
+  });
+
+  it('keeps a legacy update receipt unknown when its entire intent was not persisted', async () => {
+    const h = await connected();
+    const created = await createTask(h, 'Legacy update receipt');
+    const taskId = created.task_id as string;
+    const before = await get(h, taskId);
+    const body = {
+      operation: 'update',
+      agent_id: 'agent-a',
+      task_id: taskId,
+      expected_revision: before.work_item.revision,
+      teambition: { updated: before.external.updated },
+      issue: { status_id: 'joint' },
+      request_id: 'legacy-update-without-intent',
+    };
+    const updated = await h.post('issue', 'a', body);
+    expect(updated.response.status).toBe(200);
+    const statusWritesBefore = statusWrites(h);
+
+    const stored = JSON.parse(readFileSync(h.config.collaborationStorePath, 'utf8')) as {
+      operations: Array<{
+        requestId: string;
+        state: string;
+        intent?: unknown;
+        reconciliation?: unknown;
+        resultRef?: unknown;
+      }>;
+      workItems: Array<{ taskId: string; stage: string }>;
+    };
+    const receipt = stored.operations.find(
+      (item) => item.requestId === 'legacy-update-without-intent',
+    )!;
+    receipt.state = 'pending';
+    delete receipt.reconciliation;
+    delete receipt.resultRef;
+    delete receipt.intent;
+    stored.workItems.find((item) => item.taskId === taskId)!.stage = 'todo';
+    writeFileSync(h.config.collaborationStorePath, JSON.stringify(stored));
+    h.restart();
+
+    const retry = await h.post('issue', 'a', body);
+    expect(retry.response.status).toBe(409);
+    expect(retry.body.message).toBe('TB_WRITE_INDETERMINATE');
+    expect(retry.body.data).toMatchObject({
+      reconciliation: 'partial',
+      pending: ['intent'],
+    });
+    expect(statusWrites(h)).toBe(statusWritesBefore);
+    const after = await get(h, taskId);
+    expect(after.external.tfs_id).toBe('joint');
+    expect(after.work_item!.stage).toBe('todo');
+  });
+
+  it('refuses an ambiguous create before a task exists and retries a partial status write once', async () => {
+    const h = await connected();
+    const createCalls = h.mcpCalls.filter((call) => call.tool === 'teambition.task.create').length;
+    const ambiguous = await h.post('issue', 'a', {
+      operation: 'create',
+      agent_id: 'agent-a',
+      teambition: { project_id: PROJECT },
+      title: 'Ambiguous create',
+      issue: { stage: 'in_progress' },
+      request_id: requestId('create'),
+    });
+    expect(ambiguous.response.status).toBe(409);
+    expect(ambiguous.body.message).toBe('TB_STATUS_AMBIGUOUS');
+    expect(ambiguous.body.data).toEqual({
+      stage: 'in_progress',
+      candidates: ['dev', 'joint'],
+    });
+    expect(h.mcpCalls.filter((call) => call.tool === 'teambition.task.create').length).toBe(createCalls);
+
+    const body = {
+      operation: 'create',
+      agent_id: 'agent-a',
+      teambition: { project_id: PROJECT },
+      title: 'Partial status create',
+      issue: { status_id: 'joint' },
+      request_id: requestId('create'),
+    };
+    h.failNext.set('teambition.task.update-status', 'timeout');
+    const partial = await h.post('issue', 'a', body);
+    expect(partial.response.status).toBe(409);
+    expect(partial.body.message).toBe('TB_WRITE_INDETERMINATE');
+    expect(partial.body.data).toMatchObject({ pending: ['status'] });
+    const afterPartialCreate = h.mcpCalls.filter((call) => call.tool === 'teambition.task.create').length;
+
+    const retry = await h.post('issue', 'a', body);
+    expect(retry.response.status).toBe(409);
+    expect(retry.body.message).toBe('TB_WRITE_INDETERMINATE');
+    expect(retry.body.data).toMatchObject({ pending: ['status'] });
+    expect(h.mcpCalls.filter((call) => call.tool === 'teambition.task.create').length)
+      .toBe(afterPartialCreate);
   });
 });

@@ -27,9 +27,31 @@ interface ClaimMessage {
   requestId: string;
 }
 
+interface CompleteMessage {
+  type: 'complete';
+  requestId: string;
+  expectedRevision: number;
+  pauseBeforeWrite?: boolean;
+  pauseBeforeReconcile?: boolean;
+}
+
+interface ReleaseMessage {
+  type: 'release';
+  requestId: string;
+  expectedRevision: number;
+  reason?: string;
+}
+
 interface CommentMessage {
   type: 'comment';
   requestId: string;
+  pauseBeforeWrite?: boolean;
+}
+
+interface UpdateMessage {
+  type: 'update';
+  requestId: string;
+  stage: 'in_progress';
   pauseBeforeWrite?: boolean;
 }
 
@@ -42,7 +64,10 @@ interface BindMessage {
 type WorkerMessage =
   | StartMessage
   | ClaimMessage
+  | CompleteMessage
+  | ReleaseMessage
   | CommentMessage
+  | UpdateMessage
   | BindMessage
   | { type: 'get' }
   | { type: 'context' }
@@ -86,7 +111,7 @@ async function handle(message: WorkerMessage): Promise<void> {
         teamId: message.teamId,
         organizationId: ORG,
         projectIds: [projectId],
-        statusMap: { start: 'todo', done: 'done', cancelled: 'cancelled' },
+        statusMap: { start: 'todo', doing: 'in_progress', done: 'done', cancelled: 'cancelled' },
       }],
       sharedStoreDirectory: message.sharedStoreDirectory,
       sharedTasks: (message.sharedExternalIds ?? [externalId]).map((id) =>
@@ -177,6 +202,57 @@ async function handle(message: WorkerMessage): Promise<void> {
     });
     return;
   }
+  if (message.type === 'complete') {
+    if (message.pauseBeforeReconcile) {
+      harness.beforeTool.set('teambition.task.activity', () => {
+        process.send?.({ type: 'paused' });
+        return new Promise<void>((resolve) => {
+          resumeRead = resolve;
+        });
+      });
+    }
+    if (message.pauseBeforeWrite) {
+      harness.beforeTool.set('teambition.task.comment', () => {
+        process.send?.({ type: 'paused' });
+        return new Promise<void>((resolve) => {
+          resumeRead = resolve;
+        });
+      });
+    }
+    const result = await harness.post('issue', user, {
+      operation: 'complete',
+      agent_id: agentId,
+      task_id: taskId,
+      expected_revision: message.expectedRevision,
+      issue: {
+        acceptance: [{ text: 'A', done: true }],
+        evidence: 'verified',
+      },
+      request_id: message.requestId,
+    });
+    process.send?.({
+      type: 'complete-result',
+      status: result.response.status,
+      body: result.body,
+    });
+    return;
+  }
+  if (message.type === 'release') {
+    const result = await harness.post('issue', user, {
+      operation: 'release',
+      agent_id: agentId,
+      task_id: taskId,
+      expected_revision: message.expectedRevision,
+      request_id: message.requestId,
+      ...(message.reason ? { reason: message.reason } : {}),
+    });
+    process.send?.({
+      type: 'release-result',
+      status: result.response.status,
+      body: result.body,
+    });
+    return;
+  }
   if (message.type === 'comment') {
     if (message.pauseBeforeWrite) {
       harness.beforeTool.set('teambition.task.comment', () => {
@@ -196,6 +272,31 @@ async function handle(message: WorkerMessage): Promise<void> {
     });
     process.send?.({
       type: 'comment-result',
+      status: result.response.status,
+      body: result.body,
+    });
+    return;
+  }
+  if (message.type === 'update') {
+    if (message.pauseBeforeWrite) {
+      harness.beforeTool.set('teambition.task.query', () => {
+        process.send?.({ type: 'paused' });
+        return new Promise<void>((resolve) => {
+          resumeRead = resolve;
+        });
+      });
+    }
+    const result = await harness.post('issue', user, {
+      operation: 'update',
+      agent_id: agentId,
+      task_id: taskId,
+      issue: { stage: message.stage },
+      expected_revision: 0,
+      teambition: { updated: DEFAULT_UPDATED },
+      request_id: message.requestId,
+    });
+    process.send?.({
+      type: 'update-result',
       status: result.response.status,
       body: result.body,
     });

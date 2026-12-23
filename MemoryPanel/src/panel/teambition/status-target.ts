@@ -36,7 +36,9 @@ export function statusCandidates(
 /**
  * Decides which TB status one write may use. An explicit target is validated
  * and never replaced by a default. Without one, the team default wins, then
- * the only candidate. Nothing is ever chosen by mapping order.
+ * the only candidate. For an existing task, the caller may narrow multiple
+ * candidates to the statuses that operator can currently move the task to.
+ * Nothing is ever chosen by mapping order.
  *
  * Returns null when the request names neither a stage nor a status, which
  * means the write does not touch the status at all.
@@ -46,6 +48,7 @@ export function resolveStatusTarget(input: {
   stage?: TeambitionIssueStage;
   explicitStatusId?: string;
   teamDefaultStatusId?: string | null;
+  availableStatusIds?: string[];
 }): TeambitionStatusTarget | null {
   const { mapping } = input;
   if (input.explicitStatusId !== undefined) {
@@ -80,6 +83,31 @@ export function resolveStatusTarget(input: {
       stage: input.stage,
     });
   }
+  const availableStatusIds = input.availableStatusIds;
+  if (availableStatusIds !== undefined) {
+    const currentCandidates = candidates.filter((statusId) =>
+      availableStatusIds.includes(statusId),
+    );
+    if (currentCandidates.length === 1) {
+      return {
+        statusId: currentCandidates[0]!,
+        stage: input.stage,
+        source: 'unique_candidate',
+      };
+    }
+    if (!currentCandidates.length) {
+      throw new PanelTeambitionError('TB_STATUS_TARGET_UNAVAILABLE', 409, 'request_failed', {
+        stage: input.stage,
+        status_id: null,
+        candidates: [],
+      });
+    }
+    throw new PanelTeambitionError('TB_STATUS_AMBIGUOUS', 409, 'request_failed', {
+      stage: input.stage,
+      candidates: currentCandidates,
+      ...(input.teamDefaultStatusId ? { inactive_default: input.teamDefaultStatusId } : {}),
+    });
+  }
   throw new PanelTeambitionError('TB_STATUS_AMBIGUOUS', 409, 'request_failed', {
     stage: input.stage,
     candidates,
@@ -93,8 +121,8 @@ export function resolveStatusTarget(input: {
  * permission. The read-only pilot confirmed a current status plus a list of
  * options but did not record the option field names, so ids are read from
  * the names the write tool (`taskflowstatusId`) and the task read (`tfsId`)
- * use, then `id`. Returns null when nothing recognisable is found; callers
- * must then refuse instead of trusting the mapping alone.
+ * use, then `id`. Returns null when any option cannot be recognised; callers
+ * must then refuse instead of trusting the surviving options.
  */
 export function availableStatusIds(
   payload: Record<string, unknown>,
@@ -109,12 +137,13 @@ export function availableStatusIds(
         ? container.options
         : null;
   if (!rawOptions) return null;
-  const options = rawOptions.flatMap((option) => {
-    if (!isRecord(option)) return [];
+  const options: string[] = [];
+  for (const option of rawOptions) {
+    if (!isRecord(option)) return null;
     const id = option.taskflowstatusId ?? option.tfsId ?? option.id;
-    return typeof id === 'string' && id ? [id] : [];
-  });
-  if (!options.length && rawOptions.length) return null;
+    if (typeof id !== 'string' || !id) return null;
+    options.push(id);
+  }
   const current = container.currentStatus ?? container.tfsId ?? container.taskflowstatusId;
   return { current: typeof current === 'string' ? current : null, options };
 }

@@ -1851,6 +1851,7 @@ export class PanelTeambitionService {
         this.authorizedProjectId(loaded.scope, projectId);
       },
       grantIdentity: () => authorization,
+      teamManagement: () => this.readTeamManagement(caller, loaded.memhubUserId),
       assertGrantUnchanged: () => this.assertGrantUnchanged(loaded.scope, authorization),
     };
   }

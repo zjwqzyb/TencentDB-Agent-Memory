@@ -1,9 +1,8 @@
 # Teambition 二期本地契约：协作写入与执行验收
 
-记录日期：2026-12-18
+首版记录于 2026-12-18，2026-12-22 补充验收后的 TB 业务流转和时间核验。
 范围：`POST /api/v1/teambition/issue`、Agent 领取与验收、图文附件、工作台追溯、Python 适配。
-方式：真实 Panel 路由与真实 Core 只读查询模块，TB 官方 MCP 与 Meta 内核为进程内模拟。未访问真实 Teambition、真实团队资产或外部服务。
-状态：本地开发与模拟联调。真实写能力仍为 `NOT_RUN`，生产默认关闭写。
+本地联调使用真实 Panel 路由与 Core 只读查询模块，模拟 TB 官方 MCP 与 Meta 内核。另以个人授权只读核对官方接口和样本数据，详见第 7 节。新版自动流转未在生产环境执行。
 
 ## 1. 写能力边界
 
@@ -63,7 +62,7 @@
 | `dependency` | 为任务增加前置依赖 | `issue.blocked_by`、`teambition.updated`、`request_id`、`expected_revision` | `task.dependency-create`、`task.dependency-query` |
 | `claim` | Agent 领取任务，同一任务只允许一个活跃领取 | `request_id`、`expected_revision` | 无 |
 | `release` | 释放本人 Agent 的领取 | `request_id`、`expected_revision` | 无 |
-| `complete` | 提交验收并回写固定安全摘要 | `issue.acceptance`、`issue.evidence`、`request_id`、`expected_revision` | `task.comment` |
+| `complete` | 提交验收，确认摘要后尝试完成当前 TB 任务 | `issue.acceptance`、`issue.evidence`、可选 `issue.status_id`、`request_id`、`expected_revision`，建议携带 `teambition.updated` | `task.comment`、`task.tfs-available`、`task.update-status` |
 
 `prepare` 是领取的前置条件。没有工作项的 TB 任务一律不可领取。`prepare` 只写 Memhub，不触达 TB，因此在写开关关闭时仍可用于登记验收标准。
 
@@ -74,7 +73,7 @@
 | 组 | 字段 | 写入位置 |
 | --- | --- | --- |
 | 本地工作项 | `kind`、`triage`、`stage`、`labels`、`assignee_agent_id`、`milestone`、`acceptance`、`blocked_by` | Memhub，仅 `prepare` |
-| TB 任务 | `title`、`description`、`parent_id`、`stage`（状态映射）、`blocked_by`（依赖写入） | TB，仅 `create`、`update` |
+| TB 任务 | `title`、`description`、`parent_id`、`stage`（状态映射）、`status_id`（完成状态）、`blocked_by`（依赖写入） | TB，仅 `create`、`update`；完成状态仅在 `complete` |
 
 `update` 不接受 `acceptance`、`evidence`、`labels`、`milestone`、`triage`、`kind`，避免用任务更新绕过验收登记。需要修改这些字段时使用 `prepare`。
 
@@ -258,7 +257,7 @@ TB 真实写工具是否有原子版本前提尚未验证。模拟上游实现�
 | `create` 结果不明 | 按描述中的 `memhub:op:<标记>` 搜索项目任务；未找到保持 `TB_WRITE_INDETERMINATE`，多条返回 `TB_WRITE_AMBIGUOUS`。恰好一条时仍要核对标题、正文、父项和状态，全部一致才标记 `applied`；任一不一致（例如任务已建但状态未写入）保持 `TB_WRITE_INDETERMINATE`，`data.reconciliation=partial`、`data.pending` 列出未确认字段，并带上 `task_id`、`external_id` 供调用方用 `update issue.stage` 等新请求补齐后再重试 |
 | `update` 结果不明 | 回读并核对目标字段；全部一致则标记 `applied`，并把 `issue.stage` 同步到本地工作项；否则保持 `TB_WRITE_INDETERMINATE` |
 | `comment` 结果不明 | 调用模拟评论查询按标记回读；找到则 `applied`。评论查询不可用或未验证时返回 `TB_RECONCILIATION_UNSUPPORTED`，保持 `indeterminate`，不自动重发 |
-| `complete` 结果不明 | 按标记找到回写评论后标记 `applied`，并把同一 `request_id` 的本地验收记录 `writeback.state` 改为 `applied`；未找到保持 `indeterminate` |
+| `complete` 结果不明 | 按标记核对验收评论，单独回读任务的业务状态和完成时间。评论存在只证明已收到摘要。保留原请求编号，不因某一项缺失而重复发评论或流转。 |
 | `prepare`/`claim`/`release` 结果不明 | 核对本地状态：工作项存在、本人活跃领取存在或已释放则标记 `applied` 并返回视图；否则保持 `TB_WRITE_INDETERMINATE` |
 | `dependency` 结果不明 | 回读远端依赖，回执中记录的全部外部依赖都在则标记 `applied`；否则保持 `TB_WRITE_INDETERMINATE` |
 | 附件上传结果不明 | 回读附件并比较 SHA-256；不一致或不可读返回 `409 TB_ATTACHMENT_INDETERMINATE`（哈希不一致为 `TB_ATTACHMENT_NOT_APPLIED`），`data` 含 `task_id` 和 `attachments[].name`，回执保持 `indeterminate`；同 `request_id` 重试只对账，不重新上传，也不会标记 `applied` |
@@ -293,13 +292,44 @@ TB 真实写工具是否有原子版本前提尚未验证。模拟上游实现�
 | 回写超时 | 验收本地记录，`writeback.state=indeterminate` |
 | 写开关关闭 | 验收本地记录，`writeback.state=disabled` |
 
-验收通过后 Memhub 工作项 `stage` 记为 `done`、版本加 1，表示本地执行状态已结束；TB 业务状态（`tfsId`、`isDone`）不会被 Agent 验收改动，人工关闭与 Agent 验收分别记录。人工在 TB 重开任务时，`update issue.stage` 才会把工作项阶段同步回 TB 状态。
+验收通过后 Memhub 工作项 `stage` 记为 `done`，版本加 1。开启写入且个人授权允许时，Panel 尝试完成当前 TB 任务。前置依赖是否解除取决于 TB 实际业务状态。验收子任务不会流转父任务。
 
-回写使用固定模板，只包含 Agent 标识、验收项计数、证据 SHA-256、内部任务 ID 和可选的 Memhub 可访问链接。验收项原文、证据原文、标题、会话标识、记忆原文和本地附件链接不会写入 TB。模板示例：
+流转目标取团队 `statusMap` 中映射为 `done` 的状态与 `teambition.task.tfs-available` 当前允许目标的交集。只有唯一匹配才调用 `teambition.task.update-status`。终态可能包括作废，不能仅按 `kind=end` 选取。官方 MCP 没有原子版本条件，写前检查只能缩小并发修改窗口，写后仍要回读。
+
+验收摘要回读确认后才尝试业务流转。评论会改变 `updated`，因此提交验收前按原版本核对，评论后重新读取当前任务和可用状态。再次查询时，`acceptance.transition` 说明该次验收发起的流转结果，`external` 反映最新业务状态。后续人工操作可能使两者不同。
+
+| `acceptance.transition.state` | 核对方式 |
+| --- | --- |
+| `applied` | 已确认目标状态。另查 `execution.teambition.actual_end`，确认 TB 有没有返回有效完成时间。 |
+| `skipped` | 本次未发起流转。检查写开关、摘要结果和历史记录。 |
+| `unavailable` | 检查团队映射和当前可用目标，不能默认选第一个终态。 |
+| `failed` | 检查 `detail` 中的拒绝或远端变更原因，重新查询任务。 |
+| `indeterminate` | 已尝试流转，结果待核。用原请求编号对账，禁止重发流转。 |
+
+### 执行时间与 TB 时间
+
+2026-12-22 用官方 MCP 只读核对了 `task.query` 的输出定义、`task.update` 和 `task.update-status` 的入参，以及试点项目的字段定义。任务详情提供计划日期 `startDate`、`dueDate` 和系统完成时间 `accomplishTime`，没有实际开始字段。该项目的 21 个自定义字段均无实际时间映射。两个更新工具都不接受原生实际起止参数。其他项目不能据此推断存在相同的自定义字段。
+
+同日只读回查缺陷引用的两条已完成任务，两条都没有计划日期，`accomplishTime` 分别为 `2026-12-20T00:51:44.348Z` 和 `2026-12-20T00:52:12.417Z`。未完成的缺陷返回空字符串。该核对只验证官方读取能力，写入、超时和并发用本地模拟上游验证。
+
+领取不向 TB 发评论。验收时在同一条摘要中记录 Agent 执行起止时间。业务流转后以任务详情中的 `accomplishTime` 核验 TB 完成时刻，保留排期和手工字段。若本地验收时间早于领取时间，返回 `409 TB_CLOCK_SKEW` 并停止写入。若 TB 原有完成时间早于 Agent 开始时间，保留原值并提示 `TB_ACCOMPLISH_TIME_BEFORE_START`。
+
+应用授权的 [OpenAPI 历史完成时间订正接口](https://open.teambition.com/docs/apis/6af51a0592244c2db3f7e2a8)用于已完成迁移任务的历史数据订正。日常验收使用个人授权 MCP，不申请应用令牌、不改写历史完成时间。
+
+| 回读项 | 判断依据 |
+| --- | --- |
+| Agent 执行 | `execution.agent_started_at` 和 `execution.agent_completed_at` 使用 UTC。历史领取见 `trace.claims[].claimed_at`，`at` 仍表示状态更新时间。 |
+| 验收评论中的时间 | `execution.teambition.summary_times.state=applied` 要求评论里的两行时间与本地记录一致。仅确认评论存在无法证明时间一致。 |
+| TB 实际开始 | `execution.teambition.actual_start.state=unsupported`。不从计划日期、绑定时间或历史更新时间推算。 |
+| TB 完成 | `execution.teambition.actual_end.state` 区分有效时间（`observed`）、字段为空（`not_set`）、值无效（`invalid`）、未返回字段（`unknown`）和回读失败（`unavailable`）。`external.accomplish_time` 来自任务详情。 |
+
+验收摘要只包含 Agent 标识和执行时段、验收项计数、证据摘要、内部任务 ID、可选详情链接和对账标记。验收项原文、证据原文、标题、会话标识、记忆原文和本地附件链接不会写入 TB。
 
 ```text
 Memhub Agent 验收通过
 Agent: agent-a
+开始（UTC）: 2026-12-22T02:12:00.000Z
+结束（UTC）: 2026-12-22T03:41:00.000Z
 验收项: 3/3
 证据: sha256:0123456789abcdef
 任务: task-tb-0123456789abcdef0123456789abcdef
@@ -362,13 +392,26 @@ memhub:op:<对账标记>
    `dependency` 还必须传 `expected_revision`（第 6.0 节）。
 5. `mem:comment-task` 使用 `operation=comment`，必须传 `request_id` 和 `expected_revision`。`TB_WRITE_INDETERMINATE` 时不要换 `request_id` 重发，先 `get` 或 `trace` 对账。
 6. `mem:claim-task` 使用 `operation=claim`，必须传 `expected_revision`（取最近一次读取的 `work_item.revision`）。领取前必须已有 `prepare` 记录；返回 `TB_ALREADY_CLAIMED` 时保留原任务，不自动领取下一项。`release` 同样要求 `expected_revision`。
-7. `mem:complete-task` 先 `prepare` 登记验收项（第一次可省略 `expected_revision`，重复 `prepare` 必须传），再用最新 `expected_revision` 调用 `operation=complete`。不得删除、改名或减少既有验收项，`prepare` 不能设置 `assignee_agent_id` 或关闭阶段。只有 `acceptance.writeback.state=applied` 才能对用户说 TB 已同步；`disabled`、`failed`、`indeterminate` 必须如实提示。
+7. `mem:complete-task` 先确认已用 `prepare` 登记验收项（第一次可省略 `expected_revision`，重复 `prepare` 必须传），再用最新 `expected_revision` 和 `teambition.updated` 调用 `operation=complete`。不得删除、改名或减少既有验收项，`prepare` 不能设置 `assignee_agent_id` 或关闭阶段。只有 `acceptance.writeback.state=applied` 才能报告 TB 已收到验收摘要。用 `get` 分别核对 Agent 执行时段、流转结果、当前业务状态和 TB 完成时间。
    `issue.parent_id` 使用内部任务 ID。新操作先读取最新版本，原样重试则保留首次提交的版本和请求 ID。
 8. `project_session` 绑定和恢复时，在 `bind`、`context` 请求中传 `session_id`，以便工作台追溯本人会话。会话 ID 只用于本地关联，不写入 TB。
 9. 图片继续使用 `images` 和 `description_parts`。`attachments.remote[].state=disabled` 时明确告知“图片仅保存在 Memhub，未上传 TB”，不要提示已同步。`state=indeterminate` 或收到 `TB_ATTACHMENT_INDETERMINATE`/`TB_ATTACHMENT_NOT_APPLIED` 时提示上传结果不明，不要换 `request_id` 重发。
 10. 写开关关闭时，`prepare`、`claim`、`release`、`complete` 仍可记录本地状态；`create`、`update`、`comment` 和 TB 回写返回 `TB_WRITE_DISABLED`，不得伪装成功。
 
 ## 12. 本地验证
+
+### 2026-12-22 验收与完成时间回归
+
+| 验证范围 | 结果 |
+| --- | --- |
+| Panel 类型检查和构建 | PASS |
+| Panel 的 `tests/teambition` 和 `tests/teambition-auth.test.ts` | 228 项通过，1 项因未提供真实迁移导出文件和对应范围配置跳过 |
+| MemoryCore 的 `src/task-source/teambition` | 58 项通过 |
+| Python 3.11 的 `agents/codex/mcp-hooks/tests` | 190 项通过 |
+| Python 3.12 跨进程探针 | PASS。通过 MCP 和 Panel 访问模拟 TB，确认仅流转一次，独立读取到目标状态、`isDone=true` 和 `accomplishTime`，前置阻塞解除。 |
+| 新版自动流转在真实 TB 上写入 | NOT_RUN |
+
+### 2026-12-18 原始验证记录
 
 | 命令 | 结果 |
 | --- | --- |

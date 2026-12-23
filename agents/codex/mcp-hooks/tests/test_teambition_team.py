@@ -1006,6 +1006,72 @@ class TeambitionTeamTests(TeambitionFakeMixin, unittest.TestCase):
         )
         self.assertEqual(self.issue_calls("update")[-1]["issue"], {"status_id": "dev"})
 
+    def test_complete_forwards_an_explicit_teambition_status_id(self):
+        self.bind_tb()
+        self.tb_write_enabled = True
+        view = rt.run(
+            {
+                "action": "task",
+                "operation": "prepare",
+                "session_id": "tb-test",
+                "request_id": "prepare-complete-status",
+                "issue": {
+                    "kind": "enhancement",
+                    "triage": "ready-for-agent",
+                    "stage": "todo",
+                    "acceptance": [{"text": "A", "done": False}],
+                },
+            }
+        )
+        rt.run(
+            {
+                "action": "task",
+                "operation": "claim",
+                "session_id": "tb-test",
+                "request_id": "claim-complete-status",
+                "expected_revision": view["work_item"]["revision"],
+            }
+        )
+        rt.run(
+            {
+                "action": "task",
+                "operation": "complete",
+                "session_id": "tb-test",
+                "request_id": "complete-status",
+                "expected_revision": view["work_item"]["revision"] + 1,
+                "issue": {
+                    "acceptance": [{"text": "A", "done": True}],
+                    "evidence": "sha256:test",
+                    "status_id": "joint",
+                },
+            }
+        )
+        self.assertEqual(
+            self.issue_calls("complete")[-1]["issue"],
+            {
+                "acceptance": [{"text": "A", "done": True}],
+                "evidence": "sha256:test",
+                "status_id": "joint",
+            },
+        )
+        complete_calls = len(self.issue_calls("complete"))
+        with self.assertRaisesRegex(ValueError, "Invalid issue.status_id"):
+            rt.run(
+                {
+                    "action": "task",
+                    "operation": "complete",
+                    "session_id": "tb-test",
+                    "request_id": "complete-status-bad",
+                    "expected_revision": 0,
+                    "issue": {
+                        "acceptance": [{"text": "A", "done": True}],
+                        "evidence": "sha256:test",
+                        "status_id": "joint status",
+                    },
+                }
+            )
+        self.assertEqual(len(self.issue_calls("complete")), complete_calls)
+
     def test_update_rejects_a_malformed_teambition_status_id_before_any_write(self):
         self.bind_tb()
         self.tb_write_enabled = True

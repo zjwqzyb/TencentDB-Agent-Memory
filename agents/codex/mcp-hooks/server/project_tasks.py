@@ -355,6 +355,7 @@ def teambition_body(request, binding, operation, identifier=None):
     for key in (
         "request_id",
         "expected_revision",
+        "reason",
         "title",
         "description",
         "description_parts",
@@ -539,6 +540,18 @@ def teambition_write(request, binding, operation, external_issue, bound_task):
         raise TaskRequestRejected(
             "Teambition %s does not accept title, description, images or body" % operation
         )
+    if "reason" in request and operation != "release":
+        raise TaskRequestRejected("TB_INVALID_REASON: reason is only accepted by release")
+    if "reason" in request and (
+        not isinstance(request["reason"], str)
+        or not request["reason"].strip()
+        or len(request["reason"].strip()) > 500
+    ):
+        raise TaskRequestRejected(
+            "TB_INVALID_REASON: release reason must be 1-500 characters"
+        )
+    if "reason" in request:
+        request["reason"] = request["reason"].strip()
     if operation == "create":
         title = request.get("title")
         if not isinstance(title, str) or not title.strip():
@@ -583,10 +596,17 @@ def teambition_write(request, binding, operation, external_issue, bound_task):
             )
         if not isinstance(issue.get("evidence"), str) or not issue["evidence"].strip():
             raise TaskRequestRejected("complete requires issue.evidence")
-        if set(issue) - {"acceptance", "evidence"}:
+        if set(issue) - {"acceptance", "evidence", "status_id"}:
             raise TaskRequestRejected(
-                "complete accepts only issue.acceptance and issue.evidence"
+                "complete accepts only issue.acceptance, issue.evidence and issue.status_id"
             )
+        if "status_id" in issue and (
+            not isinstance(issue["status_id"], str)
+            or not issue["status_id"].strip()
+            or len(issue["status_id"]) > 200
+            or any(character.isspace() for character in issue["status_id"])
+        ):
+            raise TaskRequestRejected("Invalid issue.status_id")
     if (
         operation == "claim"
         and bound_task is not None
