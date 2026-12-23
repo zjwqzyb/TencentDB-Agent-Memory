@@ -9,6 +9,7 @@ import {
   type TeambitionManagementStatus,
 } from '@/pages/WorkbenchPage/components/teambition-connection-api';
 import { getErrorMessage } from '@/lib/error-message';
+import TeambitionStatusDefaults from './TeambitionStatusDefaults';
 import './teambition-task-source.css';
 
 type PendingAction = 'status' | 'start' | 'confirm' | 'cancel' | null;
@@ -290,6 +291,8 @@ export default function TeambitionTaskSourceSection({ teamId }: { teamId: string
           {callbackRejected && (
             <Alert type="error">{failureMessage(callbackFailure)}</Alert>
           )}
+
+          {status.configured && <TeambitionStatusDefaults teamId={teamId} />}
 
           {candidate && (
             <div className="_memory-task-source-candidate">
