@@ -97,6 +97,49 @@ async (page) => {
     animations: 'disabled',
   });
 
+  await page.getByText('Agent is verifying webhook retries', { exact: true }).click();
+  await page.getByRole('button', { name: '释放我的领取', exact: true }).click();
+  let writeFailure = null;
+  await page.context().route('**/api/v1/teambition/issue', async (route) => {
+    const body = route.request().postDataJSON();
+    if (body.operation !== 'release' || !writeFailure) {
+      await route.fallback();
+      return;
+    }
+    await route.fulfill({
+      status: writeFailure === 'TB_WRITE_INDETERMINATE' ? 409 : 403,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        code: writeFailure === 'TB_WRITE_INDETERMINATE' ? 409 : 403,
+        message: writeFailure,
+        request_id: 'tb64-member-write-web-qa',
+        data: {},
+      }),
+    });
+  });
+  const writeFailures = [
+    ['TB_WRITE_DISABLED', '部署方已停用任务写入，本次操作未同步到 TB。'],
+    ['TB_WRITE_REAUTH_REQUIRED', '本人授权不包含任务写入权限，本次操作未同步到 TB。请重新授权。'],
+    ['TB_WRITE_INDETERMINATE', 'TB 写入结果不明，本次操作不能记为已同步。请先按原请求编号对账，不要换号重发。'],
+  ];
+  for (const [code, expected] of writeFailures) {
+    writeFailure = code;
+    await page.getByRole('button', { name: '确认释放领取', exact: true }).click();
+    await page.getByText(expected, { exact: true }).waitFor();
+    check(await page.getByText('领取已释放，TB 任务完成状态未改变。', { exact: true }).count() === 0, `${code} is not presented as synchronized`);
+    checks.push(`${code} explains the unsynchronized outcome`);
+  }
+  await page.screenshot({
+    path: 'output/playwright/tb64/member-write-indeterminate-desktop.png',
+    animations: 'disabled',
+  });
+  writeFailure = null;
+  await page.getByRole('button', { name: '取消', exact: true }).click();
+  await page.reload();
+  await page.getByLabel('选择本人活动 Agent', { exact: true }).waitFor();
+  await selectAgent(page, 'a');
+  await page.getByText('Teambition accepted delivery', { exact: true }).waitFor();
+
   const contextB = await page.context().browser().newContext({ viewport: { width: 1440, height: 1000 } });
   await installIdentityRoutes(contextB);
   const memberB = await contextB.newPage();
@@ -205,6 +248,7 @@ async (page) => {
     fixture: 'real React UI and local Panel harness with two isolated browser contexts and simulated OAuth/TB upstreams',
     screenshots: [
       'output/playwright/tb64/member-a-connected-desktop.png',
+      'output/playwright/tb64/member-write-indeterminate-desktop.png',
       'output/playwright/tb64/member-disconnect-confirm-desktop.png',
       'output/playwright/tb64/member-disconnect-confirm-mobile.png',
       'output/playwright/tb64/member-a-disconnected-desktop.png',

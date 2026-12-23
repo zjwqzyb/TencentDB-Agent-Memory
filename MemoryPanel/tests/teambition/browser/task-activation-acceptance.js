@@ -447,6 +447,7 @@ async (page) => {
   await confirm.click();
   await page.getByText('已激活 project-a，配置版本 1，请求编号 activation-request-1。', { exact: true }).waitFor();
   check(state.activationAttempts === 3 && state.configurationRevision === 1, 'successful activation persists revision one');
+  await page.getByText('Teambition · project-a', { exact: true }).waitFor();
   check(await page.getByText('Teambition · project-a', { exact: true }).isVisible(), 'next management read shows the active project');
   check(await page.getByText('页面管理', { exact: true }).isVisible(), 'next management read shows page ownership');
   check(await page.getByRole('button', { name: '预览首次激活', exact: true }).count() === 0, 'active page hides first activation');
@@ -455,7 +456,7 @@ async (page) => {
   await page.goto(`${base}/#/`);
   await page.getByRole('button', { name: '连接', exact: true }).waitFor();
   check(await page.getByRole('button', { name: '新建任务', exact: true }).count() === 0, 'next workbench read hides native task creation');
-  check(await page.getByText('未连接', { exact: true }).isVisible(), 'candidate authorization is not reused as member authorization');
+  check(await page.getByText('未授权', { exact: true }).isVisible(), 'candidate authorization is not reused as member authorization');
 
   return {
     checks,
