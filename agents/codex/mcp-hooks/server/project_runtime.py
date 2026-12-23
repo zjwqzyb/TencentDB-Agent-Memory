@@ -230,17 +230,12 @@ def assert_external_binding_source(binding):
 
 
 def assert_external_binding_read_source(binding):
-    """Reject cross-project history before reading it."""
+    """Allow history after disassociation, but reject stale or cross-project reads."""
     if not external_task(binding):
         return
     source = team_task_source(binding["team_id"])
     if not source["configured"]:
-        raise TeambitionRejected(
-            "TB_TASK_SOURCE_CHANGED: this team now uses native tasks. The old "
-            "Teambition binding is history only; reset and select a task from the "
-            "current source, or explicitly defer task selection. Nothing was read "
-            "or written."
-        )
+        return
     project = source["project"]
     external = binding.get("external") if isinstance(binding.get("external"), dict) else {}
     if project is not None and external.get("project_id") != project:
@@ -250,7 +245,7 @@ def assert_external_binding_read_source(binding):
             + ", but this team is now bound to project "
             + project
             + ". The old binding was not read. Reset or select a task from the "
-            + "current source."
+            "current source."
         )
     generation = binding_association_generation(binding)
     current_generation = source["association_generation"]
@@ -1330,7 +1325,29 @@ def parallel(jobs):
 
 
 def context(sid, verified=None):
-    b, t, a, task = verified if verified is not None else resolve(sid)
+    historical = False
+    if verified is not None:
+        b, t, a, task = verified
+    else:
+        try:
+            b, t, a, task = resolve(sid)
+        except TeambitionRejected as exc:
+            if "TB_NOT_CONFIGURED" not in str(exc):
+                raise
+            raw = raw_binding(sid)
+            if not external_task(raw):
+                raise
+            historical = True
+            b = raw
+            t = member(b["team_id"])
+            a = api("meta/agent/get", {"agent_id": b["agent_id"]})
+            task = {
+                "task_id": b["task_id"],
+                "team_id": b["team_id"],
+                "agent_id": b["agent_id"],
+                "source_type": "external",
+                "external": b.get("external", {}),
+            }
     assets = parallel(
         {
             "knowledge": lambda: api(
@@ -1350,6 +1367,7 @@ def context(sid, verified=None):
         "asset_status is metadata lifecycle, not Wiki ingestion status; use documents/pages for available content. Memory counts in agent-fixed are placeholders, not actual layer totals."
     )
     project = team_teambition_project(b["team_id"])
+    historical = historical or (external_task(b) and project is None)
     return {
         "session": state(sid),
         "user_id": C["user_id"],
@@ -1360,6 +1378,20 @@ def context(sid, verified=None):
         "assets": assets,
         "own_memory_block_id": own_block(b),
         "source": "live native Panel APIs",
+        **(
+            {
+                "handoff": {
+                    "required": True,
+                    "task_id": b["task_id"],
+                    "historical_context_available": True,
+                    "selection_required": True,
+                    "write_blocked": True,
+                    "message": "The old Teambition binding is history only. Reset and select a task from the current source, or explicitly defer task selection before writing or saving new memory.",
+                }
+            }
+            if historical
+            else {}
+        ),
         **({"teambition_project_id": project} if project else {}),
     }
 

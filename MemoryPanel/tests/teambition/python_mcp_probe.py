@@ -212,6 +212,27 @@ def main():
     def session(operation, **extra):
         return call("project_session", {"session_id": session_id, "operation": operation, **extra})
 
+    def save_handoff_memory(request_id, content):
+        state_response = session("status")
+        generation = pick(state_response.get("data") or {}, ("session", "generation"))
+        os.environ["TENCENT_MEMORY_PROJECT"] = profile["project_key"]
+        os.environ["TENCENT_MEMORY_CONFIG_DIR"] = connection["config_dir"]
+        os.environ["TENCENT_MEMORY_STATE_DIR"] = state_dir
+        from project_runtime import run as runtime_run
+
+        return {
+            "ok": True,
+            "data": runtime_run(
+                {
+                    "action": "save_v2",
+                    "request_id": request_id,
+                    "session_id": session_id,
+                    "generation": generation,
+                    "messages": [{"role": "user", "content": content}],
+                }
+            ),
+        }
+
     if scenario == "full":
         step(
             "projects",
@@ -376,6 +397,8 @@ def main():
             call("get_project_agent", {"session_id": session_id}),
             task_id=("task", "task_id"),
             title=("task", "title"),
+            handoff=("handoff",),
+            task_source=("task_source",),
         )
         old_update = call(
             "manage_project_task",
@@ -448,6 +471,11 @@ def main():
             task_id=("task", "task_id"),
             task_source=("task_source",),
         )
+        step(
+            "hook_save_v2",
+            save_handoff_memory("handoff-defer-memory", "deferred memory"),
+            target=("target", "task_id"),
+        )
     elif scenario == "handoff-rebind":
         state_response = session("status")
         generation = pick(state_response.get("data") or {}, ("session", "generation"))
@@ -487,6 +515,11 @@ def main():
             task_id=("task", "task_id"),
             task_source=("task_source",),
             teambition_project_id=("teambition_project_id",),
+        )
+        step(
+            "hook_save_v2",
+            save_handoff_memory("handoff-rebind-memory", "rebound memory"),
+            target=("target", "task_id"),
         )
     elif scenario in ("legacy", "legacy-unmapped"):
         if not task_id_argument:

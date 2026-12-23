@@ -268,6 +268,15 @@ describe('Teambition Panel change driven MCP and Hooks handoff', () => {
     }
     expect(step(deferred, 'defer').task_selection_deferred).toBe(true);
     expect(step(deferred, 'context').task_id).toBeNull();
+    const deferredMemory = step(deferred, 'hook_save_v2');
+    expect(deferredMemory.target).toBeNull();
+    const deferredKernelCalls = created.kernelCalls.filter((call) => (
+      call.path === '/v3/conversation/add'
+      && Array.isArray(call.body.messages)
+      && call.body.messages.some((message) => (message as { content?: unknown }).content === 'deferred memory')
+    ));
+    expect(deferredKernelCalls).toHaveLength(1);
+    expect(deferredKernelCalls[0]!.body.task_id).toBeUndefined();
 
     const rebound = await runProbe(connectionFile, 'a', 'handoff-rebind', {
       ...probeEnvironment,
@@ -280,6 +289,17 @@ describe('Teambition Panel change driven MCP and Hooks handoff', () => {
       project_id: TARGET_PROJECT,
       external_id: 'task-target',
     });
+    const reboundTaskId = step(rebound, 'rebind').task_id as string;
+    const reboundMemory = step(rebound, 'hook_save_v2');
+    expect(reboundMemory.target).toBe(reboundTaskId);
+    const reboundKernelCalls = created.kernelCalls.filter((call) => (
+      call.path === '/v3/conversation/add'
+      && Array.isArray(call.body.messages)
+      && call.body.messages.some((message) => (message as { content?: unknown }).content === 'rebound memory')
+    ));
+    expect(reboundKernelCalls).toHaveLength(1);
+    expect(reboundKernelCalls[0]!.body.task_id).toBe(reboundTaskId);
+    expect(reboundKernelCalls[0]!.body.task_id).not.toBe(oldTaskId);
     expect(step(rebound, 'context').teambition_project_id).toBe(TARGET_PROJECT);
 
     const revisionAfterChange = await currentRevision();
@@ -300,8 +320,16 @@ describe('Teambition Panel change driven MCP and Hooks handoff', () => {
       TB_SESSION_ID: OLD_SESSION,
     });
     const disconnectedContext = step(disconnectedGuard, 'old_context');
-    expect(disconnectedContext.ok).toBe(false);
-    expect(sourceChanged(disconnectedContext.error), disconnectedContext.error).toBe(true);
+    expect(disconnectedContext.ok, disconnectedContext.error).toBe(true);
+    expect(disconnectedContext.task_id).toBe(oldTaskId);
+    expect(disconnectedContext.task_source).toBe('native');
+    expect(disconnectedContext.handoff).toMatchObject({
+      required: true,
+      task_id: oldTaskId,
+      historical_context_available: true,
+      selection_required: true,
+      write_blocked: true,
+    });
     const disconnectedUpdate = step(disconnectedGuard, 'old_update');
     expect(disconnectedUpdate.ok).toBe(false);
     expect(sourceChanged(disconnectedUpdate.error)).toBe(true);
