@@ -367,10 +367,13 @@ export interface TeambitionHarness {
    */
   setAvailableStatuses(
     taskId: string,
-    statuses: ReadonlyArray<TbTaskflowStatusFixture | string> | null,
+    statuses: ReadonlyArray<TbTaskflowStatusFixture | string | Record<string, unknown>> | null,
   ): void;
   /** Per-task rich fixtures for the statuses returned by `tfs-available`. */
-  readonly availableTaskStatuses: Map<string, TbTaskflowStatusFixture[]>;
+  readonly availableTaskStatuses: Map<
+    string,
+    Array<TbTaskflowStatusFixture | Record<string, unknown>>
+  >;
   /** OAuth code -> Teambition user. Change it to simulate another TB account. */
   oauthAccount(code: HarnessUser, tbUserId: string): void;
   advance(milliseconds: number): void;
@@ -463,7 +466,10 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
   const comments = new Map<string, TbCommentFixture[]>();
   const activities = new Map<string, TbActivityFixture[]>();
   const dependencies = new Map<string, Set<string>>();
-  const availableTaskStatuses = new Map<string, TbTaskflowStatusFixture[]>();
+  const availableTaskStatuses = new Map<
+    string,
+    Array<TbTaskflowStatusFixture | Record<string, unknown>>
+  >();
   const failNext = new Map<string, 'timeout' | 'lost' | 'error'>();
   const capabilities = {
     commentQuery: true,

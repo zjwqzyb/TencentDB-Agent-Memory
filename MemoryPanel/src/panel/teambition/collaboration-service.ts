@@ -2177,7 +2177,7 @@ export class PanelTeambitionCollaborationService {
   ): Promise<TeambitionIssueView> {
     if (request.operation === 'claim' || request.operation === 'release') {
       const target = this.resolveTarget(access, request, {
-        requireLink: true,
+        requireLink: request.operation === 'claim',
       });
       const detail = await access.readTask(target.record.externalId);
       return this.buildView({

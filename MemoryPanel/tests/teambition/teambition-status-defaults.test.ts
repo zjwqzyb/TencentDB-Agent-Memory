@@ -216,6 +216,22 @@ describe('Teambition writeback status targets', () => {
     expect((await get(h, taskId)).external.tfs_id).toBe('start');
   });
 
+  it('refuses an unspecified target when one available option is unreadable', async () => {
+    const h = await connected();
+    const created = await createTask(h, 'Partially unreadable options');
+    const taskId = created.task_id as string;
+    h.setAvailableStatuses(created.external.external_id, ['dev', {}]);
+    const before = statusWrites(h);
+
+    const result = await updateStage(h, taskId, { stage: 'in_progress' });
+
+    expect(result.response.status).toBe(409);
+    expect(result.body.message).toBe('TB_STATUS_TARGET_UNVERIFIED');
+    expect(result.body.data).toMatchObject({ stage: 'in_progress' });
+    expect(statusWrites(h)).toBe(before);
+    expect((await get(h, taskId)).external.tfs_id).toBe('start');
+  });
+
   it('writes the status a request names explicitly and keeps it to that one write', async () => {
     const h = await connected();
     const created = await createTask(h, 'Explicit');

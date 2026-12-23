@@ -121,8 +121,8 @@ export function resolveStatusTarget(input: {
  * permission. The read-only pilot confirmed a current status plus a list of
  * options but did not record the option field names, so ids are read from
  * the names the write tool (`taskflowstatusId`) and the task read (`tfsId`)
- * use, then `id`. Returns null when nothing recognisable is found; callers
- * must then refuse instead of trusting the mapping alone.
+ * use, then `id`. Returns null when any option cannot be recognised; callers
+ * must then refuse instead of trusting the surviving options.
  */
 export function availableStatusIds(
   payload: Record<string, unknown>,
@@ -137,12 +137,13 @@ export function availableStatusIds(
         ? container.options
         : null;
   if (!rawOptions) return null;
-  const options = rawOptions.flatMap((option) => {
-    if (!isRecord(option)) return [];
+  const options: string[] = [];
+  for (const option of rawOptions) {
+    if (!isRecord(option)) return null;
     const id = option.taskflowstatusId ?? option.tfsId ?? option.id;
-    return typeof id === 'string' && id ? [id] : [];
-  });
-  if (!options.length && rawOptions.length) return null;
+    if (typeof id !== 'string' || !id) return null;
+    options.push(id);
+  }
   const current = container.currentStatus ?? container.tfsId ?? container.taskflowstatusId;
   return { current: typeof current === 'string' ? current : null, options };
 }

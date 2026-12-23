@@ -144,6 +144,45 @@ describe('Teambition claim release', () => {
     expect(released.body.data!.trace.claims[0]!.release).not.toHaveProperty('reason');
   });
 
+  it('replays an unbound administrator release without ending a later claim', async () => {
+    const { harness: created, taskId } = await claimedTask();
+    const released = await created.post('issue', 'b', {
+      operation: 'release',
+      agent_id: 'agent-b',
+      task_id: taskId,
+      expected_revision: 1,
+      request_id: 'unbound-admin-release-replay',
+      reason: REASON,
+    });
+    expect(released.response.status).toBe(200);
+
+    const reclaimed = await created.post('issue', 'a', {
+      operation: 'claim',
+      agent_id: 'agent-a',
+      task_id: taskId,
+      expected_revision: 2,
+      request_id: 'reclaim-before-unbound-release-replay',
+    });
+    expect(reclaimed.response.status).toBe(200);
+    expect(reclaimed.body.data!.work_item!.revision).toBe(3);
+
+    const replay = await created.post('issue', 'b', {
+      operation: 'release',
+      agent_id: 'agent-b',
+      task_id: taskId,
+      expected_revision: 1,
+      request_id: 'unbound-admin-release-replay',
+      reason: REASON,
+    });
+    expect(replay.response.status).toBe(200);
+    expect(replay.body.data!.claim).toMatchObject({ agent_id: 'agent-a', state: 'claimed' });
+    expect(replay.body.data!.work_item).toMatchObject({ revision: 3 });
+    expect(replay.body.data!.trace.claims.map((claim) => claim.state)).toEqual([
+      'released',
+      'claimed',
+    ]);
+  });
+
   it('requires a reason when an administrator ends another agent\'s claim', async () => {
     const { harness: created, taskId } = await claimedTask();
     const refused = await created.post('issue', 'b', {
