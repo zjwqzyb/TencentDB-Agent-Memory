@@ -120,6 +120,125 @@ describe('Teambition shared status mapping', () => {
     ]);
   });
 
+  it('requires one member to hold both team and project management', async () => {
+    const projectManagers: Record<string, string[]> = { 'tb-a': [PROJECT] };
+    const h = createTeambitionHarness({
+      scopes: [],
+      writeEnabled: true,
+      projectManagers,
+    });
+    harnesses.push(h);
+    await activate(h);
+    await h.callback(await h.start('a'));
+    h.setAvailableStatuses('task-tb-a', ['start', 'dev', 'done', 'cancelled']);
+    h.setAvailableStatuses('task-tb-b', ['start', 'dev', 'done', 'cancelled']);
+    const statusMap = {
+      start: 'todo',
+      dev: 'in_progress',
+      done: 'done',
+      cancelled: 'cancelled',
+    };
+
+    const published = await h.post('admin/status-mapping/publish', 'a', {
+      expected_revision: 0,
+      request_id: 'mapping-matrix-published',
+      status_map: statusMap,
+    });
+    expect(published.response.status).toBe(200);
+    expect(published.body.data).toMatchObject({ revision: 1, status_map: statusMap });
+
+    await h.callback(await h.start('b'));
+    h.memberRoles.set('usr-b', 'member');
+    projectManagers['tb-b'] = [PROJECT];
+    const onlyTbManager = await h.post('admin/status-mapping/publish', 'b', {
+      expected_revision: 1,
+      request_id: 'mapping-matrix-only-tb-manager',
+      status_map: statusMap,
+    });
+    expect(onlyTbManager.response.status).toBe(403);
+    expect(onlyTbManager.body.message).toBe('TB_MANAGEMENT_FORBIDDEN');
+
+    h.memberRoles.set('usr-b', 'admin');
+    delete projectManagers['tb-b'];
+    const onlyTeamManager = await h.post('admin/status-mapping/publish', 'b', {
+      expected_revision: 1,
+      request_id: 'mapping-matrix-only-team-manager',
+      status_map: statusMap,
+    });
+    expect(onlyTeamManager.response.status).toBe(403);
+    expect(onlyTeamManager.body.message).toBe('TB_PROJECT_MANAGEMENT_UNVERIFIED');
+
+    h.setTokenScopes(['user:read', 'project:read', 'task:read']);
+    await h.callback(await h.start('b'));
+    const readOnlyMember = await h.post('admin/status-mapping/publish', 'b', {
+      expected_revision: 1,
+      request_id: 'mapping-matrix-read-only',
+      status_map: statusMap,
+    });
+    expect(readOnlyMember.response.status).toBe(403);
+    expect(readOnlyMember.body.message).toBe('TB_PROJECT_MANAGEMENT_UNVERIFIED');
+
+    h.setTokenScopes(['user:read', 'project:read', 'task:read', 'task:write']);
+    await h.callback(await h.start('b'));
+    const taskEditor = await h.post('admin/status-mapping/publish', 'b', {
+      expected_revision: 1,
+      request_id: 'mapping-matrix-task-editor',
+      status_map: statusMap,
+    });
+    expect(taskEditor.response.status).toBe(403);
+    expect(taskEditor.body.message).toBe('TB_PROJECT_MANAGEMENT_UNVERIFIED');
+
+    const after = await h.post('status-mapping', 'a', {});
+    expect(after.body.data).toMatchObject({
+      published: true,
+      revision: 1,
+      status_map: statusMap,
+    });
+    const audit = await h.post('admin/status-mapping/audit', 'a', {});
+    expect(audit.response.status).toBe(200);
+    expect(audit.body.data!.items).toEqual([
+      expect.objectContaining({
+        request_id: 'mapping-matrix-published',
+        result: 'applied',
+        memhub_user_id: 'usr-a',
+        before_revision: 0,
+        after_revision: 1,
+      }),
+      expect.objectContaining({
+        request_id: 'mapping-matrix-only-tb-manager',
+        result: 'failed',
+        memhub_user_id: 'usr-b',
+        error_code: 'TB_MANAGEMENT_FORBIDDEN',
+        before_revision: 1,
+        after_revision: 1,
+      }),
+      expect.objectContaining({
+        request_id: 'mapping-matrix-only-team-manager',
+        result: 'failed',
+        memhub_user_id: 'usr-b',
+        error_code: 'TB_PROJECT_MANAGEMENT_UNVERIFIED',
+        before_revision: 1,
+        after_revision: 1,
+      }),
+      expect.objectContaining({
+        request_id: 'mapping-matrix-read-only',
+        result: 'failed',
+        memhub_user_id: 'usr-b',
+        error_code: 'TB_PROJECT_MANAGEMENT_UNVERIFIED',
+        before_revision: 1,
+        after_revision: 1,
+      }),
+      expect.objectContaining({
+        request_id: 'mapping-matrix-task-editor',
+        result: 'failed',
+        memhub_user_id: 'usr-b',
+        error_code: 'TB_PROJECT_MANAGEMENT_UNVERIFIED',
+        before_revision: 1,
+        after_revision: 1,
+      }),
+    ]);
+  });
+
   it('rejects a request id reused by another team or member', async () => {
     const shared = mkdtempSync(join(tmpdir(), 'tb64-status-mapping-request-'));
     sharedDirectories.push(shared);
