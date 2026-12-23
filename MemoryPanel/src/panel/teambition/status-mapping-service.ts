@@ -165,9 +165,7 @@ export class PanelTeambitionStatusMappingService {
           reason: 'project_management_permission_not_granted',
         });
       }
-      const previousRevision =
-        this.deps.store.get(caller.instanceId, organizationId, projectId)?.revision ?? 0;
-      const record = await this.deps.store.publish({
+      const { record, previousRevision } = await this.deps.store.publish({
         instanceId: caller.instanceId,
         organizationId,
         projectId,

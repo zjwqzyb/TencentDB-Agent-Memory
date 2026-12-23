@@ -187,6 +187,23 @@ describe('Teambition shared status mapping', () => {
       },
     });
 
+    const retry = await first.post('admin/status-mapping/publish', 'a', {
+      expected_revision: 0,
+      request_id: 'mapping-publish-001',
+      status_map: {
+        start: 'todo',
+        dev: 'in_progress',
+        joint: 'in_progress',
+        done: 'done',
+        cancelled: 'cancelled',
+      },
+    });
+    expect(retry.response.status).toBe(200);
+    expect(retry.body.data).toMatchObject({
+      revision: 1,
+      previous_revision: 0,
+    });
+
     const firstView = await first.post('status-mapping', 'a', {});
     const secondView = await second.post('status-mapping', 'b', {});
     expect(firstView.body.data).toMatchObject({ revision: 1 });
