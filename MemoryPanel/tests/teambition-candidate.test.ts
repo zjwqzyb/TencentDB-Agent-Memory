@@ -64,6 +64,7 @@ describe('Teambition candidate project verification', () => {
       can_manage: true,
       management_source: 'deployment',
       default_project_id: PROJECT,
+      project_ids: [PROJECT],
       candidate: null,
     });
     expect((await h.post('status', 'a', {})).body.data).toEqual({

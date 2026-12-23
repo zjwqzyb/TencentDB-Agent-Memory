@@ -86,6 +86,11 @@ describe('Teambition shared status mapping', () => {
       published: false,
       revision: 0,
       status_map: {},
+      draft: false,
+      draft_status_map: null,
+      deployment_status_map: {},
+      differences: [],
+      invalid_defaults: [],
     });
     void TEAM;
   });
