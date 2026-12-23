@@ -43,7 +43,10 @@ import type { MetaEnvelope } from "../../kernel/envelope.js";
 import { MAX_IMPORTED_AGENTS } from "../../domain/chat-memory-governance.js";
 import { newExternalAssetId } from "../../domain/asset-id.js";
 import { fetchAllMetaListItems } from "./knowledge/common.js";
-import { PanelTeambitionError } from "../../teambition/contracts.js";
+import {
+  PanelTeambitionError,
+  type TeambitionTaskSourceSnapshot,
+} from "../../teambition/contracts.js";
 import type { MemorySessionBindingRecord } from "../../teambition/memory-session-binding-store.js";
 
 /**
@@ -2197,19 +2200,13 @@ type MemoryTaskAuthorization =
   | { ok: false; status: number; code: string }
   | { ok: false; envelope: MetaEnvelope };
 
-interface MemoryTaskSourceSnapshot {
-  taskSource: "native" | "teambition";
-  projectId: string | null;
-  allowedProjectIds: string[] | null;
-  associationGeneration?: number;
-  configurationRevision?: number;
-}
+type MemoryTaskSourceSnapshot = TeambitionTaskSourceSnapshot;
 
 function isTeambitionProjectAllowed(
   source: MemoryTaskSourceSnapshot,
   projectId: string,
 ): boolean {
-  return source.allowedProjectIds?.includes(projectId) ?? true;
+  return source.allowedProjectIds.includes(projectId);
 }
 
 async function readCurrentMemoryTaskSource(
@@ -2218,74 +2215,13 @@ async function readCurrentMemoryTaskSource(
   teamId: string,
 ): Promise<MemoryTaskSourceSnapshot> {
   if (!deps.teambition) {
-    return { taskSource: "native", projectId: null, allowedProjectIds: null };
+    return { taskSource: "native", projectId: null, allowedProjectIds: [] };
   }
-  const status = await deps.teambition.status({
+  return deps.teambition.currentTaskSource({
     instanceId: ctx.instanceId,
     userKey: ctx.userKey ?? "",
     teamId,
   });
-  const rawProjectId = status.default_project_id;
-  const projectId = typeof rawProjectId === "string" && rawProjectId ? rawProjectId : null;
-  if (rawProjectId !== undefined && projectId === null) {
-    throw new PanelTeambitionError("TB_TASK_SOURCE_INVALID", 500);
-  }
-  if (!status.configured && status.default_project_id !== undefined) {
-    throw new PanelTeambitionError("TB_TASK_SOURCE_INVALID", 500);
-  }
-  let allowedProjectIds: string[] | null;
-  if (status.allowed_project_ids === undefined) {
-    allowedProjectIds = projectId ? [projectId] : null;
-  } else {
-    if (
-      !Array.isArray(status.allowed_project_ids) ||
-      status.allowed_project_ids.length === 0 ||
-      status.allowed_project_ids.some((id) => typeof id !== "string" || !id) ||
-      new Set(status.allowed_project_ids).size !== status.allowed_project_ids.length
-    ) {
-      throw new PanelTeambitionError("TB_TASK_SOURCE_INVALID", 500);
-    }
-    allowedProjectIds = [...status.allowed_project_ids];
-  }
-  if (
-    !status.configured &&
-    (status.allowed_project_ids !== undefined || allowedProjectIds !== null)
-  ) {
-    throw new PanelTeambitionError("TB_TASK_SOURCE_INVALID", 500);
-  }
-  if (
-    status.configured &&
-    projectId &&
-    allowedProjectIds &&
-    !allowedProjectIds.includes(projectId)
-  ) {
-    throw new PanelTeambitionError("TB_TASK_SOURCE_INVALID", 500);
-  }
-  const hasValidGeneration =
-    status.association_generation === undefined ||
-    (Number.isInteger(status.association_generation) && status.association_generation >= 1);
-  const hasValidRevision =
-    status.configuration_revision === undefined ||
-    (Number.isInteger(status.configuration_revision) && status.configuration_revision >= 1);
-  if (!hasValidGeneration || !hasValidRevision) {
-    throw new PanelTeambitionError("TB_TASK_SOURCE_INVALID", 500);
-  }
-  if (status.configured) {
-    return {
-      taskSource: "teambition",
-      projectId,
-      allowedProjectIds,
-      associationGeneration: status.association_generation,
-      configurationRevision: status.configuration_revision,
-    };
-  }
-  return {
-    taskSource: "native",
-    projectId: null,
-    allowedProjectIds: null,
-    associationGeneration: status.association_generation,
-    configurationRevision: status.configuration_revision,
-  };
 }
 
 async function authorizeMemoryImportTask(
