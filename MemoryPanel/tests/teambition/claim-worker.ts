@@ -32,6 +32,7 @@ interface CompleteMessage {
   requestId: string;
   expectedRevision: number;
   pauseBeforeWrite?: boolean;
+  pauseBeforeReconcile?: boolean;
 }
 
 interface ReleaseMessage {
@@ -202,6 +203,14 @@ async function handle(message: WorkerMessage): Promise<void> {
     return;
   }
   if (message.type === 'complete') {
+    if (message.pauseBeforeReconcile) {
+      harness.beforeTool.set('teambition.task.activity', () => {
+        process.send?.({ type: 'paused' });
+        return new Promise<void>((resolve) => {
+          resumeRead = resolve;
+        });
+      });
+    }
     if (message.pauseBeforeWrite) {
       harness.beforeTool.set('teambition.task.comment', () => {
         process.send?.({ type: 'paused' });

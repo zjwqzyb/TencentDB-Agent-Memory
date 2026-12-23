@@ -1,5 +1,5 @@
 import { fork, type ChildProcess } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -234,6 +234,138 @@ describe('cross-process Teambition claims', () => {
     expect(view.work_item).toMatchObject({ stage: 'done' });
     expect(view.acceptance).not.toBeNull();
     expect(view.external).toMatchObject({ is_done: true });
+  }, 30_000);
+
+  it('keeps recovery of a pending completion serialized with release from another process', async () => {
+    const sharedStoreDirectory = mkdtempSync(join(tmpdir(), 'tb64-recovery-release-'));
+    directories.push(sharedStoreDirectory);
+    const claimant = await startWorker({
+      teamId: 'team-a',
+      agentId: 'agent-a',
+      user: 'a',
+      sharedStoreDirectory,
+    });
+    const releaser = await startWorker({
+      teamId: 'team-a',
+      agentId: 'agent-b',
+      user: 'b',
+      sharedStoreDirectory,
+      prepare: false,
+    });
+
+    const bound = nextMessage<WorkerResponse & { type: 'bind-result' }>(
+      releaser.child,
+      'bind-result',
+    );
+    releaser.child.send({ type: 'bind', externalId: 'task-cross-team-process' });
+    expect((await bound).status).toBe(200);
+
+    const claimed = nextMessage<WorkerResponse & { type: 'claim-result' }>(
+      claimant.child,
+      'claim-result',
+    );
+    claimant.child.send({ type: 'claim', requestId: 'claim-before-recovery-release-race' });
+    expect((await claimed).status).toBe(200);
+
+    const completed = nextMessage<WorkerResponse & { type: 'complete-result' }>(
+      claimant.child,
+      'complete-result',
+    );
+    claimant.child.send({
+      type: 'complete',
+      requestId: 'complete-before-recovery-release-race',
+      expectedRevision: 1,
+    });
+    const originalCompletion = await completed;
+    expect(originalCompletion.status).toBe(200);
+
+    const storePath = join(sharedStoreDirectory, 'collaboration.json');
+    const stored = JSON.parse(readFileSync(storePath, 'utf8')) as {
+      acceptances: Array<{ taskId: string; requestId: string }>;
+      claims: Array<{
+        taskId: string;
+        agentId: string;
+        state: string;
+        assigneeAgentId?: string;
+        acceptance?: Array<{ text: string; done: boolean }>;
+        revision?: number;
+      }>;
+      workItems: Array<{
+        taskId: string;
+        stage: string;
+        assigneeAgentId: string | null;
+        acceptance: Array<{ text: string; done: boolean }>;
+        revision: number;
+      }>;
+      operations: Array<{
+        requestId: string;
+        state: string;
+        reconciliation?: unknown;
+        resultRef?: unknown;
+      }>;
+    };
+    const requestId = 'complete-before-recovery-release-race';
+    const receipt = stored.operations.find((item) => item.requestId === requestId)!;
+    receipt.state = 'pending';
+    delete receipt.reconciliation;
+    delete receipt.resultRef;
+    stored.acceptances = stored.acceptances.filter(
+      (item) => item.requestId !== requestId,
+    );
+    const claim = stored.claims.find((item) => item.agentId === 'agent-a')!;
+    claim.state = 'claimed';
+    const workItem = stored.workItems.find((item) => item.taskId === claim.taskId)!;
+    workItem.stage = 'todo';
+    workItem.acceptance = workItem.acceptance.map((item) => ({ ...item, done: false }));
+    workItem.revision = 1;
+    writeFileSync(storePath, JSON.stringify(stored));
+
+    const restarted = nextMessage(claimant.child, 'restarted');
+    claimant.child.send({ type: 'restart' });
+    await restarted;
+
+    const paused = nextMessage(claimant.child, 'paused');
+    const retry = nextMessage<WorkerResponse & { type: 'complete-result' }>(
+      claimant.child,
+      'complete-result',
+    );
+    claimant.child.send({
+      type: 'complete',
+      requestId,
+      expectedRevision: 1,
+      pauseBeforeReconcile: true,
+    });
+    await paused;
+
+    const released = nextMessage<WorkerResponse & { type: 'release-result' }>(
+      releaser.child,
+      'release-result',
+    );
+    releaser.child.send({
+      type: 'release',
+      requestId: 'release-during-recovery-race',
+      expectedRevision: 1,
+      reason: 'testing recovery and release ordering',
+    });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    claimant.child.send({ type: 'resume' });
+    const retryResult = await retry;
+    const releaseResult = await released;
+    expect(retryResult.status).toBe(200);
+    expect(retryResult.body!.data!.acceptance!.writeback.state).toBe('applied');
+    expect(retryResult.body!.data!.work_item).toMatchObject({ stage: 'done' });
+    expect(releaseResult.status).toBe(409);
+    expect(releaseResult.body!.message).toBe('TB_NOT_CLAIMED');
+
+    const observed = nextMessage<WorkerResponse & { type: 'get-result' }>(
+      claimant.child,
+      'get-result',
+    );
+    claimant.child.send({ type: 'get' });
+    const view = (await observed).body!.data!;
+    expect(view.work_item).toMatchObject({ stage: 'done' });
+    expect(view.acceptance).not.toBeNull();
   }, 30_000);
 
   it('keeps a claim when another process commits an ordinary write from its old snapshot', async () => {

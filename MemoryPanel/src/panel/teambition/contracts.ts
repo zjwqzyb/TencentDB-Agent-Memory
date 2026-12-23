@@ -833,7 +833,7 @@ export interface TeambitionOperationReceipt {
     | 'unsupported'
     | 'verified'
     | 'partial';
-  /** Create reconciliation marker, also embedded in the remote note. */
+  /** Reconciliation marker embedded in remote content. */
   marker?: string;
   /** Hashes and target identifiers only; never field content. */
   intent?: {

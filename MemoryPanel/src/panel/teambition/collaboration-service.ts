@@ -1574,6 +1574,10 @@ export class PanelTeambitionCollaborationService {
     }
     const marker = this.markerFor(receipt);
     receipt.marker = marker;
+    // Persist the deterministic marker before the first remote summary write.
+    // A crash after Teambition accepted the comment can then always reconcile
+    // the same request, even if the later local acceptance save never ran.
+    await this.store.saveOperation(receipt);
     const completedItems = workItem.acceptance.map((item) => ({ ...item, done: true }));
     if (request.issue?.status_id !== undefined) {
       // An invalid explicit completion target is refused before the summary is
@@ -2443,160 +2447,195 @@ export class PanelTeambitionCollaborationService {
       });
     }
     if (request.operation === 'comment' || request.operation === 'complete') {
-      const marker = receipt.marker;
-      if (!marker) throw new PanelTeambitionError('TB_WRITE_INDETERMINATE', 409);
+      const marker = receipt.marker ?? this.markerFor(receipt);
+      receipt.marker = marker;
       const taskId = receipt.taskId ?? request.taskId;
       if (!taskId) throw new PanelTeambitionError('TB_WRITE_INDETERMINATE', 409);
       const record = access.binding(taskId);
       if (!record) throw new PanelTeambitionError('TB_BINDING_NOT_FOUND', 404);
       this.linkFor(record, access, request.agentId, true);
-      const write = this.writeFactory(access.callReadTool);
-      let comments;
-      try {
-        comments = await write.readComments(record.externalId);
-      } catch (error) {
-        if (
-          error instanceof PanelTeambitionError &&
-          error.code === 'TB_RECONCILIATION_UNSUPPORTED'
-        ) {
-          throw new PanelTeambitionError('TB_RECONCILIATION_UNSUPPORTED', 409, 'request_failed', {
-            reconciliation: 'unsupported',
-          });
+      const reconcileConfirmedComment = async (): Promise<TeambitionIssueView> => {
+        if (request.operation === 'complete') {
+          const lockedReceipt = this.store.getOperation(receipt.key);
+          if (
+            !lockedReceipt ||
+            lockedReceipt.requestId !== receipt.requestId ||
+            lockedReceipt.digest !== receipt.digest ||
+            lockedReceipt.userId !== receipt.userId ||
+            lockedReceipt.agentId !== receipt.agentId ||
+            lockedReceipt.teamId !== receipt.teamId
+          ) {
+            throw new PanelTeambitionError('TB_REQUEST_SCOPE_MISMATCH', 403);
+          }
+          if (lockedReceipt.state === 'applied') {
+            return this.replay(access, request, lockedReceipt);
+          }
+          if (lockedReceipt.state === 'failed') {
+            throw new PanelTeambitionError(lockedReceipt.errorCode ?? 'TB_WRITE_FAILED', 409);
+          }
+          receipt = lockedReceipt;
         }
-        throw new PanelTeambitionError('TB_WRITE_INDETERMINATE', 409, 'request_failed', {
-          reconciliation: 'not_found',
-        });
-      }
-      const found = comments.find((comment) => comment.content.includes(marker));
-      if (!found) {
-        throw new PanelTeambitionError('TB_WRITE_INDETERMINATE', 409, 'request_failed', {
-          reconciliation: 'not_found',
-        });
-      }
-      if (request.operation === 'comment' && receipt.intent?.attachments?.length) {
-        // The comment exists; its files must confirm every image before the
-        // retry can be reported as applied.
-        await this.settleAttachmentRecords(
-          record,
-          receipt,
-          await this.commentWithFiles(write, found),
-          this.store.getAttachments(record.taskId),
-        );
-        this.assertAttachmentsSettled(
-          record.taskId,
-          receipt,
-          this.store.getAttachments(record.taskId),
-        );
-      }
-      const link =
-        this.linkFor(record, access, request.agentId, true);
-      // The comment is confirmed from the live feed. The local acceptance
-      // record is saved once, after the completion time was read under the
-      // same grant; a retry that fails before that only reconciles again.
-      const detail = await access.readTask(record.externalId);
-      access.assertGrantUnchanged();
-      let accomplishment: TeambitionAccomplishObservation | undefined;
-      if (request.operation === 'complete') {
-        const acceptances = this.store.getAcceptances(record.taskId);
-        let index = acceptances.findIndex((item) => item.requestId === request.requestId);
-        // A transition this request sent is only read back here, never sent
-        // again. The target on the receipt is what it aimed at; until a read
-        // proves it, the receipt stays indeterminate for another look.
-        const statusId = receipt.intent?.statusId;
-        if (index < 0) {
-          const restored = this.restoreCompletionRecord(
-            access,
-            record,
-            request,
-            receipt,
-            found,
-            detail,
-            statusId,
-          );
-          acceptances.push(restored.acceptance);
-          await this.store.saveCompletion(
-            record.taskId,
-            acceptances,
-            restored.claims,
-            restored.workItem,
-          );
-          index = acceptances.length - 1;
-        }
-        if (statusId !== undefined && !this.completionConfirmed(detail, statusId, access)) {
-          if (index >= 0) {
-            acceptances[index] = {
-              ...acceptances[index]!,
-              transition: {
-                state: 'indeterminate' as const,
-                at: new Date(this.now()).toISOString(),
-                status_id: statusId,
-                detail: 'status_unconfirmed_on_retry',
-              },
-            };
-            this.store.saveAcceptances(record.taskId, acceptances);
+        const write = this.writeFactory(access.callReadTool);
+        let comments;
+        try {
+          comments = await write.readComments(record.externalId);
+        } catch (error) {
+          if (
+            error instanceof PanelTeambitionError &&
+            error.code === 'TB_RECONCILIATION_UNSUPPORTED'
+          ) {
+            throw new PanelTeambitionError('TB_RECONCILIATION_UNSUPPORTED', 409, 'request_failed', {
+              reconciliation: 'unsupported',
+            });
           }
           throw new PanelTeambitionError('TB_WRITE_INDETERMINATE', 409, 'request_failed', {
             reconciliation: 'not_found',
-            pending: ['status'],
           });
         }
-        if (index >= 0) {
-          const confirmed = {
-            ...acceptances[index]!,
-            writeback: {
-              state: 'applied' as const,
-              at: new Date(this.now()).toISOString(),
-              commentId: found.id,
-            },
-          };
-          const now = new Date(this.now()).toISOString();
-          accomplishment = this.observeAccomplishTime(
-            detail,
-            now,
-            this.startedAtFor(confirmed, this.store.getClaims(record.taskId)),
+        const found = comments.find((comment) => comment.content.includes(marker));
+        if (!found) {
+          throw new PanelTeambitionError('TB_WRITE_INDETERMINATE', 409, 'request_failed', {
+            reconciliation: 'not_found',
+          });
+        }
+        if (request.operation === 'comment' && receipt.intent?.attachments?.length) {
+          // The comment exists; its files must confirm every image before the
+          // retry can be reported as applied.
+          await this.settleAttachmentRecords(
+            record,
+            receipt,
+            await this.commentWithFiles(write, found),
+            this.store.getAttachments(record.taskId),
           );
-          acceptances[index] = {
-            ...confirmed,
-            // The comment is confirmed; its time lines are judged on their own.
-            summaryTimes: this.summaryTimesState(confirmed, confirmed.writeback, found),
-            accomplishTime: accomplishment,
-            ...(statusId === undefined
-              ? {}
-              : {
-                  transition: {
-                    state: 'applied' as const,
-                    at: now,
-                    status_id: statusId,
-                    detail: 'reconciled' as const,
-                  },
-                }),
-          };
-          await this.store.saveAcceptances(record.taskId, acceptances);
+          this.assertAttachmentsSettled(
+            record.taskId,
+            receipt,
+            this.store.getAttachments(record.taskId),
+          );
+        }
+        const link =
+          this.linkFor(record, access, request.agentId, true);
+        // The comment is confirmed from the live feed. The local acceptance
+        // record is saved once, after the completion time was read under the
+        // same grant; a retry that fails before that only reconciles again.
+        const detail = await access.readTask(record.externalId);
+        access.assertGrantUnchanged();
+        let accomplishment: TeambitionAccomplishObservation | undefined;
+        if (request.operation === 'complete') {
+          const acceptances = this.store.getAcceptances(record.taskId);
+          let index = acceptances.findIndex((item) => item.requestId === request.requestId);
+          // A transition this request sent is only read back here, never sent
+          // again. The target on the receipt is what it aimed at; until a read
+          // proves it, the receipt stays indeterminate for another look.
+          const statusId = receipt.intent?.statusId;
+          if (index < 0) {
+            const restored = this.restoreCompletionRecord(
+              access,
+              record,
+              request,
+              receipt,
+              found,
+              detail,
+              statusId,
+            );
+            acceptances.push(restored.acceptance);
+            await this.store.saveCompletion(
+              record.taskId,
+              acceptances,
+              restored.claims,
+              restored.workItem,
+            );
+            index = acceptances.length - 1;
+          }
+          if (statusId !== undefined && !this.completionConfirmed(detail, statusId, access)) {
+            if (index >= 0) {
+              acceptances[index] = {
+                ...acceptances[index]!,
+                transition: {
+                  state: 'indeterminate' as const,
+                  at: new Date(this.now()).toISOString(),
+                  status_id: statusId,
+                  detail: 'status_unconfirmed_on_retry',
+                },
+              };
+              this.store.saveAcceptances(record.taskId, acceptances);
+            }
+            throw new PanelTeambitionError('TB_WRITE_INDETERMINATE', 409, 'request_failed', {
+              reconciliation: 'not_found',
+              pending: ['status'],
+            });
+          }
+          if (index >= 0) {
+            const confirmed = {
+              ...acceptances[index]!,
+              writeback: {
+                state: 'applied' as const,
+                at: new Date(this.now()).toISOString(),
+                commentId: found.id,
+              },
+            };
+            const now = new Date(this.now()).toISOString();
+            accomplishment = this.observeAccomplishTime(
+              detail,
+              now,
+              this.startedAtFor(confirmed, this.store.getClaims(record.taskId)),
+            );
+            acceptances[index] = {
+              ...confirmed,
+              // The comment is confirmed; its time lines are judged on their own.
+              summaryTimes: this.summaryTimesState(confirmed, confirmed.writeback, found),
+              accomplishTime: accomplishment,
+              ...(statusId === undefined
+                ? {}
+                : {
+                    transition: {
+                      state: 'applied' as const,
+                      at: now,
+                      status_id: statusId,
+                      detail: 'reconciled' as const,
+                    },
+                  }),
+            };
+            await this.store.saveAcceptances(record.taskId, acceptances);
+          }
+        }
+        await this.store.saveOperation({
+          ...receipt,
+          state: 'applied',
+          taskId: record.taskId,
+          reconciliation: 'verified',
+          resultRef: { taskId: record.taskId, commentId: found.id },
+          updatedAt: new Date(this.now()).toISOString(),
+        });
+        return this.buildView({
+          access,
+          caller: access.caller,
+          record,
+          link,
+          detail,
+          agentId: request.agentId,
+          userId: access.memhubUserId,
+          includeChildren: true,
+          readinessMode: 'full',
+          acceptance: this.store
+            .getAcceptances(record.taskId)
+            .find((item) => item.requestId === request.requestId),
+          accomplishObservation: accomplishment,
+        });
+      };
+      if (request.operation === 'complete') {
+        try {
+          return await this.store.withClaimLock(this.claimScopeKey(record), () =>
+            reconcileConfirmedComment(),
+          );
+        } catch (error) {
+          if (error instanceof TeambitionClaimLockError) {
+            throw new PanelTeambitionError('TB_CLAIM_LOCK_BUSY', 503);
+          }
+          throw error;
         }
       }
-      await this.store.saveOperation({
-        ...receipt,
-        state: 'applied',
-        taskId: record.taskId,
-        reconciliation: 'verified',
-        resultRef: { taskId: record.taskId, commentId: found.id },
-        updatedAt: new Date(this.now()).toISOString(),
-      });
-      return this.buildView({
-        access,
-        caller: access.caller,
-        record,
-        link,
-        detail,
-        agentId: request.agentId,
-        userId: access.memhubUserId,
-        includeChildren: true,
-        readinessMode: 'full',
-        acceptance: this.store
-          .getAcceptances(record.taskId)
-          .find((item) => item.requestId === request.requestId),
-        accomplishObservation: accomplishment,
-      });
+      return reconcileConfirmedComment();
     }
     // Local-only writes and dependency writes are confirmed from the state they
     // were supposed to produce, so a retry never repeats them.

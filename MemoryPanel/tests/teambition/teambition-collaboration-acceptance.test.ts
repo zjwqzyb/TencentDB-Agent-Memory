@@ -286,12 +286,14 @@ describe('Teambition acceptance failure, close and write-back timeout', () => {
       operations: Array<{
         requestId: string;
         state: string;
+        marker?: string;
         reconciliation?: unknown;
         resultRef?: unknown;
       }>;
     };
     const receipt = stored.operations.find((item) => item.requestId === requestId)!;
     receipt.state = 'pending';
+    delete receipt.marker;
     delete receipt.reconciliation;
     delete receipt.resultRef;
     stored.acceptances = stored.acceptances.filter(
