@@ -1228,6 +1228,8 @@ def session(r):
         trail = ["initialized"]
     else:
         raise ValueError("Unsupported session operation")
+    if ns["state"] == "initialized" and ns.get("task_id"):
+        record_memory_session_binding(sid, ns)
     stored = None
     if ns["state"] == "initialized":
         stored = {k: ns[k] for k in ["team_id", "agent_id", "task_id"]}
@@ -1273,6 +1275,23 @@ def session(r):
     if ns["state"] == "initialized":
         return context(sid, verified=(stored, *checked))
     return {"session": state(sid)}
+
+
+def record_memory_session_binding(session_id, binding):
+    """Persist the server-side source identity immediately after task selection."""
+    result = api(
+        "chat-memory/session/bind",
+        {
+            "team_id": binding["team_id"],
+            "agent_id": binding["agent_id"],
+            "session_id": session_id,
+            "task_id": binding["task_id"],
+        },
+    )
+    if not isinstance(result, dict) or result.get("bound") is not True:
+        raise RuntimeError(
+            "Panel did not confirm the session task binding; nothing was saved locally"
+        )
 
 
 def parallel(jobs):
@@ -1495,11 +1514,12 @@ def save(r):
     if r.get("_child_id"):
         native_sid += "-sub-" + ident(r["_child_id"])
     data = {**ids(b), "session_id": native_sid, "messages": msgs}
+    memory_data = {**data, "binding_session_id": sid}
 
     def capture():
         x = api(
             "chat-memory/import",
-            {k: v for k, v in data.items() if k != "user_id"},
+            {k: v for k, v in memory_data.items() if k != "user_id"},
         )
         if x.get("accepted_count") != len(msgs):
             raise RuntimeError("Unexpected accepted count")
