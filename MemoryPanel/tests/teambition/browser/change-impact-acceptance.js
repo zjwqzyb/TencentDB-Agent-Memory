@@ -18,7 +18,7 @@ async (page) => {
     created_at: '2026-12-22T00:00:00.000Z',
     updated_at: '2026-12-22T00:00:00.000Z',
   };
-  const teams = ['a', 'b'].map((suffix) => ({
+  const teams = ['a', 'b', 'c'].map((suffix) => ({
     team_id: `team-t09-${suffix}`,
     name: `T09 isolated team ${suffix.toUpperCase()}`,
     description: 'Isolated change-impact browser acceptance',
@@ -31,7 +31,10 @@ async (page) => {
   const taskId = `task-tb-${'1'.repeat(32)}`;
   const historicalTaskId = `task-tb-${'2'.repeat(32)}`;
   const confirmationId = 'a'.repeat(64);
-  const state = { preview: 'unknown', confirm: 'success', disconnect: 'success', disconnected: {} };
+  const state = {
+    preview: 'unknown', confirm: 'success', disconnect: 'success', disconnected: {},
+    changedProjects: {}, organizations: {}, revisions: {}, candidates: {}, applyUnknownTeam: null, mappingReads: [],
+  };
   const pendingOperation = {
     request_id: 'req-original-comment-unknown',
     operation: 'comment',
@@ -154,7 +157,12 @@ async (page) => {
       data: status === 200 ? data : (data.data ?? null),
     }),
   });
-  const projectForTeam = (teamId) => teamId === 'team-t09-b' ? 'project-t09-b' : 'project-t09-a';
+  const projectForTeam = (teamId) => state.changedProjects[teamId] ?? (teamId === 'team-t09-b' ? 'project-t09-b' : `project-t09-${teamId.at(-1)}`);
+  const organizationForTeam = (teamId) => state.organizations[teamId] ?? 'org-t09';
+  const targetProjects = {
+    'project-t10-c-next': { id: 'project-t10-c-next', organization_id: 'org-t09', name: 'T10 Verified C Target', unique_id_prefix: 'TC' },
+    'project-t10-b-cross-organization-target-with-a-long-id': { id: 'project-t10-b-cross-organization-target-with-a-long-id', organization_id: 'org-t10-cross', name: 'T10 Verified Cross Organization Target', unique_id_prefix: 'TX' },
+  };
   const contrastRatio = (foreground, background) => {
     const channels = (color) => color.match(/[\d.]+/g).slice(0, 3).map(Number);
     const luminance = (color) => {
@@ -176,7 +184,9 @@ async (page) => {
       userKey: 'isolated-not-a-real-credential',
       user,
     }));
-    localStorage.setItem('tdai-memory.activeTeam.v1', teams[0].team_id);
+    if (!localStorage.getItem('tdai-memory.activeTeam.v1')) {
+      localStorage.setItem('tdai-memory.activeTeam.v1', teams[0].team_id);
+    }
     localStorage.setItem(`tdai-panel.onboarded.${user.user_id}`, '1');
   }, { user, teams });
   await page.context().route('**/api/v1/**', async (route) => {
@@ -195,7 +205,7 @@ async (page) => {
       return;
     }
     if (path.endsWith('/meta/auth/verify')) return fulfill(route, { valid: true, user });
-    if (path.endsWith('/meta/team/list')) return fulfill(route, { items: teams, total: 2 });
+    if (path.endsWith('/meta/team/list')) return fulfill(route, { items: teams, total: teams.length });
     if (path.endsWith('/meta/team-member/list')) {
       return fulfill(route, {
         items: [{
@@ -233,13 +243,25 @@ async (page) => {
         can_manage: true,
         management_source: 'page',
         default_project_id: projectId,
-        configuration_revision: 3,
-        candidate: null,
-        project: { id: projectId, organization_id: 'org-t09', name: 'Current project', unique_id_prefix: 'T09' },
+        configuration_revision: state.revisions[body.team_id] ?? 3,
+        candidate: state.candidates[body.team_id] ?? null,
+        project: { id: projectId, organization_id: organizationForTeam(body.team_id), name: 'Current project', unique_id_prefix: 'T09' },
       });
     }
     if (path.endsWith('/teambition/status-defaults')) {
       return fulfill(route, { configured: false, can_manage: true, project_id: null, stages: [] });
+    }
+    if (path.endsWith('/teambition/status-mapping')) {
+      state.mappingReads.push({ teamId: body.team_id, projectId: projectForTeam(body.team_id) });
+      return fulfill(route, {
+        configured: true,
+        can_manage: true,
+        management_source: 'page',
+        project_id: projectForTeam(body.team_id),
+        published: false,
+        revision: 0,
+        status_map: {},
+      });
     }
     if (path.endsWith('/teambition/admin/change/preview')) {
       requests.push({ path, body });
@@ -313,7 +335,74 @@ async (page) => {
         audit: { request_id: requestId, result: 'applied' },
       });
     }
+    if (path.endsWith('/teambition/admin/change/target')) {
+      requests.push({ path, body });
+      const target = targetProjects[body.target_project_id];
+      return fulfill(route, {
+        current_project: { id: projectForTeam(body.team_id), organization_id: organizationForTeam(body.team_id) },
+        target_project: target,
+        authorization_mode: body.candidate_id ? 'candidate' : 'reused_personal_grant',
+        target_verified_at: '2026-12-23T06:10:00.000Z',
+        task_source_unchanged: true,
+      });
+    }
+    if (path.endsWith('/teambition/admin/change/apply')) {
+      const requestId = request.headers()['x-request-id'];
+      requests.push({ path, body, requestId });
+      if (state.applyUnknownTeam === body.team_id) {
+        await route.abort('failed');
+        return;
+      }
+      const target = targetProjects[body.target_project_id];
+      state.changedProjects[body.team_id] = target.id;
+      state.organizations[body.team_id] = target.organization_id;
+      state.revisions[body.team_id] = body.expected_revision + 1;
+      return fulfill(route, {
+        configuration_revision: body.expected_revision + 1,
+        previous_revision: body.expected_revision,
+        management_source: 'page',
+        project: target,
+        default_project_id: target.id,
+        allowed_project_ids: [target.id],
+        task_source: 'teambition',
+        authorization_mode: body.candidate_id ? 'candidate' : 'reused_personal_grant',
+        association_generation: 6,
+        invalidated_association_generation: 5,
+        session_handoff: {
+          required: true,
+          selection_required: true,
+          historical_context_available: true,
+          write_binding_policy: 'current_generation_only',
+        },
+        audit: { request_id: requestId, result: 'applied' },
+      });
+    }
+    if (path.endsWith('/teambition/admin/candidates')) {
+      requests.push({ path, body });
+      const target = targetProjects[body.project];
+      state.candidates[body.team_id] = {
+        candidate_id: 'candidate-t10-cross', version: 2, status: 'validated',
+        project: target, requested_organization_id: body.organization_id,
+        created_at: '2026-12-23T06:00:00.000Z', expires_at: '2026-12-23T07:00:00.000Z',
+        validated_at: '2026-12-23T06:05:00.000Z', failure: null,
+      };
+      return fulfill(route, {
+        candidate_id: 'candidate-t10-cross', version: 2, status: 'authorization_pending',
+        authorization_url: 'https://account.teambition.com/oauth2/mcp/authorize?state=isolated-t10',
+        expires_at: '2026-12-23T07:00:00.000Z',
+      });
+    }
+    if (path.endsWith('/teambition/admin/candidates/confirm')) {
+      requests.push({ path, body });
+      const candidate = state.candidates[body.team_id];
+      candidate.status = 'confirmed';
+      return fulfill(route, candidate);
+    }
     return fulfill(route, { message: 'UNEXPECTED_ISOLATED_REQUEST', data: { path, body } }, 404);
+  });
+
+  await page.context().route('https://account.teambition.com/oauth2/mcp/authorize*', async (route) => {
+    await route.fulfill({ status: 200, contentType: 'text/html', body: '<html><body>Isolated OAuth endpoint</body></html>' });
   });
 
   await page.goto(`${base}/#/team/task-source`);
@@ -336,6 +425,8 @@ async (page) => {
   const operationNames = await modal.locator('.tb-change-impact-record-heading strong').allTextContents();
   check(operationNames.includes('发表评论') && operationNames.includes('修改任务') && operationNames.includes('Agent 验收'), 'operations use established Chinese business labels');
   check(!operationNames.some((name) => ['comment', 'update', 'complete'].includes(name)), 'raw English operation names are not shown in the mixed result list');
+  check(await modal.getByText('核对结果: 已核实', { exact: true }).count() === 1, 'verified reconciliation results use Chinese labels');
+  check(await modal.getByText('核对结果: verified', { exact: true }).count() === 0, 'raw verified state is not exposed');
   const localizedPreviewTime = await page.evaluate(() => new Date('2026-12-22T05:45:00.000Z').toLocaleString('zh-CN'));
   check((await modal.textContent()).includes(localizedPreviewTime), 'preview time uses the existing locale convention');
   const confirmButton = modal.getByRole('button', { name: '确认未知写入，不变更来源', exact: true });
@@ -456,7 +547,7 @@ async (page) => {
   check(await modal.getByText('Teambition · project-t09-b', { exact: true }).isVisible(), 'disconnect final confirmation names the original source');
   const disconnectButton = modal.getByRole('button', { name: '确认解除并恢复原生', exact: true });
   check(await disconnectButton.isDisabled(), 'disconnect requires a separate final acknowledgement');
-  await modal.getByRole('checkbox', { name: /这不是个人断开/ }).check();
+  await modal.getByRole('checkbox', { name: /其他团队不受影响/ }).check();
   const disconnectRequest = page.waitForRequest((request) => request.url().endsWith('/teambition/admin/change/disconnect'));
   await disconnectButton.click();
   await disconnectRequest;
@@ -478,7 +569,9 @@ async (page) => {
   await modal.getByRole('textbox', { name: '仍继续变更的原因（必填）', exact: true }).fill('完成影响核对后解除团队关联');
   await modal.getByRole('checkbox').check();
   await modal.getByRole('button', { name: '确认未知写入，不变更来源', exact: true }).click();
-  await modal.getByRole('checkbox', { name: /这不是个人断开/ }).waitFor();
+  await modal.getByRole('checkbox', { name: /其他团队不受影响/ }).waitFor();
+  check(await modal.getByRole('checkbox', { name: /清除本实例此团队全部成员的 TB 个人授权/ }).count() === 1, 'disconnect confirmation names the full team grant cleanup scope');
+  check(await modal.getByText(/这不是个人断开|本次操作不是个人断开/).count() === 0, 'disconnect confirmation avoids personal-disconnect contrast wording');
   await page.setViewportSize({ width: 1440, height: 1000 });
   await modal.locator('.tb-change-impact-final-action').scrollIntoViewIfNeeded();
   await page.screenshot({ path: 'output/playwright/tb64/t11-disconnect-desktop.png', animations: 'disabled' });
@@ -491,7 +584,7 @@ async (page) => {
   check(mobileContent.client === mobileContent.scroll, '390px disconnect content wraps long identifiers without overflow');
   check(await modal.getByRole('button', { name: '确认解除并恢复原生', exact: true }).isVisible(), '390px disconnect submit remains visible');
   await page.screenshot({ path: 'output/playwright/tb64/t11-disconnect-mobile-390.png', animations: 'disabled' });
-  await modal.getByRole('checkbox', { name: /这不是个人断开/ }).check();
+  await modal.getByRole('checkbox', { name: /其他团队不受影响/ }).check();
   await modal.getByRole('button', { name: '确认解除并恢复原生', exact: true }).click();
   await page.getByText(/已解除 project-t09-a，恢复 Memhub 原生任务/).waitFor();
   const disconnectRequests = requests.filter((item) => item.path.endsWith('/disconnect'));
@@ -504,6 +597,89 @@ async (page) => {
   check(await page.getByText('Memhub 原生任务', { exact: true }).first().isVisible(), 'page refreshes to the native task source immediately');
   check(await page.getByRole('button', { name: '解除团队关联', exact: true }).count() === 0, 'disconnect action disappears after native routing resumes');
 
+  async function recordChangeConfirmation(reasonText) {
+    await modal.getByRole('textbox', { name: '仍继续变更的原因（必填）', exact: true }).fill(reasonText);
+    await modal.getByRole('checkbox').check();
+    await modal.getByRole('button', { name: '确认未知写入，不变更来源', exact: true }).click();
+    await modal.getByRole('checkbox', { name: /继续前须重新选择任务或暂不绑定/ }).waitFor();
+  }
+
+  await page.locator('._memory-team-switcher-trigger').click();
+  await page.getByText('T09 isolated team C', { exact: true }).last().click();
+  await page.getByText('Teambition · project-t09-c', { exact: true }).waitFor();
+  await page.getByRole('button', { name: '更换项目', exact: true }).click();
+  await modal.locator('input[name="teambition-change-target"]').fill('project-t10-c-next');
+  await modal.getByRole('button', { name: '核验目标项目', exact: true }).click();
+  await modal.getByText('目标已由服务端核验，任务来源尚未变更。', { exact: true }).waitFor();
+  check(await modal.getByText('T10 Verified C Target', { exact: true }).first().isVisible(), 'same-organization target shows the server-verified name');
+  check(await modal.getByText('org-t09', { exact: true }).first().isVisible(), 'same-organization target shows the server-verified organization');
+  check(state.changedProjects['team-t09-c'] === undefined, 'target verification leaves the original source unchanged');
+  await modal.getByRole('button', { name: '预览变更影响', exact: true }).click();
+  await modal.getByRole('heading', { name: '确认更换 Teambition 项目', exact: true }).waitFor();
+  await recordChangeConfirmation('同组织更换未知结果防重发');
+  const applyButton = modal.getByRole('button', { name: '确认更换并切换', exact: true });
+  check(await applyButton.isDisabled(), 'project change requires a separate final acknowledgement');
+  await modal.getByRole('checkbox', { name: /继续前须重新选择任务或暂不绑定/ }).check();
+  state.applyUnknownTeam = 'team-t09-c';
+  await applyButton.click();
+  await modal.getByText(/更换提交结果未知，请求编号 .* 已保留，禁止重发或转投新项目/).waitFor();
+  check(requests.filter((item) => item.path.endsWith('/apply')).length === 1, 'unknown project change sends one submit');
+  check(await modal.getByRole('button', { name: '确认更换并切换', exact: true }).count() === 0, 'unknown project change removes the resubmit action');
+  check(state.changedProjects['team-t09-c'] === undefined, 'unknown project change does not optimistically replace the source');
+  await modal.getByRole('button', { name: '关闭', exact: true }).last().click();
+
+  state.applyUnknownTeam = null;
+  await page.getByRole('button', { name: '更换项目', exact: true }).click();
+  await modal.locator('input[name="teambition-change-target"]').fill('project-t10-c-next');
+  await modal.getByRole('button', { name: '核验目标项目', exact: true }).click();
+  await modal.getByRole('button', { name: '预览变更影响', exact: true }).click();
+  await recordChangeConfirmation('重新预检并预览后明确更换');
+  await modal.getByRole('checkbox', { name: /继续前须重新选择任务或暂不绑定/ }).check();
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  await modal.locator('.tb-change-impact-final-action').scrollIntoViewIfNeeded();
+  await page.screenshot({ path: 'output/playwright/tb64/t10-project-change-desktop.png', animations: 'disabled' });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await modal.locator('.tb-change-impact-final-action').scrollIntoViewIfNeeded();
+  const changeMobile = await modal.locator('.tb-change-impact-content').evaluate((element) => ({ client: element.clientWidth, scroll: element.scrollWidth }));
+  check(changeMobile.client === changeMobile.scroll, '390px project change wraps identifiers without overflow');
+  check(await modal.getByRole('button', { name: '确认更换并切换', exact: true }).isVisible(), '390px project-change submit remains visible');
+  await page.screenshot({ path: 'output/playwright/tb64/t10-project-change-mobile-390.png', animations: 'disabled' });
+  await modal.getByRole('button', { name: '确认更换并切换', exact: true }).click();
+  await page.getByText(/已切换到 T10 Verified C Target/).waitFor();
+  const sameOrganizationApply = requests.filter((item) => item.path.endsWith('/apply')).at(-1);
+  check(sameOrganizationApply.body.project_id === 'project-t09-c', 'change submit preserves the project being left');
+  check(sameOrganizationApply.body.target_project_id === 'project-t10-c-next', 'change submit uses the server-verified target ID');
+  check(sameOrganizationApply.body.confirmation_id === confirmationId, 'change submit uses the current T09 confirmation');
+  check(sameOrganizationApply.body.expected_revision === 3, 'change submit uses the current configuration revision');
+  check(!Object.hasOwn(sameOrganizationApply.body, 'candidate_id'), 'same-organization change omits candidate credentials');
+  check(state.mappingReads.filter((item) => item.teamId === 'team-t09-c').at(-1).projectId === 'project-t10-c-next', 'mapping area immediately rereads the new project route');
+
+  await page.locator('._memory-team-switcher-trigger').click();
+  await page.getByText('T09 isolated team B', { exact: true }).last().click();
+  await page.getByText('Teambition · project-t09-b', { exact: true }).waitFor();
+  await page.getByRole('button', { name: '更换项目', exact: true }).click();
+  await modal.locator('input[name="teambition-change-target"]').fill('project-t10-b-cross-organization-target-with-a-long-id');
+  await modal.locator('input[name="teambition-change-organization"]').fill('org-t10-cross');
+  await modal.getByRole('button', { name: '授权并核验候选', exact: true }).click();
+  await page.waitForURL('https://account.teambition.com/oauth2/mcp/authorize*');
+  check(state.changedProjects['team-t09-b'] === undefined, 'candidate authorization leaves the original source unchanged');
+  await page.goto(`${base}/#/team/task-source?teambition=candidate&candidate_id=candidate-t10-cross&outcome=validated`);
+  await modal.getByRole('heading', { name: '更换 Teambition 项目', exact: true }).waitFor();
+  await modal.getByRole('button', { name: '确认候选并核验目标', exact: true }).click();
+  await modal.getByText('T10 Verified Cross Organization Target', { exact: true }).first().waitFor();
+  const crossTargetRequest = requests.filter((item) => item.path.endsWith('/target')).at(-1);
+  check(crossTargetRequest.body.candidate_id === 'candidate-t10-cross' && crossTargetRequest.body.candidate_version === 2, 'cross-organization precheck uses the confirmed candidate');
+  check(requests.filter((item) => item.path.endsWith('/apply') && item.body.team_id === 'team-t09-b').length === 0, 'cross-organization precheck does not submit a change');
+  await modal.getByRole('button', { name: '预览变更影响', exact: true }).click();
+  await recordChangeConfirmation('跨组织候选已核验并明确更换');
+  await modal.getByRole('checkbox', { name: /继续前须重新选择任务或暂不绑定/ }).check();
+  await modal.getByRole('button', { name: '确认更换并切换', exact: true }).click();
+  await page.getByText(/已切换到 T10 Verified Cross Organization Target/).waitFor();
+  const crossApply = requests.filter((item) => item.path.endsWith('/apply')).at(-1);
+  check(crossApply.body.candidate_id === 'candidate-t10-cross' && crossApply.body.candidate_version === 2, 'cross-organization apply retains the confirmed candidate scope');
+  check(crossApply.body.target_project_id === 'project-t10-b-cross-organization-target-with-a-long-id', 'cross-organization apply uses the verified long target ID');
+  check(state.mappingReads.filter((item) => item.teamId === 'team-t09-b').at(-1).projectId === crossApply.body.target_project_id, 'cross-organization mapping refresh uses the new route');
+
   return {
     checks,
     screenshots: [
@@ -511,6 +687,8 @@ async (page) => {
       'output/playwright/tb64/t09-change-impact-mobile-390.png',
       'output/playwright/tb64/t11-disconnect-desktop.png',
       'output/playwright/tb64/t11-disconnect-mobile-390.png',
+      'output/playwright/tb64/t10-project-change-desktop.png',
+      'output/playwright/tb64/t10-project-change-mobile-390.png',
     ],
     fixture: 'real React task-source page with isolated T09 public API contracts',
   };

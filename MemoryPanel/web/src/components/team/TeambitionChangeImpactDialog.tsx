@@ -7,14 +7,16 @@ import { getErrorMessage } from '@/lib/error-message';
 import {
   ambiguousProjectIds,
   teambitionChangeImpactApi,
+  type TeambitionChangeProjectResult,
   type TeambitionChangeConfirmation,
+  type TeambitionChangeTargetPreview,
   type TeambitionDisconnectResult,
   type TeambitionChangeOperation,
   type TeambitionChangePreview,
 } from './teambition-change-impact-api';
 import './teambition-change-impact.css';
 
-type PendingAction = 'preview' | 'confirm' | 'disconnect' | null;
+type PendingAction = 'preview' | 'confirm' | 'disconnect' | 'apply' | null;
 
 const ERROR_TEXT: Record<string, [string, string]> = {
   TB_MANAGEMENT_FORBIDDEN: [
@@ -103,6 +105,11 @@ function operationStateText(operation: TeambitionChangeOperation, zh: boolean): 
 }
 
 function reconciliationText(operation: TeambitionChangeOperation, zh: boolean): string {
+  const states: Record<TeambitionChangeOperation['reconciliation']['state'], [string, string]> = {
+    verified: ['已核实', 'Verified'],
+    unknown: ['仍未知', 'Still unknown'],
+    not_attempted: ['未回读', 'Not reconciled'],
+  };
   const reasons: Record<string, [string, string]> = {
     still_pending: ['原请求仍未完成', 'The original request is still pending'],
     still_indeterminate: ['原请求结果仍无法确定', 'The original request outcome remains unknown'],
@@ -121,7 +128,9 @@ function reconciliationText(operation: TeambitionChangeOperation, zh: boolean): 
   };
   const reason = operation.reconciliation.reason;
   const translated = reason ? reasons[reason] : undefined;
-  return translated ? translated[zh ? 0 : 1] : (reason ?? operation.reconciliation.state);
+  return translated
+    ? translated[zh ? 0 : 1]
+    : reason ?? states[operation.reconciliation.state][zh ? 0 : 1];
 }
 
 function displayTime(value: string, zh: boolean): string {
@@ -199,6 +208,7 @@ export default function TeambitionChangeImpactDialog({
   teamId,
   onClose,
   disconnect,
+  change,
 }: {
   teamId: string;
   onClose: () => void;
@@ -206,6 +216,15 @@ export default function TeambitionChangeImpactDialog({
     expectedRevision: number;
     onSucceeded: (result: TeambitionDisconnectResult) => Promise<void>;
     onResultUnknown: () => Promise<void>;
+  };
+  change?: {
+    expectedRevision: number;
+    target: TeambitionChangeTargetPreview;
+    candidateId?: string;
+    candidateVersion?: number;
+    onSucceeded: (result: TeambitionChangeProjectResult) => Promise<void>;
+    onResultUnknown: () => Promise<void>;
+    onTargetInvalidated: () => Promise<void>;
   };
 }) {
   const { i18n } = useTranslation();
@@ -219,13 +238,14 @@ export default function TeambitionChangeImpactDialog({
   const [reason, setReason] = useState('');
   const [acknowledged, setAcknowledged] = useState(false);
   const [confirmation, setConfirmation] = useState<TeambitionChangeConfirmation | null>(null);
-  const [disconnectAcknowledged, setDisconnectAcknowledged] = useState(false);
-  const [disconnectResultUnknown, setDisconnectResultUnknown] = useState(false);
+  const [actionAcknowledged, setActionAcknowledged] = useState(false);
+  const [actionResultUnknown, setActionResultUnknown] = useState(false);
   const bodyRef = useRef<HTMLElement | null>(null);
   const requestSequence = useRef(0);
   const activeRequest = useRef<AbortController | null>(null);
   const confirmationRequestId = useRef<string | null>(null);
   const disconnectRequestId = useRef<string | null>(null);
+  const changeRequestId = useRef<string | null>(null);
 
   const loadPreview = useCallback(
     async (projectId?: string) => {
@@ -241,8 +261,9 @@ export default function TeambitionChangeImpactDialog({
       setReason('');
       confirmationRequestId.current = null;
       disconnectRequestId.current = null;
-      setDisconnectAcknowledged(false);
-      setDisconnectResultUnknown(false);
+      changeRequestId.current = null;
+      setActionAcknowledged(false);
+      setActionResultUnknown(false);
       try {
         const result = await teambitionChangeImpactApi.preview(
           teamId,
@@ -291,6 +312,10 @@ export default function TeambitionChangeImpactDialog({
     setAcknowledged(false);
     setError('');
     confirmationRequestId.current = null;
+    disconnectRequestId.current = null;
+    changeRequestId.current = null;
+    setActionAcknowledged(false);
+    setActionResultUnknown(false);
   }
 
   async function confirmPreview() {
@@ -345,10 +370,10 @@ export default function TeambitionChangeImpactDialog({
       pending ||
       !preview ||
       !confirmation ||
-      disconnectResultUnknown ||
+      actionResultUnknown ||
       confirmation.confirmation_id !== preview.confirmation.id ||
       preview.claims.blocking ||
-      !disconnectAcknowledged
+      !actionAcknowledged
     ) {
       return;
     }
@@ -380,7 +405,7 @@ export default function TeambitionChangeImpactDialog({
     } catch (requestError) {
       if (sequence !== requestSequence.current || controller.signal.aborted) return;
       const resultUnknown = !(requestError instanceof ApiError);
-      setDisconnectResultUnknown(resultUnknown);
+      setActionResultUnknown(resultUnknown);
       setError(
         resultUnknown
           ? w(
@@ -390,7 +415,7 @@ export default function TeambitionChangeImpactDialog({
           : errorText(requestError, zh),
       );
       if (resultUnknown) {
-        setDisconnectAcknowledged(false);
+        setActionAcknowledged(false);
         await disconnect.onResultUnknown();
       } else if (
         [
@@ -403,9 +428,68 @@ export default function TeambitionChangeImpactDialog({
         setPreview(null);
         setConfirmation(null);
         setAcknowledged(false);
-        setDisconnectAcknowledged(false);
+        setActionAcknowledged(false);
         confirmationRequestId.current = null;
         disconnectRequestId.current = null;
+      }
+    } finally {
+      if (sequence === requestSequence.current && !controller.signal.aborted) setPending(null);
+    }
+  }
+
+  async function applyProject() {
+    if (
+      !change || pending || !preview || !confirmation || actionResultUnknown ||
+      confirmation.confirmation_id !== preview.confirmation.id || preview.claims.blocking ||
+      !actionAcknowledged || preview.project.id !== change.target.current_project.id
+    ) return;
+    const currentPreview = preview;
+    const currentConfirmation = confirmation;
+    const sequence = ++requestSequence.current;
+    activeRequest.current?.abort();
+    const controller = new AbortController();
+    activeRequest.current = controller;
+    const requestId = changeRequestId.current ?? crypto.randomUUID();
+    changeRequestId.current = requestId;
+    setPending('apply');
+    setError('');
+    try {
+      const result = await teambitionChangeImpactApi.apply(teamId, {
+        projectId: currentPreview.project.id,
+        target: change.target,
+        confirmationId: currentConfirmation.confirmation_id,
+        expectedRevision: change.expectedRevision,
+        candidateId: change.candidateId,
+        candidateVersion: change.candidateVersion,
+        ...(currentConfirmation.reason ? { reason: currentConfirmation.reason } : {}),
+        requestId,
+      }, controller.signal);
+      if (sequence !== requestSequence.current || controller.signal.aborted) return;
+      await change.onSucceeded(result);
+      onClose();
+    } catch (requestError) {
+      if (sequence !== requestSequence.current || controller.signal.aborted) return;
+      const resultUnknown = !(requestError instanceof ApiError);
+      setActionResultUnknown(resultUnknown);
+      setError(resultUnknown
+        ? w(
+            `更换提交结果未知，请求编号 ${requestId} 已保留，禁止重发或转投新项目。请重新读取任务来源并按该编号对账。`,
+            `The change outcome is unknown. Request ${requestId} was retained. Do not resend or redirect it. Refresh the task source and reconcile using this request ID.`,
+          )
+        : errorText(requestError, zh));
+      if (resultUnknown) {
+        setActionAcknowledged(false);
+        await change.onResultUnknown();
+      } else if (['TB_CHANGE_PROJECT_CHANGED', 'TB_CHANGE_AUTHORIZATION_REQUIRED'].includes(errorCode(requestError))) {
+        await change.onTargetInvalidated();
+        onClose();
+      } else if (['TB_CHANGE_STATE_CHANGED', 'TB_CHANGE_CLAIMS_ACTIVE', 'TB_CONFIGURATION_CHANGED'].includes(errorCode(requestError))) {
+        setPreview(null);
+        setConfirmation(null);
+        setAcknowledged(false);
+        setActionAcknowledged(false);
+        confirmationRequestId.current = null;
+        changeRequestId.current = null;
       }
     } finally {
       if (sequence === requestSequence.current && !controller.signal.aborted) setPending(null);
@@ -428,7 +512,11 @@ export default function TeambitionChangeImpactDialog({
   return (
     <Modal
       visible
-      caption={disconnect ? w('解除 Teambition 关联', 'Disconnect Teambition') : w('预览变更影响', 'Preview change impact')}
+      caption={disconnect
+        ? w('解除 Teambition 关联', 'Disconnect Teambition')
+        : change
+          ? w('确认更换 Teambition 项目', 'Confirm Teambition project change')
+          : w('预览变更影响', 'Preview change impact')}
       className="tb-change-impact-modal"
       style={{
         position: 'fixed',
@@ -450,10 +538,10 @@ export default function TeambitionChangeImpactDialog({
         <div className="tb-change-impact-content">
           {!confirmation && (
             <Alert type="info">
-              {disconnect
+              {disconnect || change
                 ? w(
-                    '先预览并核对将离开的项目。预览和未知写入确认都不会改变任务来源，最后还需单独确认解除。',
-                    'Preview and reconcile the project being left first. Neither the preview nor unknown-write acknowledgement changes the task source. A separate final confirmation is required.',
+                    '先预览并核对将离开的项目。预览和未知写入确认都不会改变任务来源，最后还需单独确认团队变更。',
+                    'Preview and reconcile the project being left first. Neither the preview nor unknown-write acknowledgement changes the task source. A separate final team-change confirmation is required.',
                   )
                 : w(
                     '此预览只读取并核对将离开的项目，不改变任务来源。确认也只保存核对记录，不执行更换或解除关联。',
@@ -466,6 +554,14 @@ export default function TeambitionChangeImpactDialog({
               {w(
                 `团队级解除：${preview.project.id} → Memhub 原生任务。成功后清除本实例本团队全部成员的个人授权，重新接入同一项目也须分别授权。历史任务、会话和记忆保留，继续工作前须重新选择任务或暂不绑定。`,
                 `Team-level disconnect: ${preview.project.id} → Memhub native tasks. Success removes every member's personal authorization for this team on this instance. Reconnecting requires separate authorization, even to the same project. Historical tasks, sessions and memories remain. Select a current task or no task before continuing.`,
+              )}
+            </Alert>
+          )}
+          {change && preview && (
+            <Alert type="warning">
+              {w(
+                `团队级更换：${preview.project.id} → ${change.target.target_project.name}（${change.target.target_project.id}，组织 ${change.target.target_project.organization_id}）。目标已于 ${displayTime(change.target.target_verified_at, zh)} 通过只读预检，提交时服务端还会复核。历史会话保留，继续工作前须重新选择任务或暂不绑定。`,
+                `Team-level change: ${preview.project.id} → ${change.target.target_project.name} (${change.target.target_project.id}, organization ${change.target.target_project.organization_id}). The target passed read-only verification at ${displayTime(change.target.target_verified_at, zh)} and is checked again at submit. Historical sessions remain. Select a current task or no task before continuing.`,
               )}
             </Alert>
           )}
@@ -854,7 +950,7 @@ export default function TeambitionChangeImpactDialog({
                         </div>
                       )}
                     </dl>
-                    {disconnect && (
+                    {(disconnect || change) && (
                       <div className="tb-change-impact-final-action">
                         <dl>
                           <div>
@@ -863,18 +959,33 @@ export default function TeambitionChangeImpactDialog({
                           </div>
                           <div>
                             <dt>{w('新任务来源', 'New task source')}</dt>
-                            <dd>{w('Memhub 原生任务', 'Memhub native tasks')}</dd>
+                            <dd>
+                              {change
+                                ? <code>Teambition · {change.target.target_project.name} · {change.target.target_project.id}</code>
+                                : w('Memhub 原生任务', 'Memhub native tasks')}
+                            </dd>
                           </div>
+                          {change && (
+                            <div>
+                              <dt>{w('新目标组织', 'New target organization')}</dt>
+                              <dd><code>{change.target.target_project.organization_id}</code></dd>
+                            </div>
+                          )}
                         </dl>
                         <Checkbox
-                          value={disconnectAcknowledged}
+                          value={actionAcknowledged}
                           disabled={busy}
-                          onChange={setDisconnectAcknowledged}
+                          onChange={setActionAcknowledged}
                         >
-                          {w(
-                            '我确认解除本团队的 Teambition 关联，清除本团队个人授权并恢复原生任务；这不是个人断开。',
-                            'I confirm disconnecting this team from Teambition, removing its personal grants and restoring native tasks. This is not a personal disconnect.',
-                          )}
+                          {change
+                            ? w(
+                                '我确认将本团队从上述原项目切换到已核验的新项目。旧会话仅供追溯，继续前须重新选择任务或暂不绑定。',
+                                'I confirm switching this team from the original project above to the verified target. Old sessions are historical context. Select a current task or no task before continuing.',
+                              )
+                            : w(
+                                '我确认解除上述原项目关联并恢复 Memhub 原生任务，清除本实例此团队全部成员的 TB 个人授权；其他团队不受影响。重新接入时每位成员须重新授权。',
+                                'I confirm leaving the original project and restoring Memhub native tasks. Remove every member’s Teambition personal grant for this team on this instance. Other teams are unaffected. Every member must authorize again when reconnecting.',
+                              )}
                         </Checkbox>
                       </div>
                     )}
@@ -933,16 +1044,18 @@ export default function TeambitionChangeImpactDialog({
               : w('记录预览确认', 'Record preview acknowledgement')}
           </Button>
         )}
-        {disconnect && preview && confirmation && !disconnectResultUnknown && (
+        {(disconnect || change) && preview && confirmation && !actionResultUnknown && (
           <Button
             className="tb-change-impact-confirm"
             type="primary"
-            disabled={!disconnectAcknowledged || busy}
-            loading={pending === 'disconnect'}
-            onClick={() => void disconnectProject()}
+            disabled={!actionAcknowledged || busy}
+            loading={pending === 'disconnect' || pending === 'apply'}
+            onClick={() => void (change ? applyProject() : disconnectProject())}
           >
             <Check size={15} />
-            {w('确认解除并恢复原生', 'Confirm disconnect and restore native tasks')}
+            {change
+              ? w('确认更换并切换', 'Confirm change and switch')
+              : w('确认解除并恢复原生', 'Confirm disconnect and restore native tasks')}
           </Button>
         )}
       </Modal.Footer>

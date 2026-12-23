@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Alert, Button, Form, Input } from 'tea-component';
-import { Check, ExternalLink, FileSearch, Link2, RefreshCw, Unlink, X } from 'lucide-react';
+import { ArrowRightLeft, Check, ExternalLink, FileSearch, Link2, RefreshCw, Unlink, X } from 'lucide-react';
 import {
   teambitionActivationApi,
   teambitionAdminApi,
@@ -14,6 +14,8 @@ import { getErrorMessage } from '@/lib/error-message';
 import { ApiError } from '@/lib/api/base';
 import TeambitionActivationDialog from './TeambitionActivationDialog';
 import TeambitionChangeImpactDialog from './TeambitionChangeImpactDialog';
+import TeambitionProjectChangeDialog from './TeambitionProjectChangeDialog';
+import type { TeambitionChangeTargetPreview } from './teambition-change-impact-api';
 import TeambitionStatusDefaults from './TeambitionStatusDefaults';
 import TeambitionStatusMapping from './TeambitionStatusMapping';
 import './teambition-task-source.css';
@@ -24,6 +26,26 @@ type CandidateCallback = {
   outcome: 'validated' | 'failed' | 'rejected';
   reason: string | null;
 };
+
+const CHANGE_CANDIDATE_STORAGE = 'memhub.teambition.change-candidate.v1';
+
+function rememberChangeCandidate(teamId: string, candidateId: string) {
+  try {
+    sessionStorage.setItem(CHANGE_CANDIDATE_STORAGE, JSON.stringify({ teamId, candidateId }));
+  } catch { /* The candidate remains available through a manual reopen. */ }
+}
+
+function readChangeCandidate(): { teamId: string; candidateId: string } | null {
+  try {
+    const value = JSON.parse(sessionStorage.getItem(CHANGE_CANDIDATE_STORAGE) ?? 'null');
+    if (typeof value?.teamId === 'string' && typeof value?.candidateId === 'string') return value;
+  } catch { /* Ignore malformed or unavailable browser storage. */ }
+  return null;
+}
+
+function clearChangeCandidate() {
+  try { sessionStorage.removeItem(CHANGE_CANDIDATE_STORAGE); } catch { /* Ignore storage cleanup failures. */ }
+}
 
 const FAILURE_CODES: TeambitionCandidateFailureCode[] = [
   'ACCOUNT_INVALID',
@@ -114,6 +136,14 @@ export default function TeambitionTaskSourceSection({ teamId }: { teamId: string
   const [activationError, setActivationError] = useState('');
   const [activationNotice, setActivationNotice] = useState('');
   const [changeImpactOpen, setChangeImpactOpen] = useState(false);
+  const [changeTargetOpen, setChangeTargetOpen] = useState(false);
+  const [changeScope, setChangeScope] = useState<{
+    teamId: string;
+    revision: number;
+    target: TeambitionChangeTargetPreview;
+    candidateId?: string;
+    candidateVersion?: number;
+  } | null>(null);
   const [disconnectScope, setDisconnectScope] = useState<{
     teamId: string;
     revision: number;
@@ -167,6 +197,17 @@ export default function TeambitionTaskSourceSection({ teamId }: { teamId: string
       activeRequest.current?.abort();
     };
   }, [loadStatus]);
+
+  useEffect(() => {
+    if (changeScope || !status?.configured || status.management_source !== 'page') return;
+    const pendingChange = readChangeCandidate();
+    if (
+      pendingChange?.teamId === teamId &&
+      status.candidate?.candidate_id === pendingChange.candidateId
+    ) {
+      setChangeTargetOpen(true);
+    }
+  }, [changeScope, status, teamId]);
 
   function replaceCandidate(candidate: TeambitionCandidate) {
     setStatus((current) => (current ? { ...current, candidate } : current));
@@ -372,6 +413,9 @@ export default function TeambitionTaskSourceSection({ teamId }: { teamId: string
             setActivationError('');
             setActivationNotice('');
             setChangeImpactOpen(false);
+            setChangeTargetOpen(false);
+            setChangeScope(null);
+            clearChangeCandidate();
             setDisconnectScope(null);
             void loadStatus();
           }}
@@ -414,27 +458,38 @@ export default function TeambitionTaskSourceSection({ teamId }: { teamId: string
                   <FileSearch size={16} /> {zh ? '预览变更影响' : 'Preview change impact'}
                 </Button>
                 {status.management_source === 'page' && (
-                  <Button
-                    disabled={busy || status.configuration_revision === undefined}
-                    onClick={() => {
-                      setActivationNotice('');
-                      if (status.configuration_revision !== undefined) {
+                  <>
+                    <Button
+                      disabled={busy || status.configuration_revision === undefined || !status.project?.organization_id}
+                      onClick={() => {
+                        setActivationNotice('');
+                        setChangeTargetOpen(true);
+                      }}
+                    >
+                      <ArrowRightLeft size={16} /> {zh ? '更换项目' : 'Change project'}
+                    </Button>
+                    <Button
+                      disabled={busy || status.configuration_revision === undefined}
+                      onClick={() => {
+                        setActivationNotice('');
+                        if (status.configuration_revision !== undefined) {
                         setDisconnectScope({
                           teamId,
                           revision: status.configuration_revision,
                         });
-                      }
-                    }}
-                  >
-                    <Unlink size={16} /> {zh ? '解除团队关联' : 'Disconnect team association'}
-                  </Button>
+                        }
+                      }}
+                    >
+                      <Unlink size={16} /> {zh ? '解除团队关联' : 'Disconnect team association'}
+                    </Button>
+                  </>
                 )}
               </div>
               {status.management_source === 'page' && (
                 <p className="_memory-task-source-change-note">
                   {zh
-                    ? '解除团队关联会改变全体成员的任务来源并清理本团队授权。个人断开只撤销本人授权，可在工作台操作，不改变团队关联。'
-                    : 'Team disconnect changes the task source for every member and removes this team’s grants. A personal disconnect only revokes your own authorization in the workbench and leaves the team association unchanged.'}
+                    ? '更换或解除团队关联会改变全体成员的任务来源。个人断开只撤销本人授权，可在工作台操作，不改变团队关联；解除还会清理本团队授权。'
+                    : 'Project changes and team disconnect change the task source for every member. A personal disconnect only revokes your own authorization in the workbench and leaves the team association unchanged. Team disconnect also removes this team’s grants.'}
                 </p>
               )}
             </>
@@ -453,11 +508,12 @@ export default function TeambitionTaskSourceSection({ teamId }: { teamId: string
           {status.configured && (
             <>
               <TeambitionStatusMapping
+                key={`${teamId}-${status.default_project_id ?? 'native'}`}
                 teamId={teamId}
                 onPublished={refreshStatusDefaults}
               />
               <TeambitionStatusDefaults
-                key={`${teamId}-${statusDefaultsRevision}`}
+                key={`${teamId}-${status.default_project_id ?? 'native'}-${statusDefaultsRevision}`}
                 teamId={teamId}
               />
             </>
@@ -602,6 +658,66 @@ export default function TeambitionTaskSourceSection({ teamId }: { teamId: string
       )}
       {changeImpactOpen && (
         <TeambitionChangeImpactDialog teamId={teamId} onClose={() => setChangeImpactOpen(false)} />
+      )}
+      {changeTargetOpen && status?.management_source === 'page' && status.default_project_id && status.project?.organization_id && (
+        <TeambitionProjectChangeDialog
+          teamId={teamId}
+          currentProject={{ id: status.default_project_id, organizationId: status.project.organization_id }}
+          connected={status.connected}
+          oauthAvailable={status.oauth_available}
+          candidate={status.candidate}
+          onCandidateChange={replaceCandidate}
+          onCandidateStarted={(candidateId) => rememberChangeCandidate(teamId, candidateId)}
+          onClose={() => {
+            setChangeTargetOpen(false);
+            clearChangeCandidate();
+          }}
+          onPreview={(target) => {
+            if (status.configuration_revision === undefined) return;
+            const candidate = status.candidate?.status === 'confirmed' &&
+              status.candidate.project?.id === target.target_project.id
+              ? status.candidate
+              : null;
+            if (target.authorization_mode === 'candidate' && !candidate) return;
+            setChangeScope({
+              teamId,
+              revision: status.configuration_revision,
+              target,
+              ...(target.authorization_mode === 'candidate' && candidate
+                ? { candidateId: candidate.candidate_id, candidateVersion: candidate.version }
+                : {}),
+            });
+            setChangeTargetOpen(false);
+          }}
+        />
+      )}
+      {changeScope?.teamId === teamId && (
+        <TeambitionChangeImpactDialog
+          teamId={teamId}
+          onClose={() => setChangeScope(null)}
+          change={{
+            expectedRevision: changeScope.revision,
+            target: changeScope.target,
+            candidateId: changeScope.candidateId,
+            candidateVersion: changeScope.candidateVersion,
+            onSucceeded: async (result) => {
+              clearChangeCandidate();
+              setActivationNotice(
+                zh
+                  ? `已切换到 ${result.project.name}（${result.default_project_id}），配置版本 ${result.configuration_revision}，请求编号 ${result.audit.request_id}。旧会话仅供追溯，继续工作前请重新选择任务或暂不绑定。`
+                  : `Switched to ${result.project.name} (${result.default_project_id}) at revision ${result.configuration_revision}. Request ${result.audit.request_id}. Old sessions are historical context. Select a current task or no task before continuing.`,
+              );
+              refreshStatusDefaults();
+              await loadStatus();
+            },
+            onResultUnknown: loadStatus,
+            onTargetInvalidated: async () => {
+              setChangeScope(null);
+              setChangeTargetOpen(true);
+              await loadStatus();
+            },
+          }}
+        />
       )}
       {disconnectScope?.teamId === teamId && (
         <TeambitionChangeImpactDialog

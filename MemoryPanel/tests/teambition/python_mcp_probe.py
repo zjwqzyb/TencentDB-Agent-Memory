@@ -15,12 +15,26 @@ scenarios
            same historical ID (resolved again, then read through Teambition)
   legacy-unmapped
            the same selection with an ID that has no migration mapping; must be rejected
+  handoff-bind
+          create the persistent handoff session and bind the initial task
+  handoff-guard
+          prove the old binding cannot context, update, or save memory after a source change
+  handoff-defer
+          reset the choice session and explicitly defer task selection
+  handoff-rebind
+          reset the choice session and explicitly bind the target project task
+  history
+          read the persisted session, bindings, and handoff write ledger from runtime.sqlite3
+
+The handoff scenarios honor TB_SESSION_ID, TB_INITIAL_EXTERNAL_ID,
+TB_TARGET_PROJECT_ID, and TB_TARGET_EXTERNAL_ID.
 
 Every step is reported as JSON on stdout so a vitest test can assert on it.
 """
 
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 
@@ -32,11 +46,64 @@ def pick(data, path):
     return value
 
 
+def history_result(connection, session_id):
+    state_dir = os.path.join(connection["state_dir"], connection["users"]["a"]["project_key"])
+    db_path = os.path.join(state_dir, "runtime.sqlite3")
+    if not os.path.exists(db_path):
+        return {
+            "scenario": "history",
+            "user": "a",
+            "steps": [
+                {
+                    "step": "history",
+                    "ok": False,
+                    "error": "runtime database is unavailable: " + db_path,
+                }
+            ],
+        }
+    with sqlite3.connect(db_path) as database:
+        database.row_factory = sqlite3.Row
+        session = database.execute(
+            "SELECT sid, generation, state, team_id, agent_id, task_id FROM sessions WHERE sid=?",
+            (session_id,),
+        ).fetchone()
+        bindings = database.execute(
+            "SELECT generation, data FROM bindings WHERE sid=? ORDER BY generation",
+            (session_id,),
+        ).fetchall()
+        writes = database.execute(
+            "SELECT id, status FROM writes WHERE id LIKE ? ORDER BY id",
+            ("handoff-%",),
+        ).fetchall()
+    return {
+        "scenario": "history",
+        "user": "a",
+        "steps": [
+            {
+                "step": "history",
+                "ok": True,
+                "session": dict(session) if session else None,
+                "bindings": [dict(row) for row in bindings],
+                "writes": [dict(row) for row in writes],
+            }
+        ],
+    }
+
+
 def main():
     connection_path, user, scenario = sys.argv[1], sys.argv[2], sys.argv[3]
     task_id_argument = sys.argv[4] if len(sys.argv) > 4 else None
     with open(connection_path, encoding="utf-8") as handle:
         connection = json.load(handle)
+    session_prefix = {
+        "select": "python-select-",
+        "legacy": "python-legacy-",
+        "legacy-unmapped": "python-legacy-unmapped-",
+    }.get(scenario, "python-")
+    session_id = os.environ.get("TB_SESSION_ID") or session_prefix + user
+    if scenario == "history":
+        print(json.dumps(history_result(connection, session_id), ensure_ascii=False))
+        return 0
     profile = connection["users"][user]
     state_dir = os.path.join(connection["state_dir"], user)
     os.makedirs(state_dir, exist_ok=True)
@@ -100,18 +167,40 @@ def main():
             "clientInfo": {"name": "panel-harness-probe", "version": "1"},
         },
     )
-    session_prefix = {
-        "select": "python-select-",
-        "legacy": "python-legacy-",
-        "legacy-unmapped": "python-legacy-unmapped-",
-    }.get(scenario, "python-")
-    session_id = session_prefix + user
     visible = connection["tasks"][profile["tb_user_id"]]
     shared = next((task for task in visible if task["id"] == "task-shared"), visible[0])
+    initial_task = next(
+        (
+            task
+            for task in visible
+            if task["id"] == os.environ.get("TB_INITIAL_EXTERNAL_ID", shared["id"])
+        ),
+        shared,
+    )
+    target_project = os.environ.get("TB_TARGET_PROJECT_ID", connection["project_id"])
+    target_task = next(
+        (
+            task
+            for task in visible
+            if task["id"] == os.environ.get("TB_TARGET_EXTERNAL_ID", shared["id"])
+            and task["projectId"] == target_project
+        ),
+        shared,
+    )
     selection = {
         "project_id": connection["project_id"],
         "external_id": shared["id"],
         "updated": shared["updated"],
+    }
+    initial_selection = {
+        "project_id": initial_task["projectId"],
+        "external_id": initial_task["id"],
+        "updated": initial_task["updated"],
+    }
+    target_selection = {
+        "project_id": target_task["projectId"],
+        "external_id": target_task["id"],
+        "updated": target_task["updated"],
     }
 
     def session(operation, **extra):
@@ -254,6 +343,140 @@ def main():
             task_id=("task", "task_id"),
             title=("task", "title"),
             remote_changed=("task", "remote_changed"),
+        )
+    elif scenario == "handoff-bind":
+        step("confirm_assets", session("confirm_assets", expected_generation=1, confirmed=True))
+        step("select_team", session("select_team", expected_generation=1, team_id=connection["team_id"]))
+        step(
+            "bind",
+            session(
+                "select_agent_task",
+                expected_generation=1,
+                agent_id=profile["agent_id"],
+                teambition=initial_selection,
+            ),
+            task_id=("task", "task_id"),
+            title=("task", "title"),
+            source_type=("task", "source_type"),
+            external=("task", "external"),
+            remote_changed=("task", "remote_changed"),
+        )
+    elif scenario == "handoff-guard":
+        state_response = session("status")
+        generation = pick(state_response.get("data") or {}, ("session", "generation"))
+        bound_task_id = pick(state_response.get("data") or {}, ("session", "task_id"))
+        step(
+            "old_context",
+            call("get_project_agent", {"session_id": session_id}),
+            task_id=("task", "task_id"),
+            title=("task", "title"),
+        )
+        old_update = call(
+            "manage_project_task",
+            {
+                "operation": "update",
+                "request_id": "handoff-old-update",
+                "task_id": bound_task_id,
+                "expected_revision": 0,
+                "title": "must not write",
+            },
+        )
+        step("old_update", old_update)
+        try:
+            from project_runtime import run as runtime_run
+
+            hook_save = runtime_run(
+                {
+                    "action": "save_v2",
+                    "request_id": "handoff-old-memory",
+                    "session_id": session_id,
+                    "generation": generation,
+                    "messages": [{"role": "user", "content": "must not capture"}],
+                }
+            )
+            step(
+                "hook_save_v2",
+                {"ok": True, "data": hook_save},
+                target=("target", "task_id"),
+            )
+        except Exception as exc:
+            step("hook_save_v2", {"ok": False, "error": str(exc)})
+    elif scenario == "handoff-defer":
+        state_response = session("status")
+        generation = pick(state_response.get("data") or {}, ("session", "generation"))
+        reset = session("reset", expected_generation=generation)
+        step("reset", reset, generation=("session", "generation"))
+        new_generation = pick(reset.get("data") or {}, ("session", "generation"))
+        confirmed = session(
+            "confirm_assets",
+            expected_generation=new_generation,
+            confirmed=True,
+        )
+        step("confirm_assets", confirmed, state=("session", "state"))
+        selected_team = session(
+            "select_team",
+            expected_generation=new_generation,
+            team_id=connection["team_id"],
+        )
+        step("select_team", selected_team, state=("session", "state"))
+        deferred = session(
+            "select_agent_task",
+            expected_generation=new_generation,
+            agent_id=profile["agent_id"],
+            defer_task=True,
+        )
+        step(
+            "defer",
+            deferred,
+            state=("session", "state"),
+            task_selection_deferred=("session", "task_selection_deferred"),
+            task_id=("task", "task_id"),
+        )
+        step(
+            "context",
+            call("get_project_agent", {"session_id": session_id}),
+            task_id=("task", "task_id"),
+            task_source=("task_source",),
+        )
+    elif scenario == "handoff-rebind":
+        state_response = session("status")
+        generation = pick(state_response.get("data") or {}, ("session", "generation"))
+        reset = session("reset", expected_generation=generation)
+        step("reset", reset, generation=("session", "generation"))
+        new_generation = pick(reset.get("data") or {}, ("session", "generation"))
+        confirmed = session(
+            "confirm_assets",
+            expected_generation=new_generation,
+            confirmed=True,
+        )
+        step("confirm_assets", confirmed, state=("session", "state"))
+        selected_team = session(
+            "select_team",
+            expected_generation=new_generation,
+            team_id=connection["team_id"],
+        )
+        step("select_team", selected_team, state=("session", "state"))
+        rebound = session(
+            "select_agent_task",
+            expected_generation=new_generation,
+            agent_id=profile["agent_id"],
+            teambition=target_selection,
+        )
+        step(
+            "rebind",
+            rebound,
+            task_id=("task", "task_id"),
+            title=("task", "title"),
+            source_type=("task", "source_type"),
+            external=("task", "external"),
+            remote_changed=("task", "remote_changed"),
+        )
+        step(
+            "context",
+            call("get_project_agent", {"session_id": session_id}),
+            task_id=("task", "task_id"),
+            task_source=("task_source",),
+            teambition_project_id=("teambition_project_id",),
         )
     elif scenario in ("legacy", "legacy-unmapped"):
         if not task_id_argument:

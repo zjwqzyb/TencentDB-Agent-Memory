@@ -113,6 +113,34 @@ export interface TeambitionDisconnectResult {
   audit: { request_id: string; result: 'applied' };
 }
 
+export interface TeambitionChangeTargetPreview {
+  current_project: { id: string; organization_id: string };
+  target_project: {
+    id: string;
+    organization_id: string;
+    name: string;
+    unique_id_prefix: string;
+  };
+  authorization_mode: 'reused_personal_grant' | 'candidate';
+  target_verified_at: string;
+  task_source_unchanged: true;
+}
+
+export interface TeambitionChangeProjectResult {
+  configuration_revision: number;
+  previous_revision: number;
+  management_source: 'page';
+  project: TeambitionChangeTargetPreview['target_project'];
+  default_project_id: string;
+  allowed_project_ids: string[];
+  task_source: 'teambition';
+  authorization_mode: TeambitionChangeTargetPreview['authorization_mode'];
+  association_generation: number;
+  invalidated_association_generation: number;
+  session_handoff: TeambitionChangeSessionHandoff;
+  audit: { request_id: string; result: 'applied' };
+}
+
 const API_BASE = '/api/v1/teambition/admin/change';
 const HEX_DIGEST = /^[0-9a-f]{64}$/;
 
@@ -126,7 +154,7 @@ function identityHeaders(requestId?: string): Record<string, string> {
 }
 
 async function post<T>(
-  action: 'preview' | 'confirm' | 'disconnect',
+  action: 'preview' | 'confirm' | 'target' | 'apply' | 'disconnect',
   teamId: string,
   body: Record<string, unknown>,
   signal?: AbortSignal,
@@ -179,6 +207,16 @@ function generationValue(value: unknown, label: string): number {
 function objectArray(value: unknown, label: string): Record<string, unknown>[] {
   if (!Array.isArray(value)) throw new Error(`Invalid Teambition change response field: ${label}`);
   return value.map((item, index) => objectValue(item, `${label}[${index}]`));
+}
+
+function parseProject(value: unknown, label: string) {
+  const project = objectValue(value, label);
+  return {
+    id: stringValue(project.id, `${label}.id`),
+    organization_id: stringValue(project.organization_id, `${label}.organization_id`),
+    name: stringValue(project.name, `${label}.name`),
+    unique_id_prefix: stringValue(project.unique_id_prefix, `${label}.unique_id_prefix`),
+  };
 }
 
 function parseClaim(value: unknown, label: string): TeambitionChangeClaim {
@@ -553,6 +591,150 @@ export const teambitionChangeImpactApi = {
       },
       audit: {
         request_id: stringValue(audit.request_id, 'disconnect.audit.request_id'),
+        result: 'applied',
+      },
+    };
+  },
+
+  target: async (
+    teamId: string,
+    input: {
+      targetProjectId: string;
+      candidateId?: string;
+      candidateVersion?: number;
+    },
+    signal?: AbortSignal,
+  ): Promise<TeambitionChangeTargetPreview> => {
+    const result = objectValue(
+      await post<unknown>(
+        'target',
+        teamId,
+        {
+          target_project_id: input.targetProjectId,
+          ...(input.candidateId === undefined ? {} : { candidate_id: input.candidateId }),
+          ...(input.candidateVersion === undefined
+            ? {}
+            : { candidate_version: input.candidateVersion }),
+        },
+        signal,
+      ),
+      'target',
+    );
+    const currentProject = objectValue(result.current_project, 'target.current_project');
+    const targetProject = parseProject(result.target_project, 'target.target_project');
+    if (
+      targetProject.id !== input.targetProjectId ||
+      currentProject.id === targetProject.id ||
+      result.task_source_unchanged !== true ||
+      !['reused_personal_grant', 'candidate'].includes(String(result.authorization_mode))
+    ) {
+      throw new Error('Invalid Teambition change target preview');
+    }
+    return {
+      current_project: {
+        id: stringValue(currentProject.id, 'target.current_project.id'),
+        organization_id: stringValue(
+          currentProject.organization_id,
+          'target.current_project.organization_id',
+        ),
+      },
+      target_project: targetProject,
+      authorization_mode: result.authorization_mode as TeambitionChangeTargetPreview['authorization_mode'],
+      target_verified_at: stringValue(result.target_verified_at, 'target.target_verified_at'),
+      task_source_unchanged: true,
+    };
+  },
+
+  apply: async (
+    teamId: string,
+    input: {
+      projectId: string;
+      target: TeambitionChangeTargetPreview;
+      confirmationId: string;
+      expectedRevision: number;
+      candidateId?: string;
+      candidateVersion?: number;
+      reason?: string;
+      requestId: string;
+    },
+    signal?: AbortSignal,
+  ): Promise<TeambitionChangeProjectResult> => {
+    const targetId = input.target.target_project.id;
+    const result = objectValue(
+      await post<unknown>(
+        'apply',
+        teamId,
+        {
+          project_id: input.projectId,
+          target_project_id: targetId,
+          confirmation_id: input.confirmationId,
+          expected_revision: input.expectedRevision,
+          ...(input.candidateId === undefined ? {} : { candidate_id: input.candidateId }),
+          ...(input.candidateVersion === undefined
+            ? {}
+            : { candidate_version: input.candidateVersion }),
+          ...(input.reason === undefined ? {} : { reason: input.reason }),
+        },
+        signal,
+        input.requestId,
+      ),
+      'apply',
+    );
+    const project = parseProject(result.project, 'apply.project');
+    const handoff = objectValue(result.session_handoff, 'apply.session_handoff');
+    const audit = objectValue(result.audit, 'apply.audit');
+    const configurationRevision = countValue(
+      result.configuration_revision,
+      'apply.configuration_revision',
+    );
+    const previousRevision = countValue(result.previous_revision, 'apply.previous_revision');
+    const allowedProjectIds = result.allowed_project_ids;
+    if (
+      project.id !== targetId ||
+      project.organization_id !== input.target.target_project.organization_id ||
+      project.name !== input.target.target_project.name ||
+      result.default_project_id !== targetId ||
+      !Array.isArray(allowedProjectIds) ||
+      allowedProjectIds.length !== 1 ||
+      allowedProjectIds[0] !== targetId ||
+      result.management_source !== 'page' ||
+      result.task_source !== 'teambition' ||
+      result.authorization_mode !== input.target.authorization_mode ||
+      previousRevision !== input.expectedRevision ||
+      configurationRevision <= previousRevision ||
+      handoff.required !== true ||
+      handoff.selection_required !== true ||
+      handoff.historical_context_available !== true ||
+      handoff.write_binding_policy !== 'current_generation_only' ||
+      stringValue(audit.result, 'apply.audit.result') !== 'applied'
+    ) {
+      throw new Error('Invalid Teambition change project result');
+    }
+    return {
+      configuration_revision: configurationRevision,
+      previous_revision: previousRevision,
+      management_source: 'page',
+      project,
+      default_project_id: targetId,
+      allowed_project_ids: [targetId],
+      task_source: 'teambition',
+      authorization_mode: input.target.authorization_mode,
+      association_generation: generationValue(
+        result.association_generation,
+        'apply.association_generation',
+      ),
+      invalidated_association_generation: generationValue(
+        result.invalidated_association_generation,
+        'apply.invalidated_association_generation',
+      ),
+      session_handoff: {
+        required: true,
+        selection_required: true,
+        historical_context_available: true,
+        write_binding_policy: 'current_generation_only',
+      },
+      audit: {
+        request_id: stringValue(audit.request_id, 'apply.audit.request_id'),
         result: 'applied',
       },
     };
