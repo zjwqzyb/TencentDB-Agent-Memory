@@ -676,6 +676,7 @@ export class PanelTeambitionCollaborationService {
     }
     receipt.intent = { ...receipt.intent, parentExternalId };
     const note = this.remoteDescription(request, marker);
+    await this.store.saveOperation(receipt);
     const write = this.writeFactory(access.callTool);
     access.assertGrantUnchanged();
     writeStarted();
@@ -879,6 +880,9 @@ export class PanelTeambitionCollaborationService {
       ...(localStage === undefined ? {} : { stage: localStage }),
       ...this.expectedAttachments(request),
     };
+    // A crash after Teambition applies the write must leave enough durable
+    // intent for the retry to prove every requested field.
+    await this.store.saveOperation(receipt);
     const write = this.writeFactory(access.callTool);
     let updated = expectedUpdated;
     let latest = before;
@@ -1039,6 +1043,7 @@ export class PanelTeambitionCollaborationService {
     receipt.marker = marker;
     const content = `${request.body}\n\n${marker}`;
     receipt.intent = this.expectedAttachments(request);
+    await this.store.saveOperation(receipt);
     const write = this.writeFactory(access.callTool);
     const images = request.images ?? [];
     // Images of a comment are saved as local attachments only. The task's
@@ -1162,6 +1167,7 @@ export class PanelTeambitionCollaborationService {
     const dependsOn = blockerRecords.map((blocker) => blocker.externalId);
     receipt.taskId = target.record.taskId;
     receipt.intent = { dependsOn };
+    await this.store.saveOperation(receipt);
     const write = this.writeFactory(access.callTool);
     for (const blocker of blockerRecords) {
       access.assertGrantUnchanged();
@@ -2355,12 +2361,18 @@ export class PanelTeambitionCollaborationService {
       if (!record) throw new PanelTeambitionError('TB_BINDING_NOT_FOUND', 404);
       const detail = await access.readTask(record.externalId);
       const intent = receipt.intent;
+      if (!intent || Object.keys(intent).length === 0) {
+        throw new PanelTeambitionError('TB_WRITE_INDETERMINATE', 409, 'request_failed', {
+          reconciliation: 'partial',
+          pending: ['intent'],
+        });
+      }
       const matches =
-        (!intent?.contentSha256 || sha256(detail.content ?? '') === intent.contentSha256) &&
-        (!intent?.noteSha256 || sha256(detail.note ?? '') === intent.noteSha256) &&
-        (intent?.parentExternalId === undefined ||
+        (!intent.contentSha256 || sha256(detail.content ?? '') === intent.contentSha256) &&
+        (!intent.noteSha256 || sha256(detail.note ?? '') === intent.noteSha256) &&
+        (intent.parentExternalId === undefined ||
           (detail.parentTaskId ?? null) === intent.parentExternalId) &&
-        (!intent?.statusId || (detail.tfsId ?? null) === intent.statusId);
+        (!intent.statusId || (detail.tfsId ?? null) === intent.statusId);
       if (!matches) {
         throw new PanelTeambitionError('TB_WRITE_INDETERMINATE', 409, 'request_failed', {
           reconciliation: 'not_found',
@@ -2578,7 +2590,13 @@ export class PanelTeambitionCollaborationService {
           claim.release.agentId === receipt.agentId,
       );
     } else if (request.operation === 'dependency') {
-      const expected = receipt.intent?.dependsOn ?? [];
+      const expected = receipt.intent?.dependsOn;
+      if (!Array.isArray(expected)) {
+        throw new PanelTeambitionError('TB_WRITE_INDETERMINATE', 409, 'request_failed', {
+          reconciliation: 'partial',
+          pending: ['intent'],
+        });
+      }
       const edges = await readTeambitionDependencyEdges(access.callReadTool, [record.externalId]);
       const known = new Set(
         predecessorsOf(edges, record.externalId).map((edge) => edge.fromId),

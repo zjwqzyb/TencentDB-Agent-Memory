@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   ORG,
@@ -512,6 +512,74 @@ describe('Teambition acceptance failure, close and write-back timeout', () => {
     });
     expect(reused.response.status).toBe(409);
     expect(reused.body.message).toBe('TB_REQUEST_ID_REUSED');
+  });
+
+  it('persists dependency intent before the remote write and fails closed without it', async () => {
+    const h = await connected({
+      writeEnabled: true,
+      dependencyWriteEnabled: true,
+      scopes: [STATUS_SCOPE],
+    });
+    const first = await createTask(h, 'Dependency intent A');
+    const second = await createTask(h, 'Dependency intent B');
+    const requestId = 'dependency-crash-before-final-save';
+    const body = {
+      operation: 'dependency',
+      expected_revision: 0,
+      agent_id: 'agent-a',
+      task_id: first.task_id as string,
+      issue: { blocked_by: [second.task_id as string] },
+      teambition: { updated: first.external!.updated as string },
+      request_id: requestId,
+    };
+    let intentAtRemoteWrite: unknown;
+    h.beforeTool.set('teambition.task.dependency-create', () => {
+      const stored = JSON.parse(readFileSync(h.config.collaborationStorePath, 'utf8')) as {
+        operations: Array<{ requestId: string; intent?: unknown }>;
+      };
+      intentAtRemoteWrite = stored.operations.find((item) => item.requestId === requestId)?.intent;
+    });
+
+    const applied = await h.post('issue', 'a', body);
+    expect(applied.response.status).toBe(200);
+    expect(intentAtRemoteWrite).toEqual({
+      dependsOn: [second.external!.external_id],
+    });
+    const dependencyWritesBefore = h.mcpCalls.filter(
+      (call) => call.tool === 'teambition.task.dependency-create',
+    ).length;
+
+    const stored = JSON.parse(readFileSync(h.config.collaborationStorePath, 'utf8')) as {
+      operations: Array<{
+        requestId: string;
+        state: string;
+        intent?: unknown;
+        reconciliation?: unknown;
+        resultRef?: unknown;
+      }>;
+    };
+    const receipt = stored.operations.find((item) => item.requestId === requestId)!;
+    receipt.state = 'pending';
+    delete receipt.reconciliation;
+    delete receipt.resultRef;
+    delete receipt.intent;
+    writeFileSync(h.config.collaborationStorePath, JSON.stringify(stored));
+    h.restart({
+      writeEnabled: true,
+      dependencyWriteEnabled: true,
+      scopes: [STATUS_SCOPE],
+    });
+
+    const retry = await h.post('issue', 'a', body);
+    expect(retry.response.status).toBe(409);
+    expect(retry.body.message).toBe('TB_WRITE_INDETERMINATE');
+    expect(retry.body.data).toMatchObject({
+      reconciliation: 'partial',
+      pending: ['intent'],
+    });
+    expect(
+      h.mcpCalls.filter((call) => call.tool === 'teambition.task.dependency-create'),
+    ).toHaveLength(dependencyWritesBefore);
   });
 
   it('prevents direct and transitive dependency cycles', async () => {

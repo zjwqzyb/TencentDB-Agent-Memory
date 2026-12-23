@@ -554,6 +554,63 @@ describe('Teambition writeback status targets', () => {
     expect(after.work_item!.stage).toBe('in_progress');
   });
 
+  it('persists update intent before the remote write and recovers a crash before the final save', async () => {
+    const h = await connected();
+    const created = await createTask(h, 'Crash before final receipt');
+    const taskId = created.task_id as string;
+    const before = await get(h, taskId);
+    const statusWritesBefore = statusWrites(h);
+    const requestId = 'status-only-crash-before-final-save';
+    let intentAtRemoteWrite: unknown;
+    h.beforeTool.set('teambition.task.update-status', () => {
+      const stored = JSON.parse(readFileSync(h.config.collaborationStorePath, 'utf8')) as {
+        operations: Array<{ requestId: string; intent?: unknown }>;
+      };
+      intentAtRemoteWrite = stored.operations.find((item) => item.requestId === requestId)?.intent;
+    });
+    const body = {
+      operation: 'update',
+      agent_id: 'agent-a',
+      task_id: taskId,
+      expected_revision: before.work_item.revision,
+      teambition: { updated: before.external.updated },
+      issue: { status_id: 'joint' },
+      request_id: requestId,
+    };
+
+    const updated = await h.post('issue', 'a', body);
+    expect(updated.response.status).toBe(200);
+    expect(intentAtRemoteWrite).toEqual({
+      statusId: 'joint',
+      stage: 'in_progress',
+    });
+
+    const stored = JSON.parse(readFileSync(h.config.collaborationStorePath, 'utf8')) as {
+      operations: Array<{
+        requestId: string;
+        state: string;
+        intent?: unknown;
+        reconciliation?: unknown;
+        resultRef?: unknown;
+      }>;
+      workItems: Array<{ taskId: string; stage: string }>;
+    };
+    const receipt = stored.operations.find((item) => item.requestId === requestId)!;
+    receipt.state = 'pending';
+    delete receipt.reconciliation;
+    delete receipt.resultRef;
+    stored.workItems.find((item) => item.taskId === taskId)!.stage = 'todo';
+    writeFileSync(h.config.collaborationStorePath, JSON.stringify(stored));
+    h.restart();
+
+    const retry = await h.post('issue', 'a', body);
+    expect(retry.response.status).toBe(200);
+    expect(statusWrites(h)).toBe(statusWritesBefore + 1);
+    const after = await get(h, taskId);
+    expect(after.external.tfs_id).toBe('joint');
+    expect(after.work_item!.stage).toBe('in_progress');
+  });
+
   it('keeps a legacy status-only receipt unknown when its derived stage was not persisted', async () => {
     const h = await connected();
     const created = await createTask(h, 'Legacy status receipt');
@@ -596,6 +653,58 @@ describe('Teambition writeback status targets', () => {
     expect(retry.response.status).toBe(409);
     expect(retry.body.message).toBe('TB_WRITE_INDETERMINATE');
     expect(retry.body.data).toMatchObject({ pending: ['stage'] });
+    const after = await get(h, taskId);
+    expect(after.external.tfs_id).toBe('joint');
+    expect(after.work_item!.stage).toBe('todo');
+  });
+
+  it('keeps a legacy update receipt unknown when its entire intent was not persisted', async () => {
+    const h = await connected();
+    const created = await createTask(h, 'Legacy update receipt');
+    const taskId = created.task_id as string;
+    const before = await get(h, taskId);
+    const body = {
+      operation: 'update',
+      agent_id: 'agent-a',
+      task_id: taskId,
+      expected_revision: before.work_item.revision,
+      teambition: { updated: before.external.updated },
+      issue: { status_id: 'joint' },
+      request_id: 'legacy-update-without-intent',
+    };
+    const updated = await h.post('issue', 'a', body);
+    expect(updated.response.status).toBe(200);
+    const statusWritesBefore = statusWrites(h);
+
+    const stored = JSON.parse(readFileSync(h.config.collaborationStorePath, 'utf8')) as {
+      operations: Array<{
+        requestId: string;
+        state: string;
+        intent?: unknown;
+        reconciliation?: unknown;
+        resultRef?: unknown;
+      }>;
+      workItems: Array<{ taskId: string; stage: string }>;
+    };
+    const receipt = stored.operations.find(
+      (item) => item.requestId === 'legacy-update-without-intent',
+    )!;
+    receipt.state = 'pending';
+    delete receipt.reconciliation;
+    delete receipt.resultRef;
+    delete receipt.intent;
+    stored.workItems.find((item) => item.taskId === taskId)!.stage = 'todo';
+    writeFileSync(h.config.collaborationStorePath, JSON.stringify(stored));
+    h.restart();
+
+    const retry = await h.post('issue', 'a', body);
+    expect(retry.response.status).toBe(409);
+    expect(retry.body.message).toBe('TB_WRITE_INDETERMINATE');
+    expect(retry.body.data).toMatchObject({
+      reconciliation: 'partial',
+      pending: ['intent'],
+    });
+    expect(statusWrites(h)).toBe(statusWritesBefore);
     const after = await get(h, taskId);
     expect(after.external.tfs_id).toBe('joint');
     expect(after.work_item!.stage).toBe('todo');
