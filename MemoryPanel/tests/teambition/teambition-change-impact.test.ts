@@ -398,6 +398,22 @@ describe('Teambition change impact preview', () => {
     expect(existsSync(join(created.directory, 'collaboration.change-confirmations.json')))
       .toBe(false);
 
+    for (const reason of [
+      '授权码：tb-access-value',
+      '访问令牌 = tb-access-value',
+      '令牌\t＝ tb-access-value',
+      '密码 : tb-access-value',
+    ]) {
+      const rejected = await created.post('admin/change/confirm', 'a', {
+        project_id: PROJECT,
+        confirmation_id: confirmationId,
+        reason,
+      });
+      expect(rejected.response.status).toBe(400);
+      expect(rejected.body.message).toBe('INVALID_REASON');
+      expect(JSON.stringify(rejected.body)).not.toContain('tb-access-value');
+    }
+
     const confirmed = await created.post('admin/change/confirm', 'a', {
       project_id: PROJECT,
       confirmation_id: confirmationId,

@@ -8,10 +8,14 @@ const CREDENTIAL_KEY = [
   'password',
   'token',
   'credential',
+  '授权码',
+  '访问令牌',
+  '令牌',
+  '密码',
 ].join('|');
 
 const CREDENTIAL_LIKE_REASON = new RegExp(
-  `(?:${CREDENTIAL_KEY})\\s*(?:=|:|：)|\\bauthorization\\s*:|\\bbearer\\s+\\S{8,}`,
+  `(?:${CREDENTIAL_KEY})\\s*(?:=|＝|:|：)|\\bauthorization\\s*(?:=|＝|:|：)|\\bbearer\\s+\\S{8,}`,
   'i',
 );
 

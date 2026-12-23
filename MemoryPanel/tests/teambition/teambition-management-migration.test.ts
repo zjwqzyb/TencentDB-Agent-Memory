@@ -404,21 +404,38 @@ describe('Teambition management migration', () => {
     expect(readFileSync(join(h.directory, 'team-configuration.json.failures.jsonl'), 'utf8'))
       .not.toContain('tb-access-value');
 
+    for (const reason of [
+      '授权码＝tb-access-value',
+      '访问令牌：tb-access-value',
+      '令牌 =tb-access-value',
+      '密码\t： tb-access-value',
+    ]) {
+      const rejected = await h.post('admin/management-migration', 'a', {
+        ...commitInput,
+        request_id: 'migration-sensitive-reason',
+        confirmed_removed_project_ids: [],
+        pending_write_reason: reason,
+      });
+      expect(rejected.response.status).toBe(400);
+      expect(rejected.body.message).toBe('INVALID_PENDING_WRITE_REASON');
+      expect(JSON.stringify(rejected.body)).not.toContain('tb-access-value');
+    }
+
     const committed = await h.post('admin/management-migration', 'a', {
       ...commitInput,
-      pending_write_reason: 'Reconciliation remains unavailable; administrator confirmed the risk.',
+      pending_write_reason: '远端读回暂不可用，管理员确认切换风险。',
     });
     expect(committed.response.status).toBe(200);
     expect(committed.body.data!.audit).toMatchObject({
       request_id: 'migration-pending-audit',
       result: 'applied',
-      pending_write_reason: 'Reconciliation remains unavailable; administrator confirmed the risk.',
+      pending_write_reason: '远端读回暂不可用，管理员确认切换风险。',
       pending_write_confirmations: [
         expect.objectContaining({
           project_id: 'project-b',
           confirmation_id: confirmationId,
           confirmation_request_id: 'migration-pending-audit',
-          reason: 'Reconciliation remains unavailable; administrator confirmed the risk.',
+          reason: '远端读回暂不可用，管理员确认切换风险。',
           pending_writes: [
             expect.objectContaining({
               request_id: 'migration-pending-write',
@@ -433,7 +450,7 @@ describe('Teambition management migration', () => {
 
     const replay = await h.post('admin/management-migration', 'a', {
       ...commitInput,
-      pending_write_reason: 'Reconciliation remains unavailable; administrator confirmed the risk.',
+      pending_write_reason: '远端读回暂不可用，管理员确认切换风险。',
     });
     expect(replay.response.status).toBe(200);
     expect(replay.body.data).toEqual(committed.body.data);
