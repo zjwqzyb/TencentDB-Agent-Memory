@@ -11,6 +11,7 @@ import {
 import { respondControlError } from '../envelope.js';
 import { validatePanelMetaHeaders } from '../middleware/validate-panel-headers.js';
 import { parseTeambitionIssueRequest } from '../../teambition/issue-request.js';
+import { containsCredentialLikeReason } from '../../teambition/reason-validation.js';
 
 type TeambitionBody = { team_id?: unknown };
 
@@ -86,7 +87,11 @@ function optionalStringArray(body: Record<string, unknown>, key: string): string
 function optionalReason(body: Record<string, unknown>): string | undefined {
   const value = body.pending_write_reason;
   if (value === undefined) return undefined;
-  if (typeof value !== 'string' || value.length > 500) {
+  if (
+    typeof value !== 'string' ||
+    value.length > 500 ||
+    containsCredentialLikeReason(value)
+  ) {
     throw new PanelTeambitionError('INVALID_PENDING_WRITE_REASON', 400);
   }
   return value;

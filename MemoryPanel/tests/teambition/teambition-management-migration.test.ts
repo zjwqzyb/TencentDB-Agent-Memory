@@ -392,6 +392,18 @@ describe('Teambition management migration', () => {
       }),
     ]);
 
+    const credentialReason = await h.post('admin/management-migration', 'a', {
+      ...commitInput,
+      request_id: 'migration-sensitive-reason',
+      confirmed_removed_project_ids: [],
+      pending_write_reason: 'access_token=tb-access-value',
+    });
+    expect(credentialReason.response.status).toBe(400);
+    expect(credentialReason.body.message).toBe('INVALID_PENDING_WRITE_REASON');
+    expect(JSON.stringify(credentialReason.body)).not.toContain('tb-access-value');
+    expect(readFileSync(join(h.directory, 'team-configuration.json.failures.jsonl'), 'utf8'))
+      .not.toContain('tb-access-value');
+
     const committed = await h.post('admin/management-migration', 'a', {
       ...commitInput,
       pending_write_reason: 'Reconciliation remains unavailable; administrator confirmed the risk.',

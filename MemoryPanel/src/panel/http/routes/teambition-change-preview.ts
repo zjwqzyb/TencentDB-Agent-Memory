@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import type { PanelDeps } from '../../panel-deps.js';
 import type { TeambitionCaller } from '../../teambition/contracts.js';
 import { PanelTeambitionError, statusForTeambitionCode } from '../../teambition/contracts.js';
+import { containsCredentialLikeReason } from '../../teambition/reason-validation.js';
 import { respondControlError } from '../envelope.js';
 import { validatePanelMetaHeaders } from '../middleware/validate-panel-headers.js';
 
@@ -94,7 +95,12 @@ function requiredConfirmationId(body: Record<string, unknown>): string {
 function optionalReason(body: Record<string, unknown>): string | undefined {
   const value = body.reason;
   if (value === undefined) return undefined;
-  if (typeof value !== 'string' || !value.trim() || value.length > 500) {
+  if (
+    typeof value !== 'string' ||
+    !value.trim() ||
+    value.length > 500 ||
+    containsCredentialLikeReason(value)
+  ) {
     throw new PanelTeambitionError('INVALID_REASON', 400);
   }
   return value;
@@ -167,24 +173,24 @@ export function registerTeambitionChangePreviewRoutes(api: Hono, deps: PanelDeps
   api.post('/teambition/admin/change/confirm', auth, async (c) => {
     const body = await readBody(c);
     const projectId = optionalProject(body);
-    const reason = optionalReason(body);
-    return run(c, deps, async () =>
-      deps.teambition!.collaboration.confirmChangeImpact(callerFrom(c, body), {
+    return run(c, deps, async () => {
+      const reason = optionalReason(body);
+      return deps.teambition!.collaboration.confirmChangeImpact(callerFrom(c, body), {
         confirmationId: requiredConfirmationId(body),
         ...(projectId === undefined ? {} : { projectId }),
         ...(reason === undefined ? {} : { reason }),
         requestId: optionalRequestId(c),
-      }),
-    );
+      });
+    });
   });
 
   api.post('/teambition/admin/change/apply', auth, async (c) => {
     const body = await readBody(c);
     const candidateId = optionalId(body, 'candidate_id');
     const candidateVersion = optionalVersion(body);
-    const reason = optionalReason(body);
-    return run(c, deps, async () =>
-      deps.teambition!.changeProject(callerFrom(c, body), {
+    return run(c, deps, async () => {
+      const reason = optionalReason(body);
+      return deps.teambition!.changeProject(callerFrom(c, body), {
         projectId: requiredProject(body),
         targetProjectId: requiredProject(body, 'target_project_id'),
         confirmationId: requiredConfirmationId(body),
@@ -193,8 +199,8 @@ export function registerTeambitionChangePreviewRoutes(api: Hono, deps: PanelDeps
         ...(candidateId === undefined ? {} : { candidateId }),
         ...(candidateVersion === undefined ? {} : { candidateVersion }),
         ...(reason === undefined ? {} : { reason }),
-      }),
-    );
+      });
+    });
   });
 
   api.post('/teambition/admin/change/target', auth, async (c) => {
@@ -212,16 +218,16 @@ export function registerTeambitionChangePreviewRoutes(api: Hono, deps: PanelDeps
 
   api.post('/teambition/admin/change/disconnect', auth, async (c) => {
     const body = await readBody(c);
-    const reason = optionalReason(body);
-    return run(c, deps, async () =>
-      deps.teambition!.disconnectAssociation(callerFrom(c, body), {
+    return run(c, deps, async () => {
+      const reason = optionalReason(body);
+      return deps.teambition!.disconnectAssociation(callerFrom(c, body), {
         projectId: requiredProject(body),
         confirmationId: requiredConfirmationId(body),
         expectedRevision: requiredExpectedRevision(body),
         requestId: optionalRequestId(c),
         ...(reason === undefined ? {} : { reason }),
-      }),
-    );
+      });
+    });
   });
 
   api.post('/teambition/admin/change/audit', auth, async (c) => {
