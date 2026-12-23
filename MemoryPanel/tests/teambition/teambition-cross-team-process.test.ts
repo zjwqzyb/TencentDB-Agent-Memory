@@ -1,5 +1,5 @@
 import { fork, type ChildProcess } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -10,6 +10,19 @@ import { teambitionClaimScopeKey } from '../../src/panel/teambition/collaboratio
 const WORKER = fileURLToPath(new URL('./claim-worker.ts', import.meta.url));
 const workers: ChildProcess[] = [];
 const directories: string[] = [];
+
+async function waitForPendingStoreLock(storeDirectory: string): Promise<void> {
+  const lockDirectory = join(storeDirectory, 'collaboration.json.claim-locks');
+  const startedAt = Date.now();
+  while (Date.now() - startedAt < 5_000) {
+    const pending = readdirSync(lockDirectory).some(
+      (name) => name.startsWith('store.lock.') && name.endsWith('.pending'),
+    );
+    if (pending) return;
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  throw new Error('release did not queue on the shared store lock');
+}
 
 interface ReadyMessage {
   type: 'ready';
@@ -347,7 +360,7 @@ describe('cross-process Teambition claims', () => {
       expectedRevision: 1,
       reason: 'testing recovery and release ordering',
     });
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await waitForPendingStoreLock(sharedStoreDirectory);
 
     claimant.child.send({ type: 'resume' });
     const retryResult = await retry;
@@ -357,6 +370,20 @@ describe('cross-process Teambition claims', () => {
     expect(retryResult.body!.data!.work_item).toMatchObject({ stage: 'done' });
     expect(releaseResult.status).toBe(409);
     expect(releaseResult.body!.message).toBe('TB_NOT_CLAIMED');
+
+    const lateRelease = nextMessage<WorkerResponse & { type: 'release-result' }>(
+      releaser.child,
+      'release-result',
+    );
+    releaser.child.send({
+      type: 'release',
+      requestId: 'release-after-recovery',
+      expectedRevision: 1,
+      reason: 'testing a release that starts after completion',
+    });
+    const lateReleaseResult = await lateRelease;
+    expect(lateReleaseResult.status).toBe(409);
+    expect(lateReleaseResult.body!.message).toBe('TB_REVISION_CONFLICT');
 
     const observed = nextMessage<WorkerResponse & { type: 'get-result' }>(
       claimant.child,
