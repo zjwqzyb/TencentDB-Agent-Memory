@@ -35,6 +35,7 @@ function pageHarness(): TeambitionHarness {
   const created = createTeambitionHarness({
     writeEnabled: true,
     scopes: [],
+    projectManagers: { 'tb-a': [PROJECT] },
     sharedTasks: [
       taskFixture({ id: 'task-page', projectId: PROJECT, tfsId: 'start' }),
     ],
@@ -500,6 +501,29 @@ describe('Teambition change impact preview', () => {
       configuration_revision: 1,
       association_generation: 1,
     });
+    created.setAvailableStatuses('task-tb-a', ['start', 'done', 'cancelled']);
+    created.setAvailableStatuses('task-page', ['start', 'done', 'cancelled']);
+    const published = await created.post('admin/status-mapping/publish', 'a', {
+      expected_revision: 0,
+      request_id: 'old-project-mapping',
+      status_map: { start: 'todo', done: 'done', cancelled: 'cancelled' },
+    });
+    expect(published.response.status).toBe(200);
+    const oldDefault = await created.post('admin/status-defaults', 'a', {
+      stage: 'todo',
+      status_id: 'start',
+    });
+    expect(oldDefault.response.status).toBe(200);
+    expect((await created.post('status-defaults', 'a', {})).body.data).toMatchObject({
+      project_id: PROJECT,
+      stages: expect.arrayContaining([
+        expect.objectContaining({
+          stage: 'todo',
+          default_status_id: 'start',
+          default_effective: true,
+        }),
+      ]),
+    });
     const target = await created.post('admin/change/target', 'a', {
       target_project_id: OTHER_PROJECT,
     });
@@ -545,6 +569,23 @@ describe('Teambition change impact preview', () => {
       default_project_id: OTHER_PROJECT,
       configuration_revision: 2,
       association_generation: 2,
+    });
+    expect((await created.post('status-mapping', 'a', {})).body.data).toMatchObject({
+      project_id: OTHER_PROJECT,
+      published: false,
+      revision: 0,
+      status_map: {},
+    });
+    expect((await created.post('status-defaults', 'a', {})).body.data).toMatchObject({
+      project_id: OTHER_PROJECT,
+      stages: expect.arrayContaining([
+        expect.objectContaining({
+          stage: 'todo',
+          default_status_id: null,
+          default_effective: false,
+          resolution: 'unmapped',
+        }),
+      ]),
     });
   });
 
