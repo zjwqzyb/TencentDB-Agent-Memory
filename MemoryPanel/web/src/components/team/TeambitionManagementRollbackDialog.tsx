@@ -6,10 +6,10 @@ import { ApiError } from '@/lib/api/base';
 import { getErrorMessage } from '@/lib/error-message';
 import {
   teambitionManagementRollbackApi,
+  type TeambitionRollbackProjectCheck,
   type TeambitionManagementRollbackPreview,
   type TeambitionManagementRollbackResult,
 } from './teambition-management-rollback-api';
-import type { TeambitionMigrationProjectCheck } from './teambition-management-migration-api';
 import { OperationList } from './TeambitionChangeImpactDialog';
 import './teambition-management-migration.css';
 import './teambition-management-rollback.css';
@@ -18,22 +18,28 @@ const ERROR_TEXT: Record<string, [string, string]> = {
   TB_OAUTH_DISABLED: ['Teambition 当前不可用，最近有效配置保持不变。', 'Teambition is unavailable. The last valid configuration remains active.'],
   TB_MANAGEMENT_FORBIDDEN: ['只有当前团队的有效所有者或管理员可以恢复部署管理。', 'Only an active owner or administrator of this team can restore deployment management.'],
   TB_CONFIGURATION_STORE_INVALID: ['配置损坏或读取异常，已阻止回滚，最近有效配置保持不变。', 'The configuration is damaged or unavailable. Rollback is blocked and the last valid configuration remains active.'],
+  TB_COLLABORATION_STORE_INVALID: ['领取或未决写入无法核实，已阻止回滚，最近有效配置保持不变。', 'Claims or pending writes cannot be verified. Rollback is blocked and the last valid configuration remains active.'],
   TB_MIGRATION_MARKER_REQUIRED: ['未找到本团队的迁移标记，不能推断或恢复部署管理。', 'This team has no migration marker. Deployment management cannot be inferred or restored.'],
   TB_ROLLBACK_ALREADY_APPLIED: ['部署管理已经生效，请刷新任务来源。', 'Deployment management is already active. Refresh the task source.'],
-  TB_CONFIGURATION_REVISION_CONFLICT: ['配置版本已变化，请刷新并重新核对全部影响。', 'The configuration changed. Refresh and review all impacts again.'],
+  TB_CONFIGURATION_CHANGED: ['配置版本已变化，请刷新并重新核对全部影响。', 'The configuration changed. Refresh and review all impacts again.'],
   TB_DEPLOYMENT_SCOPE_CHANGED: ['部署组织或项目范围已变化，请刷新并重新核对。', 'The deployment organization or project scope changed. Refresh and review it again.'],
+  TB_DEPLOYMENT_SCOPE_UNAVAILABLE: ['当前没有可恢复的部署项目范围，请由部署方核对后刷新。', 'No deployment project scope is available. Ask the deployment maintainer to review it, then refresh.'],
+  TB_STATUS_MAPPING_CHANGED: ['部署状态映射已变化，请刷新并重新核对默认状态变化。', 'The deployment status mapping changed. Refresh and review the default status changes again.'],
   TB_ROLLBACK_PROJECTS_UNCONFIRMED: ['请逐项核对来源项目和恢复项目的影响。', 'Review the impact for every source and restored project.'],
-  TB_MIGRATION_ACTIVE_CLAIMS: ['仍有有效领取，请先完成或释放，确认不能绕过。', 'Active claims remain. Complete or release them first. Confirmation cannot bypass this check.'],
-  TB_MIGRATION_PENDING_WRITES_UNCONFIRMED: ['请核对全部未决写入，提供确认编号和原因后再提交。', 'Review every pending write and provide its confirmation IDs and a reason before submitting.'],
-  TB_REQUEST_CONFLICT: ['同一请求编号对应的内容已变化，请刷新后重新核对。', 'The payload for this request ID changed. Refresh and review the request again.'],
+  TB_MIGRATION_CLAIMS_ACTIVE: ['仍有有效领取，请先完成或释放，确认不能绕过。', 'Active claims remain. Complete or release them first. Confirmation cannot bypass this check.'],
+  TB_MIGRATION_PENDING_WRITE_CONFIRMATION_REQUIRED: ['请核对全部未决写入，提供确认编号和原因后再提交。', 'Review every pending write and provide its confirmation IDs and a reason before submitting.'],
   TB_CONFIGURATION_WRITE_FAILED: ['保存失败，最近有效配置和任务来源保持不变。', 'Saving failed. The last valid configuration and task source remain active.'],
 };
 
 const CONFLICT_CODES = new Set([
-  'TB_CONFIGURATION_REVISION_CONFLICT',
+  'TB_CONFIGURATION_CHANGED',
   'TB_DEPLOYMENT_SCOPE_CHANGED',
+  'TB_DEPLOYMENT_SCOPE_UNAVAILABLE',
+  'TB_STATUS_MAPPING_CHANGED',
   'TB_ROLLBACK_ALREADY_APPLIED',
-  'TB_REQUEST_CONFLICT',
+  'TB_ROLLBACK_PROJECTS_UNCONFIRMED',
+  'TB_MIGRATION_CLAIMS_ACTIVE',
+  'TB_MIGRATION_PENDING_WRITE_CONFIRMATION_REQUIRED',
 ]);
 
 function errorCode(error: unknown): string {
@@ -86,6 +92,7 @@ export default function TeambitionManagementRollbackDialog({
         const code = errorCode(requestError);
         const text = ERROR_TEXT[code];
         setError(text ? text[zh ? 0 : 1] : getErrorMessage(requestError));
+        setConflict(CONFLICT_CODES.has(code));
       }
     } finally {
       if (!controller.signal.aborted) setPending(null);
@@ -104,10 +111,10 @@ export default function TeambitionManagementRollbackDialog({
     preview?.project_checks.map((check) => [check.project_id, check]) ?? [],
   ), [preview]);
   const leavingChecks = preview?.leaving_project_ids.map((id) => checks.get(id)).filter(
-    (check): check is TeambitionMigrationProjectCheck => !!check,
+    (check): check is TeambitionRollbackProjectCheck => !!check,
   ) ?? [];
   const restoredChecks = preview?.deployment.project_ids.map((id) => checks.get(id)).filter(
-    (check): check is TeambitionMigrationProjectCheck => !!check,
+    (check): check is TeambitionRollbackProjectCheck => !!check,
   ) ?? [];
   const pendingWrites = preview?.project_checks.flatMap((check) => check.pending_writes) ?? [];
   const projectClaims = preview?.project_checks.some((check) => check.active_claims.length > 0) ?? false;
@@ -117,7 +124,7 @@ export default function TeambitionManagementRollbackDialog({
     (check) => reviewedProjectIds.has(check.project_id),
   );
   const reasonReady = pendingWrites.length === 0 || pendingWriteReason.trim().length > 0;
-  const canCommit = !!preview?.rollback_available && !pending && !conflict && !unknownRequestId &&
+  const canCommit = !!preview && !pending && !conflict && !unknownRequestId &&
     !hasClaims && allProjectsReviewed && finalAccepted && reasonReady;
 
   async function commit() {
@@ -125,11 +132,13 @@ export default function TeambitionManagementRollbackDialog({
     const confirmationIds = [...new Set(pendingWrites.map((write) => write.confirmation_id))];
     const input = {
       request_id: '',
-      expected_configuration_revision: preview.configuration_revision,
+      expected_revision: preview.configuration_revision,
       expected_migration_request_id: preview.migration_marker.request_id,
       expected_organization_id: preview.deployment.organization_id,
       expected_project_ids: preview.deployment.project_ids,
-      confirmed_project_ids: preview.project_checks.map((check) => check.project_id),
+      expected_default_project_id: preview.deployment.default_project_id,
+      expected_status_map: preview.deployment.status_map,
+      confirmed_project_ids: [...new Set([...preview.deployment.project_ids, ...preview.leaving_project_ids])],
       pending_write_confirmation_ids: confirmationIds,
       ...(confirmationIds.length > 0 ? { pending_write_reason: pendingWriteReason.trim() } : {}),
     };
@@ -169,7 +178,7 @@ export default function TeambitionManagementRollbackDialog({
     }
   }
 
-  function renderProjectCheck(check: TeambitionMigrationProjectCheck, source: 'leaving' | 'restored') {
+  function renderProjectCheck(check: TeambitionRollbackProjectCheck, source: 'leaving' | 'restored') {
     const reviewed = reviewedProjectIds.has(check.project_id);
     const alsoLeaving = source === 'restored' && preview?.leaving_project_ids.includes(check.project_id);
     return (
@@ -315,7 +324,7 @@ export default function TeambitionManagementRollbackDialog({
                     {preview.default_status_changes.map((item) => (
                       <div key={`${item.stage}-${item.previous_status_id}`}>
                         <strong>{t(`team.taskSource.stage.${item.stage}`)}</strong>
-                        <code>{item.previous_status_id}</code>
+                        <code>{item.previous_status_id ?? w('未设置', 'Not set')}</code>
                         <span>→</span>
                         <code>{item.next_status_id ?? w('需重新设置', 'Reset required')}</code>
                         <small>{defaultChangeReason(item.reason)}</small>

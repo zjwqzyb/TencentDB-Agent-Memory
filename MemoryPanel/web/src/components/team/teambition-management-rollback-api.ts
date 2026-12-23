@@ -8,6 +8,18 @@ import type {
 } from './teambition-management-migration-api';
 import { STATUS_MAPPING_STAGES, type TeambitionStatusMap } from './teambition-status-mapping-api';
 
+export interface TeambitionRollbackProjectCheck extends Omit<TeambitionMigrationProjectCheck, 'active_claims'> {
+  active_claims: Array<{
+    task_id: string;
+    external_id: string;
+    agent_id: string;
+    user_id: string;
+    state: 'claimed';
+    claimed_at: string;
+    updated_at: string;
+  }>;
+}
+
 export interface TeambitionManagementRollbackPreview {
   management_source: 'page';
   page_state: 'active' | 'disconnected';
@@ -28,7 +40,7 @@ export interface TeambitionManagementRollbackPreview {
     status_mapping_revision: number;
     status_map: TeambitionStatusMap;
   };
-  project_checks: TeambitionMigrationProjectCheck[];
+  project_checks: TeambitionRollbackProjectCheck[];
   native_task_checks: {
     claimed: Array<{
       task_id: string;
@@ -41,7 +53,7 @@ export interface TeambitionManagementRollbackPreview {
   };
   default_status_changes: Array<{
     stage: TeambitionIssueStage;
-    previous_status_id: string;
+    previous_status_id: string | null;
     next_status_id: string | null;
     reason: 'deployment_default_changed' | 'shared_mapping_changed' | 'target_changed';
   }>;
@@ -68,7 +80,7 @@ export interface TeambitionManagementRollbackResult {
   invalidated_association_generation: number;
   organization_id: string;
   project_ids: string[];
-  default_project_id: string;
+  default_project_id: string | null;
   grants_removed: number;
   session_handoff: {
     required: boolean;
@@ -87,10 +99,12 @@ export interface TeambitionManagementRollbackResult {
 
 export interface TeambitionManagementRollbackCommitInput {
   request_id: string;
-  expected_configuration_revision: number;
+  expected_revision: number;
   expected_migration_request_id: string;
   expected_organization_id: string;
   expected_project_ids: string[];
+  expected_default_project_id: string | null;
+  expected_status_map: TeambitionStatusMap;
   confirmed_project_ids: string[];
   pending_write_confirmation_ids: string[];
   pending_write_reason?: string;
@@ -114,12 +128,10 @@ async function post<T>(
   signal?: AbortSignal,
   requestId?: string,
 ): Promise<T> {
-  const session = getPanelSession();
-  if (!session) throw new ApiError(401, 'Unauthorized', 'no active panel session');
   const response = await request<MetaEnvelope<T>>(
     'POST',
     `${API_BASE}${path}`,
-    { ...body, instance_id: session.instanceId, team_id: teamId },
+    { ...body, team_id: teamId },
     identityHeaders(requestId),
     { signal },
   );
@@ -187,17 +199,24 @@ function sameIds(left: string[], right: string[]): boolean {
     new Set(right).size === right.length && left.every((item) => right.includes(item));
 }
 
-function parseProjectChecks(value: unknown): TeambitionMigrationProjectCheck[] {
+function parseProjectChecks(value: unknown): TeambitionRollbackProjectCheck[] {
   return objectArray(value, 'project_checks').map((item, index) => {
     const label = `project_checks[${index}]`;
     return {
       project_id: stringValue(item.project_id, `${label}.project_id`),
-      active_claims: objectArray(item.active_claims, `${label}.active_claims`).map((claim, claimIndex) => ({
-        task_id: stringValue(claim.task_id, `${label}.active_claims[${claimIndex}].task_id`),
-        agent_id: claim.agent_id === null || claim.agent_id === undefined
-          ? null
-          : stringValue(claim.agent_id, `${label}.active_claims[${claimIndex}].agent_id`),
-      })),
+      active_claims: objectArray(item.active_claims, `${label}.active_claims`).map((claim, claimIndex) => {
+        const claimLabel = `${label}.active_claims[${claimIndex}]`;
+        if (claim.state !== 'claimed') throw new Error(`Invalid Teambition rollback response field: ${claimLabel}.state`);
+        return {
+          task_id: stringValue(claim.task_id, `${claimLabel}.task_id`),
+          external_id: stringValue(claim.external_id, `${claimLabel}.external_id`),
+          agent_id: stringValue(claim.agent_id, `${claimLabel}.agent_id`),
+          user_id: stringValue(claim.user_id, `${claimLabel}.user_id`),
+          state: 'claimed' as const,
+          claimed_at: stringValue(claim.claimed_at, `${claimLabel}.claimed_at`),
+          updated_at: stringValue(claim.updated_at, `${claimLabel}.updated_at`),
+        };
+      }),
       pending_writes: objectArray(item.pending_writes, `${label}.pending_writes`).map<TeambitionMigrationPendingWrite>(
         (write, writeIndex) => {
           const writeLabel = `${label}.pending_writes[${writeIndex}]`;
@@ -237,6 +256,7 @@ function parsePreview(value: unknown): TeambitionManagementRollbackPreview {
     throw new Error('Invalid Teambition rollback page state');
   }
   const marker = objectValue(preview.migration_marker, 'migration_marker');
+  if (marker.source !== 'deployment') throw new Error('Invalid Teambition rollback migration marker source');
   const deployment = objectValue(preview.deployment, 'deployment');
   const nativeChecks = objectValue(preview.native_task_checks, 'native_task_checks');
   const history = objectValue(preview.history, 'history');
@@ -276,9 +296,7 @@ function parsePreview(value: unknown): TeambitionManagementRollbackPreview {
         task_id: stringValue(claim.task_id, `native_task_checks.claimed[${index}].task_id`),
         title: stringValue(claim.title, `native_task_checks.claimed[${index}].title`),
         stage: stageValue(claim.stage, `native_task_checks.claimed[${index}].stage`),
-        assignee_agent_id: claim.assignee_agent_id === null
-          ? null
-          : stringValue(claim.assignee_agent_id, `native_task_checks.claimed[${index}].assignee_agent_id`),
+        assignee_agent_id: stringValue(claim.assignee_agent_id, `native_task_checks.claimed[${index}].assignee_agent_id`),
       })),
       unclaimed_bound_count: numberValue(nativeChecks.unclaimed_bound_count, 'native_task_checks.unclaimed_bound_count'),
       session_count: numberValue(nativeChecks.session_count, 'native_task_checks.session_count'),
@@ -290,7 +308,7 @@ function parsePreview(value: unknown): TeambitionManagementRollbackPreview {
       }
       return {
         stage: stageValue(item.stage, `${label}.stage`),
-        previous_status_id: stringValue(item.previous_status_id, `${label}.previous_status_id`),
+        previous_status_id: nullableStringValue(item.previous_status_id, `${label}.previous_status_id`),
         next_status_id: nullableStringValue(item.next_status_id, `${label}.next_status_id`),
         reason: item.reason as TeambitionManagementRollbackPreview['default_status_changes'][number]['reason'],
       };
@@ -333,6 +351,7 @@ export const teambitionManagementRollbackApi = {
       result.previous_revision !== preview.configuration_revision ||
       result.invalidated_association_generation !== preview.association_generation ||
       result.organization_id !== input.expected_organization_id ||
+      result.default_project_id !== input.expected_default_project_id ||
       !sameIds(projectIds, input.expected_project_ids) ||
       audit.request_id !== input.request_id ||
       audit.action !== 'rollback_management' ||
@@ -353,7 +372,7 @@ export const teambitionManagementRollbackApi = {
       ),
       organization_id: input.expected_organization_id,
       project_ids: projectIds,
-      default_project_id: stringValue(result.default_project_id, 'default_project_id'),
+      default_project_id: nullableStringValue(result.default_project_id, 'default_project_id'),
       grants_removed: numberValue(result.grants_removed, 'grants_removed'),
       session_handoff: {
         required: booleanValue(handoff.required, 'session_handoff.required'),
