@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Alert, Button, Form, Input } from 'tea-component';
-import { ArrowRightLeft, Check, ExternalLink, FileSearch, Link2, RefreshCw, Unlink, X } from 'lucide-react';
+import { ArrowRightLeft, Check, ExternalLink, FileSearch, Link2, RefreshCw, RotateCcw, Unlink, X } from 'lucide-react';
 import {
   teambitionActivationApi,
   teambitionAdminApi,
@@ -16,6 +16,7 @@ import TeambitionActivationDialog from './TeambitionActivationDialog';
 import TeambitionChangeImpactDialog from './TeambitionChangeImpactDialog';
 import TeambitionProjectChangeDialog from './TeambitionProjectChangeDialog';
 import TeambitionManagementMigrationDialog from './TeambitionManagementMigrationDialog';
+import TeambitionManagementRollbackDialog from './TeambitionManagementRollbackDialog';
 import type { TeambitionChangeTargetPreview } from './teambition-change-impact-api';
 import TeambitionStatusDefaults from './TeambitionStatusDefaults';
 import TeambitionStatusMapping from './TeambitionStatusMapping';
@@ -139,6 +140,7 @@ export default function TeambitionTaskSourceSection({ teamId }: { teamId: string
   const [changeImpactOpen, setChangeImpactOpen] = useState(false);
   const [changeTargetOpen, setChangeTargetOpen] = useState(false);
   const [migrationOpen, setMigrationOpen] = useState(false);
+  const [rollbackOpen, setRollbackOpen] = useState(false);
   const [changeScope, setChangeScope] = useState<{
     teamId: string;
     revision: number;
@@ -417,6 +419,7 @@ export default function TeambitionTaskSourceSection({ teamId }: { teamId: string
             setChangeImpactOpen(false);
             setChangeTargetOpen(false);
             setMigrationOpen(false);
+            setRollbackOpen(false);
             setChangeScope(null);
             clearChangeCandidate();
             setDisconnectScope(null);
@@ -463,6 +466,19 @@ export default function TeambitionTaskSourceSection({ teamId }: { teamId: string
                     }}
                   >
                     <ArrowRightLeft size={14} /> {zh ? '迁移到页面管理' : 'Migrate to page management'}
+                  </Button>
+                )}
+                {status.management_source === 'page' && status.can_manage && status.migration_marker?.request_id && (
+                  <Button
+                    type="text"
+                    className="_memory-task-source-migration-link"
+                    disabled={busy || status.configuration_revision === undefined}
+                    onClick={() => {
+                      setActivationNotice('');
+                      setRollbackOpen(true);
+                    }}
+                  >
+                    <RotateCcw size={14} /> {zh ? '恢复部署管理' : 'Restore deployment management'}
                   </Button>
                 )}
               </dd>
@@ -697,6 +713,26 @@ export default function TeambitionTaskSourceSection({ teamId }: { teamId: string
               zh
                 ? `已迁移到页面管理，仅保留 ${result.default_project_id}，配置版本 ${result.configuration_revision}，请求编号 ${result.audit.request_id}。${result.status_mapping.state === 'published' ? '已采用现有共享映射。' : '原部署映射已保留为草稿，尚未生效，可在共享状态映射中核对并发布。'}移除项目的旧会话须重新选择任务或暂不绑定。`
                 : `Migrated to page management with only ${result.default_project_id} at revision ${result.configuration_revision}. Request ${result.audit.request_id}. ${result.status_mapping.state === 'published' ? 'The existing shared mapping is active.' : 'The deployment mapping is retained as an inactive draft. Review and publish it in Shared status mapping.'} Old sessions for removed projects require a current task selection or no task before continuing.`,
+            );
+            refreshStatusDefaults();
+            await loadStatus();
+          }}
+        />
+      )}
+      {rollbackOpen && status?.management_source === 'page' && status.can_manage && status.migration_marker?.request_id && (
+        <TeambitionManagementRollbackDialog
+          teamId={teamId}
+          onClose={() => setRollbackOpen(false)}
+          onResultUnknown={async () => {
+            setRollbackOpen(false);
+            await loadStatus();
+          }}
+          onSucceeded={async (result) => {
+            setRollbackOpen(false);
+            setActivationNotice(
+              zh
+                ? `已恢复部署管理，默认项目 ${result.default_project_id}，配置版本 ${result.configuration_revision}，请求编号 ${result.audit.request_id}。已清除的个人授权不会恢复，请按本人权限重新授权；旧会话仅供追溯，继续工作前请重新选择任务或暂不绑定。`
+                : `Deployment management is active with default project ${result.default_project_id} at revision ${result.configuration_revision}. Request ${result.audit.request_id}. Cleared personal authorizations were not restored. Authorize again with your own permissions. Old sessions remain historical context; select a current task or no task before continuing.`,
             );
             refreshStatusDefaults();
             await loadStatus();

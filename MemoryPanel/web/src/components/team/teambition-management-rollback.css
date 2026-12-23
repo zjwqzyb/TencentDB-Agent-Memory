@@ -1,0 +1,95 @@
+.tb-management-rollback-target {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px 20px;
+  margin: 0;
+  padding: 12px 0;
+  border-top: 1px solid var(--tea-color-border-secondary-default);
+  border-bottom: 1px solid var(--tea-color-border-secondary-default);
+}
+
+.tb-management-rollback-target dt,
+.tb-management-rollback-native dt {
+  color: var(--tea-color-text-tertiary);
+  font-size: 12px;
+}
+
+.tb-management-rollback-target dd,
+.tb-management-rollback-native dd {
+  margin: 4px 0 0;
+  color: var(--tea-color-text-primary);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.tb-management-rollback-target code,
+.tb-management-rollback-check code,
+.tb-management-rollback-defaults code {
+  font-family: var(--font-mono);
+  overflow-wrap: anywhere;
+}
+
+.tb-management-rollback-native > dl {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  margin: 0;
+}
+
+.tb-management-rollback-native dd[data-state='blocked'] {
+  color: #a43c0b;
+  font-weight: 600;
+}
+
+.tb-management-rollback-native .tea-alert strong,
+.tb-management-rollback-native .tea-alert span {
+  display: block;
+  line-height: 20px;
+}
+
+.tb-management-rollback-defaults {
+  border-top: 1px solid var(--tea-color-border-secondary-default);
+}
+
+.tb-management-rollback-defaults > div {
+  display: grid;
+  grid-template-columns: minmax(90px, 0.8fr) minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--tea-color-border-secondary-default);
+}
+
+.tb-management-rollback-defaults small {
+  grid-column: 1 / -1;
+  color: var(--tea-color-text-secondary);
+  font-size: 12px;
+}
+
+.tb-management-rollback-muted {
+  margin: 0;
+  color: var(--tea-color-text-secondary);
+  font-size: 12px;
+  line-height: 20px;
+}
+
+@media (max-width: 760px) {
+  .tb-management-rollback-target,
+  .tb-management-rollback-native > dl {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .tb-management-rollback-defaults > div {
+    grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  }
+
+  .tb-management-rollback-defaults strong,
+  .tb-management-rollback-defaults small {
+    grid-column: 1 / -1;
+  }
+
+  .tb-management-rollback-modal .tb-management-rollback-confirm {
+    flex-basis: 100%;
+    justify-content: center;
+  }
+}

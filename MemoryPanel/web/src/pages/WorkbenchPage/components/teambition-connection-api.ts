@@ -68,6 +68,12 @@ export interface TeambitionManagementStatus {
   default_project_id: string | null;
   candidate: TeambitionCandidate | null;
   configuration_revision?: number;
+  association_generation?: number;
+  migration_marker?: {
+    source: 'deployment';
+    from_project_ids: string[];
+    request_id: string;
+  };
   project?: TeambitionCandidateProject | null;
   project_ids?: string[];
 }
@@ -1138,6 +1144,19 @@ function parseManagementStatus(value: unknown): TeambitionManagementStatus {
   const projectIds = status.project_ids === undefined
     ? undefined
     : stringArray(status.project_ids, 'project_ids');
+  const migrationMarker = status.migration_marker === undefined
+    ? undefined
+    : (() => {
+        const marker = objectValue(status.migration_marker, 'migration_marker');
+        if (marker.source !== 'deployment') {
+          throw new Error('Invalid Teambition response field: migration_marker.source');
+        }
+        return {
+          source: 'deployment' as const,
+          from_project_ids: stringArray(marker.from_project_ids, 'migration_marker.from_project_ids'),
+          request_id: stringValue(marker.request_id, 'migration_marker.request_id'),
+        };
+      })();
   if (
     defaultProjectId !== null &&
     (typeof defaultProjectId !== 'string' || !defaultProjectId.trim())
@@ -1156,6 +1175,7 @@ function parseManagementStatus(value: unknown): TeambitionManagementStatus {
     default_project_id: defaultProjectId,
     candidate: status.candidate === null ? null : parseCandidate(status.candidate),
     ...(configurationRevision === undefined ? {} : { configuration_revision: configurationRevision }),
+    ...(migrationMarker === undefined ? {} : { migration_marker: migrationMarker }),
     ...(project === undefined ? {} : { project }),
     ...(projectIds === undefined ? {} : { project_ids: projectIds }),
   };
