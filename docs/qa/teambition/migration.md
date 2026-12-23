@@ -1,10 +1,10 @@
 # Teambition 接入：自助任务来源、历史映射、迁移与回滚
 
-2026-12-19 首版 · 2026-12-23 补充页面管理 · 当前部署状态须另行核验
+2026-12-19 首版 · 2026-12-23 补充页面管理
 
-接入 Teambition 的团队把任务主数据放在 TB。Memhub 保留稳定的内部 `task-tb-` ID、本人 Agent 链接、会话、记忆和证据，历史 `task-*` ID 通过迁移映射解析到同一个 TB 任务，并反向保留在绑定记录里供追溯。团队所有者或管理员可以在页面验证已有项目并激活，也可把部署配置团队迁移为页面管理。本文只覆盖接入和迁移操作，个人授权基础见 [personal-authorization.md](personal-authorization.md)。
+接入 Teambition 的团队把任务主数据放在 TB。Memhub 保留稳定的内部 `task-tb-` ID、本人 Agent 链接、会话、记忆和证据，历史 `task-*` ID 通过迁移映射解析到同一个 TB 任务，并反向保留在绑定记录里供追溯。团队所有者或管理员可以在页面验证已有项目并激活，也可把部署配置团队迁移为页面管理。本文只覆盖接入和迁移操作，个人授权基础见 [personal-authorization.md](personal-authorization.md)。本次隔离验收见 [验收报告](tb64-acceptance.md)。
 
-本文是操作规程，不是生产验收记录。验收结论以 `./tb64-acceptance.md` 为准；本文只记录操作步骤和本轮专项测试，不把单一分支未执行的检查写成项目结论。
+本文是操作规程，不是生产验收记录。验收结论以 [验收报告](tb64-acceptance.md) 为准；本文只记录操作步骤和本轮专项测试，不把单一分支未执行的检查写成项目结论。
 
 ## 页面自助接入
 
@@ -109,7 +109,11 @@ PANEL_TEAMBITION_SECRET_FILE=/data/secrets/panel-teambition-secret
 | 本地 Markdown 相对链接 | PASS | 检查 `README.deployment.md`、`agents/codex/mcp-hooks/README.md`、`docs/agents/issue-tracker.md`、`docs/qa/teambition/migration.md` |
 | 浏览器主集成 | PASS | 结论见 `./tb64-acceptance.md` |
 | 跨副本部署 | 另有专项验收 | 结论见 `./tb64-acceptance.md` |
-| 生产升级与回滚 | NOT_RUN | 本分支未执行，结论以 `./tb64-acceptance.md` 为准 |
+| 生产升级与回滚 | NOT_RUN | 结论以 [验收报告](tb64-acceptance.md) 为准 |
+
+## 早期试点历史验证
+
+以下为 2026-12-19 早期试点记录，与本次隔离验收分开阅读。
 
 | 项目 | 结果 |
 | --- | --- |
