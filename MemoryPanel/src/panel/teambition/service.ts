@@ -720,7 +720,7 @@ export class PanelTeambitionService {
             projectId: input.targetProjectId,
             expectedRevision: input.expectedStatusMappingRevision,
           });
-          if (mapping.state !== initialMapping.state || mapping.revision !== initialMapping.revision) {
+          if (mapping.revision !== initialMapping.revision) {
             throw new PanelTeambitionError('TB_STATUS_MAPPING_CHANGED', 409, 'request_failed');
           }
           const checks = await this.managementMigrationProjectChecks(
@@ -758,7 +758,7 @@ export class PanelTeambitionService {
       status_mapping: {
         state: finalMapping.state,
         revision: finalMapping.revision,
-        status_map: finalMapping.statusMap,
+        status_map: finalMapping.status_map,
       },
       audit: this.auditView(this.configurationStore.auditsFor(
         caller.instanceId,
@@ -830,7 +830,7 @@ export class PanelTeambitionService {
     deployment: PanelTeambitionTeamScope,
     targetProjectId: string,
   ): Promise<TeambitionManagementMigrationStatusMappingView> {
-    return await this.statusMappings.viewForMigration({
+    const view = await this.statusMappings.viewForMigration({
       instanceId: caller.instanceId,
       teamId: caller.teamId,
       organizationId: deployment.organizationId,
@@ -838,6 +838,15 @@ export class PanelTeambitionService {
       deploymentStatusMap: (deployment.statusMap ?? {}) as Record<string, TeambitionIssueStage>,
       teamDefaults: this.teamStatusDefaults(caller),
     });
+    const record = this.configurationStore.get(caller.instanceId, caller.teamId);
+    if (!record && view.state === 'draft') {
+      return {
+        ...view,
+        state: 'unpublished' as const,
+        draft_status_map: null,
+      };
+    }
+    return view;
   }
 
   private teamStatusDefaults(
