@@ -64,6 +64,27 @@ let teambitionStatus: Record<string, unknown> = {
 };
 let teambitionProjectId = "tb-project";
 
+function buildMemorySessionBindings() {
+  const records = new Map<string, Record<string, unknown>>();
+  const key = (input: Record<string, unknown>) =>
+    JSON.stringify([
+      input.instance_id ?? input.instanceId,
+      input.team_id ?? input.teamId,
+      input.user_id ?? input.userId,
+      input.agent_id ?? input.agentId,
+      input.session_id ?? input.sessionId,
+    ]);
+  return {
+    get: (input: Record<string, unknown>) =>
+      records.get(key(input)) ? { ...records.get(key(input))! } : null,
+    save: async (input: Record<string, unknown>) => {
+      const record = { ...input, version: 1 };
+      records.set(key(input), record);
+      return record;
+    },
+  };
+}
+
 beforeEach(() => {
   kernelCalls = [];
   taskTeams = { "task-local-1": teamId, "task-local-2": teamId, "task-other-team": "team-b" };
@@ -205,6 +226,7 @@ function buildPanel() {
   );
 
   const status = vi.fn(async () => ({ ...teambitionStatus }));
+  const memorySessionBindings = buildMemorySessionBindings();
 
   const deps = {
     instanceRegistry: { resolve: (id: string) => ({ instance_id: id }) },
@@ -212,11 +234,12 @@ function buildPanel() {
     kernelHttp: { postEnvelope },
     userIdResolver: { warm: vi.fn() },
     teambition: { collaboration: { trace }, status },
+    memorySessionBindings,
     config: { auth: { sessionSecure: true } },
   } as unknown as PanelDeps;
   const app = new Hono();
   registerChatMemoryRoutes(app, deps);
-  return { app, invoke, postEnvelope, trace, status };
+  return { app, invoke, postEnvelope, trace, status, memorySessionBindings };
 }
 
 function post(
@@ -300,11 +323,22 @@ it("authorizes a Teambition task through the local binding trace", async () => {
     association_generation: 1,
     configuration_revision: 1,
   };
+  const bound = await post(app, "/chat-memory/session/bind", {
+    team_id: teamId,
+    agent_id: agentId,
+    task_id: tbTaskId,
+    session_id: "binding-s1",
+  });
+  expect(bound.status).toBe(200);
+  expect(await bound.json()).toMatchObject({
+    data: { bound: true, task_source: "teambition", project_id: teambitionProjectId },
+  });
   const response = await post(app, "/chat-memory/import", {
     team_id: teamId,
     agent_id: agentId,
     task_id: tbTaskId,
-    association_generation: 1,
+    association_generation: 999,
+    binding_session_id: "binding-s1",
     session_id: "s1",
     messages: [{ role: "user", content: "hello" }],
   });
@@ -344,6 +378,20 @@ it("rejects an old Teambition generation before writing memory", async () => {
     configured: true,
     connected: true,
     default_project_id: teambitionProjectId,
+    association_generation: 1,
+    configuration_revision: 1,
+  };
+  const bound = await post(app, "/chat-memory/session/bind", {
+    team_id: teamId,
+    agent_id: agentId,
+    task_id: tbTaskId,
+    session_id: "binding-s1",
+  });
+  expect(bound.status).toBe(200);
+  teambitionStatus = {
+    configured: true,
+    connected: true,
+    default_project_id: teambitionProjectId,
     association_generation: 3,
     configuration_revision: 3,
   };
@@ -351,7 +399,8 @@ it("rejects an old Teambition generation before writing memory", async () => {
     team_id: teamId,
     agent_id: agentId,
     task_id: tbTaskId,
-    association_generation: 1,
+    association_generation: 3,
+    binding_session_id: "binding-s1",
     session_id: "s1",
     messages: [{ role: "user", content: "hello" }],
   });
@@ -362,6 +411,19 @@ it("rejects an old Teambition generation before writing memory", async () => {
 
 it("rejects a local task after the team switches to Teambition", async () => {
   const { app } = buildPanel();
+  teambitionStatus = {
+    configured: false,
+    connected: false,
+    association_generation: 1,
+    configuration_revision: 1,
+  };
+  const bound = await post(app, "/chat-memory/session/bind", {
+    team_id: teamId,
+    agent_id: agentId,
+    task_id: "task-local-1",
+    session_id: "binding-s1",
+  });
+  expect(bound.status).toBe(200);
   teambitionStatus = {
     configured: true,
     connected: true,
@@ -374,6 +436,7 @@ it("rejects a local task after the team switches to Teambition", async () => {
     agent_id: agentId,
     task_id: "task-local-1",
     association_generation: 1,
+    binding_session_id: "binding-s1",
     session_id: "s1",
     messages: [{ role: "user", content: "hello" }],
   });
@@ -387,6 +450,19 @@ it("rejects an old native binding after disconnect exposes a generation", async 
   teambitionStatus = {
     configured: false,
     connected: false,
+    association_generation: 1,
+    configuration_revision: 1,
+  };
+  const bound = await post(app, "/chat-memory/session/bind", {
+    team_id: teamId,
+    agent_id: agentId,
+    task_id: "task-local-1",
+    session_id: "binding-s1",
+  });
+  expect(bound.status).toBe(200);
+  teambitionStatus = {
+    configured: false,
+    connected: false,
     association_generation: 4,
     configuration_revision: 4,
   };
@@ -394,7 +470,8 @@ it("rejects an old native binding after disconnect exposes a generation", async 
     team_id: teamId,
     agent_id: agentId,
     task_id: "task-local-1",
-    association_generation: 1,
+    association_generation: 4,
+    binding_session_id: "binding-s1",
     session_id: "s1",
     messages: [{ role: "user", content: "hello" }],
   });

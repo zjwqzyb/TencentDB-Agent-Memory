@@ -17,7 +17,7 @@
  *   数据面层（/layer、/import）走 `deps.kernelHttp.postEnvelope('/v3/...', body, cred)`。
  *   面板层职责：拼装 caller header、聚合多次调用、权限/类型/借入 ≤ 2 校验。
  *
- * 12 endpoints（与前端 web/src/components/ChatMemoryPanel.tsx 3 tab 对应）：
+ * 13 endpoints（与前端 web/src/components/ChatMemoryPanel.tsx 3 tab 对应）：
  *   POST /chat-memory/team-assets     团队 tab（visibility=team 且非 me owner）
  *   POST /chat-memory/agent-fixed     固定资产 tab（选中 agent 的 fixed_assets）
  *   POST /chat-memory/my-agents       我的资产分配 tab（我 owner 的 agent 列表）
@@ -44,6 +44,7 @@ import { MAX_IMPORTED_AGENTS } from "../../domain/chat-memory-governance.js";
 import { newExternalAssetId } from "../../domain/asset-id.js";
 import { fetchAllMetaListItems } from "./knowledge/common.js";
 import { PanelTeambitionError } from "../../teambition/contracts.js";
+import type { MemorySessionBindingRecord } from "../../teambition/memory-session-binding-store.js";
 
 /**
  * 归一化详情页时间筛选器传来的 time_start / time_end。
@@ -467,7 +468,108 @@ export function registerChatMemoryRoutes(api: Hono, deps: PanelDeps): void {
     );
   });
 
-  // ── 4.10 导入历史对话到 agent 记忆池 ──────────────────────
+  // ── 4.10 记录 Codex 会话的任务来源绑定 ──────────────────────
+  //
+  // POST /chat-memory/session/bind
+  //
+  // MCP 在任务选择成功后调用。Panel 重新读取当前任务来源、校验 Agent 归属和
+  // 任务链接，然后才把会话与服务端观测到的来源身份写入专用存储。客户端不能
+  // 通过请求体声明当前代际或项目。
+  api.post(
+    "/chat-memory/session/bind",
+    validatePanelMetaHeaders(deps),
+    async (c) => {
+      const ctx = buildCtx(c);
+      const body = await readJson(c);
+      const teamId = requiredTeamId(body);
+      const agentId = typeof body?.agent_id === "string" ? body.agent_id : "";
+      const sessionId = typeof body?.session_id === "string" ? body.session_id.trim() : "";
+      const taskId = typeof body?.task_id === "string" ? body.task_id.trim() : "";
+      if (!teamId) return respondControlError(c, 400, "MISSING_TEAM_ID");
+      if (!agentId) return respondControlError(c, 400, "MISSING_AGENT_ID");
+      if (!sessionId) return respondControlError(c, 400, "MISSING_SESSION_ID");
+      if (!taskId) return respondControlError(c, 400, "MISSING_TASK_ID");
+      if (taskId.length > 200 || /\s/.test(taskId) || /\s/.test(sessionId)) {
+        return respondControlError(c, 400, "INVALID_SESSION_BINDING");
+      }
+
+      const meUserId = await resolveCallerUserId(deps, ctx);
+      if (!meUserId) return respondControlError(c, 401, "INVALID_USER_KEY");
+      c.set("resolvedUserId", meUserId);
+      const agentEnv = await deps.metaKernel.invoke("agent/get", { agent_id: agentId }, ctx);
+      if (agentEnv.code === 404 || (agentEnv.code === 0 && !agentEnv.data)) {
+        return respondControlError(c, 404, "AGENT_NOT_FOUND");
+      }
+      if (agentEnv.code !== 0) return respondEnvelope(c, agentEnv);
+      const agent = agentEnv.data as AgentRaw;
+      if (agent.team_id !== teamId) return respondControlError(c, 400, "AGENT_NOT_IN_TEAM");
+      if (agent.owner_user_id !== meUserId) return respondControlError(c, 403, "NOT_YOUR_AGENT");
+
+      let source: MemoryTaskSourceSnapshot;
+      try {
+        source = await readCurrentMemoryTaskSource(deps, ctx, teamId);
+      } catch (error) {
+        if (error instanceof PanelTeambitionError) {
+          return respondControlError(c, error.status, error.code);
+        }
+        throw error;
+      }
+      const isTeambitionTask = taskId.startsWith("task-tb-");
+      if (source.taskSource === "teambition" !== isTeambitionTask) {
+        return respondControlError(c, 409, "TB_TASK_SOURCE_CHANGED");
+      }
+      const auth = await authorizeMemoryTask(deps, ctx, { teamId, agentId, taskId });
+      if (!auth.ok) {
+        if ("envelope" in auth) return respondEnvelope(c, auth.envelope);
+        return respondControlError(c, auth.status, auth.code);
+      }
+      if (source.taskSource === "teambition") {
+        const traceProjectId = auth.trace?.external?.project_id;
+        if (typeof traceProjectId !== "string" || !traceProjectId) {
+          return respondControlError(c, 500, "TB_TASK_SOURCE_INVALID");
+        }
+        if (traceProjectId !== source.projectId) {
+          return respondControlError(c, 403, "TB_CROSS_PROJECT");
+        }
+      }
+
+      const now = new Date().toISOString();
+      try {
+        await deps.memorySessionBindings.save({
+          instanceId: ctx.instanceId,
+          teamId,
+          userId: meUserId,
+          agentId,
+          sessionId,
+          taskId,
+          taskSource: source.taskSource,
+          projectId: source.projectId,
+          ...(source.associationGeneration === undefined
+            ? {}
+            : { associationGeneration: source.associationGeneration }),
+          ...(source.configurationRevision === undefined
+            ? {}
+            : { configurationRevision: source.configurationRevision }),
+          now,
+        });
+      } catch {
+        return respondControlError(c, 500, "MEMORY_SESSION_BINDING_STORE_FAILED");
+      }
+      return respondEnvelope(
+        c,
+        okEnvelope(c, {
+          bound: true,
+          task_source: source.taskSource,
+          project_id: source.projectId,
+          ...(source.associationGeneration === undefined
+            ? {}
+            : { association_generation: source.associationGeneration }),
+        }),
+      );
+    },
+  );
+
+  // ── 4.11 导入历史对话到 agent 记忆池 ──────────────────────
   //
   // POST /chat-memory/import  body: { team_id, agent_id, session_id?, messages: [{role, content, ts?}] }
   //
@@ -544,20 +646,18 @@ export function registerChatMemoryRoutes(api: Hono, deps: PanelDeps): void {
       return respondControlError(c, 400, "INVALID_TASK_ID");
     }
     const taskId = typeof body?.task_id === "string" ? body.task_id.trim() : "";
-    if (
-      body?.association_generation !== undefined &&
-      (typeof body.association_generation !== "number" ||
-        !Number.isInteger(body.association_generation) ||
-        body.association_generation < 1)
-    ) {
-      return respondControlError(c, 400, "INVALID_ASSOCIATION_GENERATION");
+    const bindingSessionId =
+      typeof body?.binding_session_id === "string" ? body.binding_session_id.trim() : "";
+    if (bindingSessionId && (bindingSessionId.length > 200 || /\s/.test(bindingSessionId))) {
+      return respondControlError(c, 400, "INVALID_BINDING_SESSION_ID");
     }
     if (taskId) {
       const auth = await authorizeMemoryImportTask(deps, ctx, {
         teamId,
         agentId,
         taskId,
-        associationGeneration: body?.association_generation,
+        userId: meUserId,
+        bindingSessionId,
       });
       if (!auth.ok) {
         if ("envelope" in auth) return respondEnvelope(c, auth.envelope);
@@ -2100,6 +2200,7 @@ interface MemoryTaskSourceSnapshot {
   taskSource: "native" | "teambition";
   projectId: string | null;
   associationGeneration?: number;
+  configurationRevision?: number;
 }
 
 async function readCurrentMemoryTaskSource(
@@ -2115,20 +2216,35 @@ async function readCurrentMemoryTaskSource(
     userKey: ctx.userKey ?? "",
     teamId,
   });
+  const projectId = status.default_project_id ?? null;
+  if (status.configured && (typeof projectId !== "string" || !projectId)) {
+    throw new PanelTeambitionError("TB_TASK_SOURCE_INVALID", 500);
+  }
+  if (!status.configured && status.default_project_id !== undefined) {
+    throw new PanelTeambitionError("TB_TASK_SOURCE_INVALID", 500);
+  }
+  const hasValidGeneration =
+    status.association_generation === undefined ||
+    (Number.isInteger(status.association_generation) && status.association_generation >= 1);
+  const hasValidRevision =
+    status.configuration_revision === undefined ||
+    (Number.isInteger(status.configuration_revision) && status.configuration_revision >= 1);
+  if (!hasValidGeneration || !hasValidRevision) {
+    throw new PanelTeambitionError("TB_TASK_SOURCE_INVALID", 500);
+  }
   if (status.configured) {
-    if (typeof status.default_project_id !== "string" || !status.default_project_id) {
-      throw new PanelTeambitionError("TB_TASK_SOURCE_INVALID", 500);
-    }
     return {
       taskSource: "teambition",
-      projectId: status.default_project_id,
+      projectId,
       associationGeneration: status.association_generation,
+      configurationRevision: status.configuration_revision,
     };
   }
   return {
     taskSource: "native",
     projectId: null,
     associationGeneration: status.association_generation,
+    configurationRevision: status.configuration_revision,
   };
 }
 
@@ -2139,7 +2255,8 @@ async function authorizeMemoryImportTask(
     teamId: string;
     agentId: string;
     taskId: string;
-    associationGeneration?: unknown;
+    userId: string;
+    bindingSessionId: string;
   },
 ): Promise<MemoryTaskAuthorization> {
   let source: MemoryTaskSourceSnapshot;
@@ -2155,15 +2272,36 @@ async function authorizeMemoryImportTask(
   if (source.taskSource === "teambition" !== isTeambitionTask) {
     return { ok: false, status: 409, code: "TB_TASK_SOURCE_CHANGED" };
   }
-  if (source.associationGeneration !== undefined) {
-    if (
-      typeof input.associationGeneration !== "number" ||
-      !Number.isInteger(input.associationGeneration) ||
-      input.associationGeneration < 1 ||
-      input.associationGeneration !== source.associationGeneration
-    ) {
-      return { ok: false, status: 409, code: "TB_ASSOCIATION_GENERATION_CHANGED" };
+  let binding: MemorySessionBindingRecord | null = null;
+  if (input.bindingSessionId) {
+    try {
+      binding = deps.memorySessionBindings.get({
+        instanceId: ctx.instanceId,
+        teamId: input.teamId,
+        userId: input.userId,
+        agentId: input.agentId,
+        sessionId: input.bindingSessionId,
+      });
+    } catch {
+      return { ok: false, status: 500, code: "MEMORY_SESSION_BINDING_STORE_FAILED" };
     }
+    if (!binding) {
+      return { ok: false, status: 404, code: "TB_SESSION_BINDING_NOT_FOUND" };
+    }
+    if (
+      binding.taskId !== input.taskId ||
+      binding.taskSource !== source.taskSource ||
+      binding.projectId !== source.projectId
+    ) {
+      return { ok: false, status: 409, code: "TB_BINDING_SOURCE_CHANGED" };
+    }
+  }
+  if (
+    source.associationGeneration !== undefined &&
+    input.bindingSessionId &&
+    binding?.associationGeneration !== source.associationGeneration
+  ) {
+    return { ok: false, status: 409, code: "TB_ASSOCIATION_GENERATION_CHANGED" };
   }
   const auth = await authorizeMemoryTask(deps, ctx, {
     teamId: input.teamId,

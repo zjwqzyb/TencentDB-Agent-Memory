@@ -99,6 +99,7 @@ class TeambitionFakeMixin:
         self.tb_commit_before_error = False
         self.tb_comment_receipts = set()
         self.tb_memory_imports = []
+        self.tb_memory_session_binds = []
         self.tb_memory_searches = []
         self.tb_memory_layers = []
         self.tb_skill_archives = []
@@ -156,6 +157,9 @@ class TeambitionFakeMixin:
         if path == "chat-memory/import":
             self.tb_memory_imports.append(dict(body))
             return {"accepted_count": len(body.get("messages", []))}
+        if path == "chat-memory/session/bind":
+            self.tb_memory_session_binds.append(dict(body))
+            return {"bound": True}
         if path == "chat-memory/search":
             self.tb_memory_searches.append(dict(body))
             return {"items": [], "total": 0}
@@ -1032,6 +1036,7 @@ class TeambitionSelectionTests(TeambitionFakeMixin, unittest.TestCase):
         )
         self.assertEqual(self.tb_memory_imports[-1]["task_id"], old)
         self.assertEqual(self.tb_memory_imports[-1]["session_id"], "codex-tb-test-g2")
+        self.assertEqual(self.tb_memory_imports[-1]["binding_session_id"], "tb-test")
         self.assertEqual(
             self.tb_memory_imports[-1]["association_generation"], 5
         )

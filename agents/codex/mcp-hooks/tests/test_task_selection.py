@@ -71,6 +71,8 @@ class TaskSelectionTests(unittest.TestCase):
             }
         if path in ("knowledge/agent-fixed", "skill/list", "chat-memory/agent-fixed"):
             return {"items": []}
+        if path == "chat-memory/session/bind":
+            return {"bound": True}
         raise AssertionError(path)
 
     def call(self, op, **kwargs):
