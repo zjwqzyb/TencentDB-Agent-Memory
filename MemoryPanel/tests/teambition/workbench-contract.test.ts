@@ -6,6 +6,7 @@ import {
   safeTeambitionTaskUrl,
   teambitionAdminApi,
   teambitionConnectionApi,
+  teambitionStatusDefaultsApi,
 } from '../../web/src/pages/WorkbenchPage/components/teambition-connection-api.js';
 import {
   DEFAULT_UPDATED,
@@ -229,6 +230,130 @@ describe('Teambition workbench frontend contract', () => {
     await expect(teambitionConnectionApi.status(TEAM)).resolves.toEqual({
       configured: false,
       connected: false,
+    });
+  });
+
+  it('lets a team manage its own default writeback status within the shared mapping', async () => {
+    const harness = createTeambitionHarness({
+      scopes: [{
+        ...STATUS_SCOPE,
+        statusMap: { dev: 'in_progress', joint: 'in_progress', done: 'done' },
+      }],
+    });
+    harnesses.push(harness);
+    const requests = usePanelFetch(harness);
+
+    const initial = await teambitionStatusDefaultsApi.view(TEAM);
+    expect(initial).toMatchObject({
+      configured: true,
+      can_manage: true,
+      project_id: PROJECT,
+    });
+    expect(initial.stages.map((stage) => stage.stage)).toEqual([
+      'backlog',
+      'todo',
+      'in_progress',
+      'in_review',
+      'done',
+      'cancelled',
+    ]);
+    expect(initial.stages.find((stage) => stage.stage === 'in_progress')).toEqual({
+      stage: 'in_progress',
+      candidates: ['dev', 'joint'],
+      default_status_id: null,
+      default_effective: false,
+      resolution: 'ambiguous',
+    });
+
+    const updated = await teambitionStatusDefaultsApi.set(TEAM, {
+      stage: 'in_progress',
+      status_id: 'joint',
+    });
+    expect(requests.at(-1)).toEqual({
+      team_id: TEAM,
+      stage: 'in_progress',
+      status_id: 'joint',
+    });
+    expect(updated.stages.find((stage) => stage.stage === 'in_progress')).toEqual({
+      stage: 'in_progress',
+      candidates: ['dev', 'joint'],
+      default_status_id: 'joint',
+      default_effective: true,
+      resolution: 'team_default',
+    });
+
+    const cleared = await teambitionStatusDefaultsApi.clear(TEAM, { stage: 'in_progress' });
+    expect(requests.at(-1)).toEqual({ team_id: TEAM, stage: 'in_progress' });
+    expect(cleared.stages.find((stage) => stage.stage === 'in_progress')).toMatchObject({
+      default_status_id: null,
+      default_effective: false,
+      resolution: 'ambiguous',
+    });
+  });
+
+  it('sends an explicit status only for one task update and preserves the team default', async () => {
+    const harness = createTeambitionHarness({
+      writeEnabled: true,
+      scopes: [{
+        ...STATUS_SCOPE,
+        statusMap: { start: 'todo', dev: 'in_progress', joint: 'in_progress', done: 'done' },
+      }],
+    });
+    harnesses.push(harness);
+    await harness.callback(await harness.start('a'));
+    const created = await harness.post('issue', 'a', {
+      operation: 'create',
+      agent_id: 'agent-a',
+      teambition: { project_id: PROJECT },
+      title: 'Single writeback target',
+      issue: { stage: 'todo' },
+      request_id: 'web2-create-status-target',
+    });
+    expect(created.response.status).toBe(200);
+    const prepared = await harness.post('issue', 'a', {
+      operation: 'prepare',
+      agent_id: 'agent-a',
+      task_id: created.body.data!.task_id,
+      issue: {
+        kind: 'enhancement',
+        triage: 'ready-for-agent',
+        stage: 'todo',
+        acceptance: [{ text: 'Explicit status is used once', done: false }],
+      },
+      request_id: 'web2-prepare-status-target',
+    });
+    expect(prepared.response.status).toBe(200);
+    const task = prepared.body.data!;
+    const requests = usePanelFetch(harness);
+    await teambitionStatusDefaultsApi.set(TEAM, {
+      stage: 'in_progress',
+      status_id: 'dev',
+    });
+
+    const updated = await teambitionConnectionApi.updateIssue(TEAM, 'agent-a', {
+      task_id: task.task_id,
+      expected_revision: task.work_item!.revision,
+      updated: task.external.updated,
+      request_id: 'web2-explicit-status-target',
+      issue: { stage: 'in_progress', status_id: 'joint' },
+    });
+
+    expect(requests.at(-1)).toEqual({
+      operation: 'update',
+      team_id: TEAM,
+      agent_id: 'agent-a',
+      task_id: task.task_id,
+      expected_revision: task.work_item!.revision,
+      teambition: { updated: task.external.updated },
+      request_id: 'web2-explicit-status-target',
+      issue: { stage: 'in_progress', status_id: 'joint' },
+    });
+    expect(updated.external.tfs_id).toBe('joint');
+    expect(updated.work_item).toMatchObject({ stage: 'in_progress' });
+    const defaults = await teambitionStatusDefaultsApi.view(TEAM);
+    expect(defaults.stages.find((stage) => stage.stage === 'in_progress')).toMatchObject({
+      default_status_id: 'dev',
+      default_effective: true,
     });
   });
 

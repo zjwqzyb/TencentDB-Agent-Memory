@@ -35,6 +35,10 @@ async (page) => {
     candidate: null,
     confirmations: 0,
     cancellations: 0,
+    managementSource: 'none',
+    defaultProjectId: null,
+    defaultStatusId: null,
+    defaultChanges: 0,
   };
   const candidateView = () => state.candidate;
   const managementStatus = () => ({
@@ -42,9 +46,35 @@ async (page) => {
     connected: state.connected,
     oauth_available: state.oauthAvailable,
     can_manage: state.canManage,
-    management_source: 'none',
-    default_project_id: null,
+    management_source: state.managementSource,
+    default_project_id: state.defaultProjectId,
     candidate: state.canManage ? candidateView() : null,
+  });
+  const statusDefaults = () => ({
+    configured: state.configured,
+    can_manage: state.canManage,
+    project_id: state.configured ? state.defaultProjectId : null,
+    stages: [
+      ['backlog', []],
+      ['todo', ['start']],
+      ['in_progress', ['dev', 'joint']],
+      ['in_review', []],
+      ['done', ['done']],
+      ['cancelled', ['cancelled']],
+    ].map(([stage, candidates]) => ({
+      stage,
+      candidates,
+      default_status_id: stage === 'in_progress' ? state.defaultStatusId : null,
+      default_effective: stage === 'in_progress' && candidates.includes(state.defaultStatusId),
+      resolution:
+        stage === 'in_progress' && candidates.includes(state.defaultStatusId)
+          ? 'team_default'
+          : candidates.length === 1
+            ? 'unique_candidate'
+            : candidates.length
+              ? 'ambiguous'
+              : 'unmapped',
+    })),
   });
   const fulfillJson = (route, data, headers) => route.fulfill({
     status: 200,
@@ -188,6 +218,25 @@ async (page) => {
       await fulfillJson(route, state.candidate);
       return;
     }
+    if (path.endsWith('/teambition/status-defaults')) {
+      await fulfillJson(route, statusDefaults());
+      return;
+    }
+    if (path.endsWith('/teambition/admin/status-defaults/clear')) {
+      check(body.stage === 'in_progress', 'clear targets only the selected stage');
+      state.defaultStatusId = null;
+      state.defaultChanges += 1;
+      await fulfillJson(route, statusDefaults());
+      return;
+    }
+    if (path.endsWith('/teambition/admin/status-defaults')) {
+      check(body.stage === 'in_progress', 'set targets only the selected stage');
+      check(['dev', 'joint'].includes(body.status_id), 'set uses a mapped candidate');
+      state.defaultStatusId = body.status_id;
+      state.defaultChanges += 1;
+      await fulfillJson(route, statusDefaults());
+      return;
+    }
     await route.fulfill({
       status: 404,
       contentType: 'application/json',
@@ -195,6 +244,7 @@ async (page) => {
     });
   });
 
+  await page.setViewportSize({ width: 1440, height: 1000 });
   await page.goto(`${base}/api/v1/meta/instances`);
   await page.evaluate(({ sessionUser }) => {
     localStorage.setItem('tdai-panel.session', JSON.stringify({
@@ -238,6 +288,32 @@ async (page) => {
   await page.getByText('候选已取消，原任务来源保持不变。', { exact: true }).waitFor();
   check(state.cancellations === 1 && state.configured === false, 'cancellation preserves native source');
 
+  await page.evaluate(async () => {
+    await fetch('/__qa/task-source', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        configured: true,
+        connected: true,
+        managementSource: 'deployment',
+        defaultProjectId: 'project-a',
+      }),
+    });
+  });
+  await page.reload();
+  await page.getByRole('heading', { name: '默认回写状态', exact: true }).waitFor();
+  check(await page.getByText('dev、joint', { exact: true }).isVisible(), 'valid candidates are visible');
+  await page.getByLabel('设置 开发中 默认回写状态', { exact: true }).selectOption('joint');
+  await page.getByText('团队默认 · joint', { exact: true }).waitFor();
+  check(state.defaultStatusId === 'joint', 'administrator sets this team default');
+  await page.locator('._memory-task-source-defaults').screenshot({
+    path: 'output/playwright/tb64/status-defaults-admin-desktop.png',
+    animations: 'disabled',
+  });
+  await page.getByRole('button', { name: '清除 开发中 默认回写状态', exact: true }).click();
+  await page.getByText('有多个候选，未设置时须明确选择', { exact: true }).waitFor();
+  check(state.defaultStatusId === null && state.defaultChanges === 2, 'clear preserves the shared candidates');
+
   await page.goto(`${base}/#/?teambition=candidate&outcome=rejected&reason=authorization_changed`);
   await page.getByText('候选授权状态已变化，请重新发起验证。', { exact: true }).waitFor();
   check(!(await page.getByText('authorization_changed', { exact: true }).count()), 'callback reason is mapped to fixed copy');
@@ -253,6 +329,8 @@ async (page) => {
   await page.getByText('你可以查看团队任务来源，但只有团队所有者或管理员可以验证候选项目。', { exact: true }).waitFor();
   check(await page.getByRole('button', { name: '验证候选项目', exact: true }).count() === 0, 'member has no candidate start action');
   check(await page.getByRole('button', { name: '确认候选', exact: true }).count() === 0, 'member has no candidate confirmation action');
+  check(await page.getByLabel('设置 开发中 默认回写状态', { exact: true }).count() === 0, 'member cannot change team defaults');
+  check(await page.getByRole('button', { name: '清除 开发中 默认回写状态', exact: true }).count() === 0, 'member cannot clear team defaults');
 
   await page.setViewportSize({ width: 390, height: 844 });
   const collapse = page.locator('.tea-menu__fold');
@@ -263,6 +341,10 @@ async (page) => {
   });
   const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
   check(!overflow, 'task source page fits a narrow viewport with collapsed navigation');
+  await page.locator('._memory-task-source-defaults').screenshot({
+    path: 'output/playwright/tb64/status-defaults-member-mobile.png',
+    animations: 'disabled',
+  });
   await page.screenshot({
     path: 'output/playwright/tb64/task-source-member-mobile.png',
     fullPage: true,
@@ -275,6 +357,8 @@ async (page) => {
     screenshots: [
       'output/playwright/tb64/task-source-validated.png',
       'output/playwright/tb64/task-source-confirmed.png',
+      'output/playwright/tb64/status-defaults-admin-desktop.png',
+      'output/playwright/tb64/status-defaults-member-mobile.png',
       'output/playwright/tb64/task-source-member-mobile.png',
     ],
   };
