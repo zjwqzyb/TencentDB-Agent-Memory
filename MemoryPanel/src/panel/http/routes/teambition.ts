@@ -99,6 +99,14 @@ function requiredStage(body: Record<string, unknown>): string {
   return value;
 }
 
+function requiredStatusMap(body: Record<string, unknown>): Record<string, string> {
+  const value = body.status_map;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new PanelTeambitionError('MISSING_STATUS_MAP', 400);
+  }
+  return value as Record<string, string>;
+}
+
 function failure(c: Context, err: unknown): Response {
   if (err instanceof PanelTeambitionError) {
     if (err.details) {
@@ -173,6 +181,31 @@ export function registerTeambitionRoutes(api: Hono, deps: PanelDeps): void {
   api.post('/teambition/status-defaults', auth, async (c) => {
     const body = await readBody(c);
     return run(c, deps, async () => deps.teambition!.statusDefaults.view(callerFrom(c, body)));
+  });
+
+  api.post('/teambition/status-mapping', auth, async (c) => {
+    const body = await readBody(c);
+    return run(c, deps, async () => deps.teambition!.statusMappings.view(callerFrom(c, body)));
+  });
+
+  api.post('/teambition/admin/status-mapping/publish', auth, async (c) => {
+    const body = await readBody(c);
+    return run(c, deps, async () =>
+      deps.teambition!.statusMappings.publish(callerFrom(c, body), {
+        expectedRevision: requiredExpectedRevision(body),
+        requestId: requiredId(body, 'request_id'),
+        statusMap: requiredStatusMap(body),
+      }),
+    );
+  });
+
+  api.post('/teambition/admin/status-mapping/audit', auth, async (c) => {
+    const body = await readBody(c);
+    return run(c, deps, async () =>
+      deps.teambition!.statusMappings.audit(callerFrom(c, body), {
+        ...(body.request_id === undefined ? {} : { requestId: optionalId(body, 'request_id') }),
+      }),
+    );
   });
 
   api.post('/teambition/admin/status-defaults', auth, async (c) => {

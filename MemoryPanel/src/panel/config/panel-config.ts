@@ -132,6 +132,8 @@ export interface PanelTeambitionConfig {
   collaborationStorePath: string;
   /** Per-team default writeback statuses. Defaults to the binding store's directory. */
   statusDefaultsStorePath?: string;
+  /** Shared status mappings for page-managed teams, keyed by instance, organization and project. */
+  statusMappingStorePath?: string;
   /** Page-managed team project associations and activation audit. */
   configurationStorePath?: string;
   /**
@@ -428,6 +430,10 @@ function buildTeambitionConfig(): PanelTeambitionConfig {
     statusDefaultsStorePath: env(
       'PANEL_TEAMBITION_STATUS_DEFAULTS_STORE_PATH',
       join(env('KNOWLEDGE_DATA_DIR', './data'), 'teambition-status-defaults.json'),
+    ),
+    statusMappingStorePath: env(
+      'PANEL_TEAMBITION_STATUS_MAPPING_STORE_PATH',
+      join(env('KNOWLEDGE_DATA_DIR', './data'), 'teambition-status-mapping.json'),
     ),
     configurationStorePath: env(
       'PANEL_TEAMBITION_CONFIGURATION_STORE_PATH',
