@@ -943,6 +943,96 @@ class TeambitionSelectionTests(TeambitionFakeMixin, unittest.TestCase):
         self.assertIsNone(rt.binding("planning-child")["task_id"])
         self.assertEqual(rt.binding("tb-test")["task_id"], result["task"]["task_id"])
 
+    def test_source_generation_blocks_old_binding_until_explicit_reselection(self):
+        self.tb_status = {
+            "configured": True,
+            "default_project_id": "proj-a",
+            "association_generation": 1,
+            "configuration_revision": 1,
+        }
+        self.select_stage()
+        old = self.bind()["task"]["task_id"]
+        self.assertEqual(rt.binding("tb-test")["association_generation"], 1)
+
+        transitions = (
+            {
+                "configured": True,
+                "default_project_id": "proj-b",
+                "association_generation": 2,
+                "configuration_revision": 2,
+            },
+            {"configured": False},
+            {
+                "configured": True,
+                "default_project_id": "proj-a",
+                "association_generation": 3,
+                "configuration_revision": 3,
+            },
+            {
+                "configured": True,
+                "default_project_id": "proj-b",
+                "association_generation": 4,
+                "configuration_revision": 4,
+            },
+        )
+        for status in transitions:
+            with self.subTest(status=status):
+                self.tb_status = status
+                self.tb_calls.clear()
+                with self.assertRaisesRegex(ValueError, "TB_"):
+                    rt.run(
+                        {
+                            "action": "task",
+                            "operation": "update",
+                            "session_id": "tb-test",
+                            "request_id": "old-write",
+                            "expected_revision": 0,
+                            "title": "must not write",
+                        }
+                    )
+                with self.assertRaisesRegex(ValueError, "TB_"):
+                    rt.run(
+                        {
+                            "action": "save_v2",
+                            "session_id": "tb-test",
+                            "generation": 1,
+                            "request_id": "old-memory",
+                            "messages": [{"role": "user", "content": "new memory"}],
+                        }
+                    )
+                self.assertEqual(self.tb_routes(), [])
+                self.assertEqual(self.tb_memory_imports, [])
+
+        self.tb_status = {
+            "configured": True,
+            "default_project_id": "proj-a",
+            "association_generation": 5,
+            "configuration_revision": 5,
+        }
+        self.call("reset", expected_generation=1)
+        self.call("confirm_assets", confirmed=True, expected_generation=2)
+        self.call("select_team", team_id="team", expected_generation=2)
+        rebound = self.call(
+            "select_agent_task",
+            agent_id="agent",
+            teambition=dict(SELECTION),
+            expected_generation=2,
+        )
+        self.assertEqual(rebound["session"]["generation"], 2)
+        self.assertEqual(rt.binding("tb-test")["association_generation"], 5)
+        self.assertEqual(rt.binding("tb-test")["task_id"], old)
+        rt.run(
+            {
+                "action": "save_v2",
+                "session_id": "tb-test",
+                "generation": 2,
+                "request_id": "new-memory",
+                "messages": [{"role": "user", "content": "new memory"}],
+            }
+        )
+        self.assertEqual(self.tb_memory_imports[-1]["task_id"], old)
+        self.assertEqual(self.tb_memory_imports[-1]["session_id"], "codex-tb-test-g2")
+
     def test_direct_teambition_id_uses_context_once_without_binding(self):
         task_id = internal_id("proj-a", "tb-1")
         self.tb_links[task_id] = {

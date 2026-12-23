@@ -833,6 +833,26 @@ class TeambitionTeamTests(TeambitionFakeMixin, unittest.TestCase):
 
     def test_claim_on_a_legacy_binding_uses_the_resolved_work_item(self):
         self.bind_native_before_team_integration()
+        with self.assertRaisesRegex(ValueError, "TB_BINDING_SOURCE_CHANGED"):
+            rt.run(
+                {
+                    "action": "task",
+                    "operation": "claim",
+                    "session_id": "tb-test",
+                    "request_id": "claim-0",
+                    "expected_revision": 0,
+                }
+            )
+        self.call("reset", expected_generation=1)
+        self.call("confirm_assets", confirmed=True, expected_generation=2)
+        self.call("select_team", team_id="team", expected_generation=2)
+        self.call(
+            "select_agent_task",
+            agent_id="agent",
+            task_id=LEGACY,
+            expected_generation=2,
+        )
+        self.tb_calls.clear()
         with self.assertRaisesRegex(ValueError, "Prepare the work item"):
             rt.run(
                 {
@@ -843,7 +863,7 @@ class TeambitionTeamTests(TeambitionFakeMixin, unittest.TestCase):
                     "expected_revision": 0,
                 }
             )
-        self.assertEqual(self.tb_routes(), ["teambition/resolve", "teambition/context"])
+        self.assertEqual(self.tb_routes(), ["teambition/context"])
         prepared = rt.run(
             {
                 "action": "task",
