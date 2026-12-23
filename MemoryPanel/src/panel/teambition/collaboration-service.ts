@@ -176,6 +176,13 @@ const TRANSPORT_FAILURE = new Set([
   'TB_MCP_INVALID_RESPONSE',
 ]);
 const SAFE_ERROR_CODE = /^[A-Z0-9_]{1,64}$/;
+const SAFE_RECONCILIATION_REASON = new Set([
+  'not_found',
+  'ambiguous',
+  'unsupported',
+  'verified',
+  'partial',
+]);
 
 function commentAttachmentViews(
   comment: TeambitionCommentView,
@@ -1016,6 +1023,7 @@ export class PanelTeambitionCollaborationService {
       });
     }
     let failureCode: string | null = null;
+    let failureReason: string | null = null;
     try {
       await this.reconcile(access, {
         operation: current.operation,
@@ -1024,9 +1032,18 @@ export class PanelTeambitionCollaborationService {
         requestId: current.requestId,
       }, current);
     } catch (error) {
-      failureCode = error instanceof PanelTeambitionError && SAFE_ERROR_CODE.test(error.code)
-        ? error.code
-        : 'reconciliation_failed';
+      if (error instanceof PanelTeambitionError && SAFE_ERROR_CODE.test(error.code)) {
+        failureCode = error.code;
+        const reconciliation = error.details?.reconciliation;
+        if (
+          typeof reconciliation === 'string' &&
+          SAFE_RECONCILIATION_REASON.has(reconciliation)
+        ) {
+          failureReason = reconciliation;
+        }
+      } else {
+        failureCode = 'reconciliation_failed';
+      }
     }
     const after = this.store.getOperation(current.key) ?? current;
     const resolved = after.state === 'applied' || after.state === 'failed';
@@ -1034,7 +1051,9 @@ export class PanelTeambitionCollaborationService {
       state: resolved ? 'verified' : 'unknown',
       reason: resolved
         ? after.state === 'failed' ? 'definite_failure' : undefined
-        : failureCode ?? (after.state === 'pending' ? 'still_pending' : 'still_indeterminate'),
+        : failureReason ??
+          failureCode ??
+          (after.state === 'pending' ? 'still_pending' : 'still_indeterminate'),
     });
   }
 
