@@ -217,11 +217,15 @@
 
 .tb-activation-modal .tea-dialog__body {
   min-height: 0;
+  padding-bottom: 16px;
   overflow-y: auto;
+  scroll-padding-bottom: 16px;
 }
 
 .tb-activation-modal .tea-dialog__footer {
-  margin-top: 16px;
+  margin-top: 0;
+  padding-top: 16px;
+  border-top: 1px solid var(--tea-color-border-secondary-default);
 }
 
 .tb-activation-modal .tea-dialog__btnwrap {
@@ -353,6 +357,10 @@
   color: #a43c0b;
   font-size: 12px;
   line-height: 18px;
+}
+
+.tb-activation-modal .tea-btn.tb-activation-confirm.is-disabled {
+  color: #3f4a5a;
 }
 
 @media (max-width: 760px) {
