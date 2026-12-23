@@ -5,6 +5,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { Hono } from 'hono';
+import type { PanelDeps } from '../../src/panel/panel-deps.js';
+import { registerTeambitionChangePreviewRoutes } from '../../src/panel/http/routes/teambition-change-preview.js';
 import {
   ORG,
   PROJECT,
@@ -21,6 +24,21 @@ const OLD_SESSION = 'handoff-old-a';
 const CHOICE_SESSION = 'handoff-choice-a';
 const TASK_ID = /^task-tb-[0-9a-f]{32}$/;
 const TB_WRITE_TOOLS = /^teambition\.task\.(create|update|update-status|comment|dependency-create|attachment-upload)$/;
+
+function mountChangeRoutes(created: TeambitionHarness): void {
+  const api = new Hono();
+  const deps = {
+    config: {
+      auth: { sessionSecure: true },
+      teambition: created.config,
+    },
+    instanceRegistry: created.instanceRegistry,
+    auth: { resolveSession: () => null },
+    teambition: created.service,
+  } as unknown as PanelDeps;
+  registerTeambitionChangePreviewRoutes(api, deps);
+  created.app.route('/api/v1', api);
+}
 
 interface ProbeStep {
   step: string;
@@ -127,6 +145,7 @@ describe('Teambition Panel change driven MCP and Hooks handoff', () => {
       ],
     });
     harness = created;
+    mountChangeRoutes(created);
 
     const candidate = await created.startCandidate('a', PROJECT, { organizationId: ORG });
     await created.callback(candidate);
