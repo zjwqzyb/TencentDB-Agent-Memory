@@ -436,7 +436,8 @@ function validateFile(file: ConfigurationFile): void {
   if (
     !file ||
     (file.version !== 1 && file.version !== 2) ||
-    (file.commitState !== undefined && file.commitState !== 'committed') ||
+    (file.version === 1 && file.commitState !== undefined) ||
+    (file.version === 2 && file.commitState !== 'committed') ||
     !Array.isArray(file.configurations) ||
     !Array.isArray(file.audits)
   ) {

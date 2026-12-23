@@ -592,6 +592,19 @@ describe('Teambition team project activation', () => {
     expect(status.body.message).toBe('TB_CONFIGURATION_UNAVAILABLE');
   });
 
+  it('rejects a version-two file without a commit marker', async () => {
+    const h = harness();
+    const uncommitted = activeConfiguration('project-uncommitted');
+    writeFileSync(
+      join(h.directory, 'team-configuration.json'),
+      JSON.stringify({ ...uncommitted, version: 2 }),
+    );
+
+    const status = await h.post('admin/status', 'a', {});
+    expect(status.response.status).toBe(503);
+    expect(status.body.message).toBe('TB_CONFIGURATION_UNAVAILABLE');
+  });
+
   it('rolls back a primary rename that did not reach the commit marker', async () => {
     const h = harness();
     const previous = activeConfiguration('project-previous');
