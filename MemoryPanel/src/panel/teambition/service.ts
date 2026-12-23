@@ -437,6 +437,7 @@ export class PanelTeambitionService {
       configured: true,
       ...generationFields,
       ...(scope.defaultProjectId ? { default_project_id: scope.defaultProjectId } : {}),
+      allowed_project_ids: [...scope.projectIds],
     };
     const loaded = this.readStoredGrant(scope);
     if (!loaded) return { ...view, connected: false };
