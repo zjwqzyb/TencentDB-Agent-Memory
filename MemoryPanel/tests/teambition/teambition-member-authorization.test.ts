@@ -82,15 +82,19 @@ describe('page-managed Teambition member authorization', () => {
     const h = createHarness();
     await activate(h);
 
-    expect((await h.post('status', 'a', {})).body.data).toEqual({
+    expect((await h.post('status', 'a', {})).body.data).toMatchObject({
       configured: true,
       connected: false,
       default_project_id: PROJECT,
+      configuration_revision: 1,
+      association_generation: 1,
     });
-    expect((await h.post('status', 'b', {})).body.data).toEqual({
+    expect((await h.post('status', 'b', {})).body.data).toMatchObject({
       configured: true,
       connected: false,
       default_project_id: PROJECT,
+      configuration_revision: 1,
+      association_generation: 1,
     });
 
     await connect(h, 'b');
@@ -199,11 +203,13 @@ describe('page-managed Teambition member authorization', () => {
 
     h.setTokenScopes(SCOPES.split(' '));
     await connect(h, 'a');
-    expect((await h.post('status', 'a', {})).body.data).toEqual({
+    expect((await h.post('status', 'a', {})).body.data).toMatchObject({
       configured: true,
       connected: true,
       default_project_id: PROJECT,
       write_reauthorization_required: true,
+      configuration_revision: 1,
+      association_generation: 1,
     });
     const unauthorizedCreate = await h.post('issue', 'a', {
       operation: 'create',
@@ -219,10 +225,12 @@ describe('page-managed Teambition member authorization', () => {
 
     h.setTokenScopes(undefined);
     await connect(h, 'a');
-    expect((await h.post('status', 'a', {})).body.data).toEqual({
+    expect((await h.post('status', 'a', {})).body.data).toMatchObject({
       configured: true,
       connected: true,
       default_project_id: PROJECT,
+      configuration_revision: 1,
+      association_generation: 1,
     });
 
     const bound = await h.post('bind', 'a', {

@@ -324,6 +324,8 @@ export interface TeambitionHarness {
   teamStatus: string;
   /** Access token -> Teambition user that the simulated MCP reports for it. */
   readonly tokenUsers: Map<string, string>;
+  /** Access token -> organization reported by user.me. Unset uses ORG. */
+  readonly tokenOrganizations: Map<string, string>;
   readonly unauthorizedTokens: Set<string>;
   readonly disabledTbUsers: Set<string>;
   /** Tool names whose next call answers 401 and revokes that token, e.g. during a bind read-back. */
@@ -476,6 +478,7 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
   let teamOwnerUserId = 'usr-a';
   let teamStatus = 'active';
   const tokenUsers = new Map<string, string>();
+  const tokenOrganizations = new Map<string, string>();
   const unauthorizedTokens = new Set<string>();
   const disabledTbUsers = new Set<string>();
   const revokeBeforeTool = new Set<string>();
@@ -817,7 +820,7 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
         let structuredContent: Record<string, unknown>;
         if (tool === 'teambition.user.me') {
           structuredContent = {
-            orgId: ORG,
+            orgId: tokenOrganizations.get(token) ?? ORG,
             userId: tbUserId,
             name: 'Test User',
             email: '',
@@ -1581,6 +1584,7 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
       teamStatus = value;
     },
     tokenUsers,
+    tokenOrganizations,
     unauthorizedTokens,
     disabledTbUsers,
     revokeBeforeTool,
@@ -1756,12 +1760,14 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
         throw new Error('candidate start returned an incomplete response');
       }
       const setCookie = response.headers.get('set-cookie') ?? '';
+    const candidateCode = `candidate-${user}`;
+    oauthAccounts.set(candidateCode, profiles[user].tb_user_id);
       return {
         url: new URL(data.authorization_url),
         cookie: setCookie.split(';')[0] ?? '',
         setCookie,
         state: new URL(data.authorization_url).searchParams.get('state') ?? '',
-        code: user,
+      code: candidateCode,
         teamId,
         candidateId: data.candidate_id,
         version: data.version,

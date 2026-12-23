@@ -26,13 +26,17 @@ import {
   type TeambitionCandidateView,
   type TeambitionCandidateProject,
   type TeambitionCandidateFailure,
+  type TeambitionChangeTargetPreview,
   type TeambitionActivationPreview,
   type TeambitionActivationResult,
+  type TeambitionAssociationSessionHandoff,
   type TeambitionConfigurationAuditView,
+  type TeambitionChangeProjectResult,
   type TeambitionManagementSource,
   type TeambitionContextInput,
   type TeambitionConnectionView,
   type TeambitionDiagnostic,
+  type TeambitionDisconnectResult,
   type TeambitionManagementStatus,
   type TeambitionQueryGrant,
   type TeambitionQueryScope,
@@ -72,6 +76,7 @@ import { PanelTeambitionCollaborationService } from './collaboration-service.js'
 import {
   FileTeambitionTeamConfigurationStore,
   type TeambitionConfigurationAuditRecord,
+  type TeambitionTeamConfigurationRecord,
 } from './team-configuration-store.js';
 import { TeambitionStoreLockError } from './store-file-lock.js';
 import { FileTeambitionStatusDefaultsStore } from './status-defaults-store.js';
@@ -351,12 +356,23 @@ export class PanelTeambitionService {
 
   async status(caller: TeambitionCaller): Promise<TeambitionConnectionView> {
     const disabledScope = this.teamScope(caller.teamId, '', caller.instanceId);
-    if (!disabledScope) return { configured: false, connected: false };
+    const record = this.configurationStore.get(caller.instanceId, caller.teamId);
+    if (!disabledScope && !record) {
+      return { configured: false, connected: false };
+    }
     const memhubUserId = await this.authenticateTeamMember(caller);
+    const generationFields = record
+      ? {
+          configuration_revision: record.revision,
+          association_generation: associationGeneration(record),
+        }
+      : {};
+    if (!disabledScope) return { configured: false, connected: false, ...generationFields };
     const scope = this.teamScope(caller.teamId, memhubUserId, caller.instanceId);
-    if (!scope) return { configured: false, connected: false };
+    if (!scope) return { configured: false, connected: false, ...generationFields };
     const view = {
       configured: true,
+      ...generationFields,
       ...(scope.defaultProjectId ? { default_project_id: scope.defaultProjectId } : {}),
     };
     const loaded = this.readStoredGrant(scope);
@@ -405,6 +421,9 @@ export class PanelTeambitionService {
       management_source: managementSource,
       default_project_id: scope?.defaultProjectId ?? null,
       ...(record ? { configuration_revision: record.revision } : {}),
+      ...(record?.associationGeneration !== undefined
+        ? { association_generation: record.associationGeneration }
+        : {}),
       ...(record?.state === 'active'
         ? {
             project: {
@@ -523,6 +542,8 @@ export class PanelTeambitionService {
       configuration_revision: record.revision,
       management_source: 'page',
       previous_revision: record.revision - 1,
+      association_generation: associationGeneration(record),
+      invalidated_association_generation: associationGeneration(record) - 1,
       project: { id: project.id, organization_id: project.organization_id },
       default_project_id: project.id,
       allowed_project_ids: [project.id],
@@ -536,6 +557,140 @@ export class PanelTeambitionService {
 
   /** Audits are administrator-visible and contain no OAuth credentials. */
   async activationAudit(
+    caller: TeambitionCaller,
+    input: { requestId?: string },
+  ): Promise<{ items: TeambitionConfigurationAuditView[] }> {
+    await this.requireTeamManager(caller);
+    return {
+      items: this.configurationStore.auditsFor(
+        caller.instanceId,
+        caller.teamId,
+        input.requestId,
+      ).map((audit) => this.auditView(audit)),
+    };
+  }
+
+  /** Replaces the active page-managed project after T09 impact confirmation. */
+  async changeProject(
+    caller: TeambitionCaller,
+    input: {
+      projectId: string;
+      targetProjectId: string;
+      confirmationId: string;
+      expectedRevision: number;
+      requestId: string;
+      candidateId?: string;
+      candidateVersion?: number;
+      reason?: string;
+    },
+  ): Promise<TeambitionChangeProjectResult> {
+    const memhubUserId = await this.authenticateTeamMember(caller);
+    try {
+      return await this.changeProjectInternal(caller, input, memhubUserId);
+    } catch (err) {
+      if (err instanceof PanelTeambitionError) {
+        this.appendAssociationFailure(caller, memhubUserId, 'change_project', err.code, input.requestId);
+      }
+      throw err;
+    }
+  }
+
+  /** Read-only target verification for the Web confirmation step. */
+  async changeTargetPreview(
+    caller: TeambitionCaller,
+    input: {
+      targetProjectId: string;
+      candidateId?: string;
+      candidateVersion?: number;
+    },
+  ): Promise<TeambitionChangeTargetPreview> {
+    const memhubUserId = await this.requireTeamManager(caller);
+    const current = this.configurationStore.get(caller.instanceId, caller.teamId);
+    if (!current || current.managementSource !== 'page' || current.state !== 'active') {
+      throw new PanelTeambitionError('TB_NOT_CONFIGURED', 503);
+    }
+    if (input.targetProjectId === current.projectId) {
+      throw new PanelTeambitionError('TB_CHANGE_PROJECT_UNCHANGED', 409);
+    }
+    const target = await this.verifyChangeTarget(caller, memhubUserId, input);
+    return {
+      current_project: {
+        id: current.projectId,
+        organization_id: current.organizationId,
+      },
+      target_project: target.project,
+      authorization_mode: target.authorizationMode,
+      target_verified_at: new Date(this.now()).toISOString(),
+      task_source_unchanged: true,
+    };
+  }
+
+  /** Restores native tasks and removes only this instance/team's personal grants. */
+  async disconnectAssociation(
+    caller: TeambitionCaller,
+    input: {
+      projectId: string;
+      confirmationId: string;
+      expectedRevision: number;
+      requestId: string;
+      reason?: string;
+    },
+  ): Promise<TeambitionDisconnectResult> {
+    const memhubUserId = await this.authenticateTeamMember(caller);
+    let removedGrants: TeambitionGrantRecord[] = [];
+    let committed = false;
+    try {
+      await this.confirmChangeImpactForSubmit(caller, input, memhubUserId);
+      const record = await this.configurationStore.disconnect({
+        instanceId: caller.instanceId,
+        teamId: caller.teamId,
+        expectedRevision: input.expectedRevision,
+        userId: memhubUserId,
+        requestId: input.requestId,
+        now: new Date(this.now()).toISOString(),
+        beforeCommit: async () => {
+          const current = await this.requireTeamManager(caller, memhubUserId);
+          void current;
+          await this.assertChangeImpactCurrent(caller, input);
+          removedGrants = await this.grantStore.removeForTeam(caller.instanceId, caller.teamId);
+        },
+      });
+      committed = true;
+      return {
+        configuration_revision: record.revision,
+        previous_revision: record.revision - 1,
+        management_source: 'page',
+        task_source: 'native',
+        project: {
+          id: record.projectId,
+          organization_id: record.organizationId,
+        },
+        association_generation: associationGeneration(record),
+        invalidated_association_generation: associationGeneration(record) - 1,
+        grants_removed: removedGrants.length,
+        session_handoff: sessionHandoff('rebind_required'),
+        audit: this.auditView(this.configurationStore.auditsFor(
+          caller.instanceId,
+          caller.teamId,
+          input.requestId,
+        )[0]!),
+      };
+    } catch (err) {
+      if (!committed && removedGrants.length > 0) {
+        try {
+          await this.grantStore.restoreRecords(removedGrants);
+        } catch {
+          throw new PanelTeambitionError('TB_GRANT_RESTORE_FAILED', 500);
+        }
+      }
+      if (err instanceof PanelTeambitionError) {
+        this.appendAssociationFailure(caller, memhubUserId, 'disconnect', err.code, input.requestId);
+      }
+      throw err;
+    }
+  }
+
+  async changeAudit(
     caller: TeambitionCaller,
     input: { requestId?: string },
   ): Promise<{ items: TeambitionConfigurationAuditView[] }> {
@@ -599,6 +754,263 @@ export class PanelTeambitionService {
       errorCode,
       requestId: input.requestId,
       now: new Date(this.now()).toISOString(),
+    });
+  }
+
+  private async changeProjectInternal(
+    caller: TeambitionCaller,
+    input: {
+      projectId: string;
+      targetProjectId: string;
+      confirmationId: string;
+      expectedRevision: number;
+      requestId: string;
+      candidateId?: string;
+      candidateVersion?: number;
+      reason?: string;
+    },
+    expectedUserId: string,
+  ): Promise<TeambitionChangeProjectResult> {
+    await this.requireTeamManager(caller, expectedUserId);
+    const current = this.configurationStore.get(caller.instanceId, caller.teamId);
+    if (!current || current.managementSource !== 'page' || current.state !== 'active') {
+      throw new PanelTeambitionError('TB_NOT_CONFIGURED', 503);
+    }
+    if (current.projectId !== input.projectId) {
+      throw new PanelTeambitionError('TB_CHANGE_PROJECT_OUT_OF_SCOPE', 403, 'request_failed', {
+        allowed_project_ids: [current.projectId],
+      });
+    }
+    if (input.targetProjectId === current.projectId) {
+      throw new PanelTeambitionError('TB_CHANGE_PROJECT_UNCHANGED', 409);
+    }
+    await this.confirmChangeImpactForSubmit(caller, input, expectedUserId);
+    const initialTarget = await this.verifyChangeTarget(caller, expectedUserId, input);
+
+    const record = await this.configurationStore.changeProject({
+      instanceId: caller.instanceId,
+      teamId: caller.teamId,
+      expectedRevision: input.expectedRevision,
+      organizationId: initialTarget.project.organization_id,
+      project: initialTarget.project,
+      userId: expectedUserId,
+      requestId: input.requestId,
+      now: new Date(this.now()).toISOString(),
+      beforeCommit: async () => {
+        await this.requireTeamManager(caller, expectedUserId);
+        await this.assertChangeImpactCurrent(caller, input);
+        const target = await this.verifyChangeTarget(caller, expectedUserId, input);
+        if (
+          target.project.id !== initialTarget.project.id ||
+          target.project.organization_id !== initialTarget.project.organization_id ||
+          target.project.name !== initialTarget.project.name ||
+          target.project.unique_id_prefix !== initialTarget.project.unique_id_prefix
+        ) {
+          throw new PanelTeambitionError('TB_CHANGE_PROJECT_CHANGED', 409);
+        }
+        if (
+          initialTarget.authorizationMode === 'reused_personal_grant' &&
+          (target.authorization.tbUserId !== initialTarget.authorization.tbUserId ||
+            target.authorization.createdAt !== initialTarget.authorization.createdAt)
+        ) {
+          throw new PanelTeambitionError('TB_CHANGE_AUTHORIZATION_REQUIRED', 403);
+        }
+      },
+    });
+    if (input.candidateId) {
+      this.removeCandidateForOwner(
+        candidateOwnerKey(caller.instanceId, caller.teamId, expectedUserId),
+      );
+    }
+    return {
+      configuration_revision: record.revision,
+      previous_revision: record.revision - 1,
+      management_source: 'page',
+      project: {
+        id: record.projectId,
+        organization_id: record.organizationId,
+        name: record.projectName,
+        unique_id_prefix: record.uniqueIdPrefix,
+      },
+      default_project_id: record.projectId,
+      allowed_project_ids: [record.projectId],
+      task_source: 'teambition',
+      authorization_mode: initialTarget.authorizationMode,
+      association_generation: associationGeneration(record),
+      invalidated_association_generation: associationGeneration(record) - 1,
+      session_handoff: sessionHandoff('current_generation_only'),
+      audit: this.auditView(this.configurationStore.auditsFor(
+        caller.instanceId,
+        caller.teamId,
+        input.requestId,
+      )[0]!),
+    };
+  }
+
+  private async confirmChangeImpactForSubmit(
+    caller: TeambitionCaller,
+    input: {
+      projectId: string;
+      confirmationId: string;
+      requestId: string;
+      reason?: string;
+    },
+    expectedUserId: string,
+  ): Promise<void> {
+    void expectedUserId;
+    await this.collaboration.confirmChangeImpact(caller, {
+      projectId: input.projectId,
+      confirmationId: input.confirmationId,
+      requestId: input.requestId,
+      ...(input.reason === undefined ? {} : { reason: input.reason }),
+    });
+  }
+
+  private async assertChangeImpactCurrent(
+    caller: TeambitionCaller,
+    input: {
+      projectId: string;
+      confirmationId: string;
+      reason?: string;
+    },
+  ): Promise<void> {
+    const preview = await this.collaboration.changeImpactPreview(caller, {
+      projectId: input.projectId,
+    });
+    if (input.confirmationId !== preview.confirmation.id) {
+      throw new PanelTeambitionError('TB_CHANGE_STATE_CHANGED', 409, 'request_failed', {
+        current_state_digest: preview.confirmation.state_digest,
+      });
+    }
+    if (preview.claims.blocking) {
+      throw new PanelTeambitionError('TB_CHANGE_CLAIMS_ACTIVE', 409, 'request_failed', {
+        claimed: preview.claims.items,
+      });
+    }
+    if (preview.pending_operations.total > 0 && !input.reason?.trim()) {
+      throw new PanelTeambitionError('TB_CHANGE_REASON_REQUIRED', 400);
+    }
+  }
+
+  private async verifyChangeTarget(
+    caller: TeambitionCaller,
+    memhubUserId: string,
+    input: { targetProjectId: string; candidateId?: string; candidateVersion?: number },
+  ): Promise<{
+    project: TeambitionCandidateProject;
+    authorizationMode: 'reused_personal_grant' | 'candidate';
+    authorization: { tbUserId: string; createdAt: string };
+  }> {
+    if ((input.candidateId === undefined) !== (input.candidateVersion === undefined)) {
+      throw new PanelTeambitionError('TB_CHANGE_CANDIDATE_INVALID', 400);
+    }
+    if (input.candidateId !== undefined && input.candidateVersion !== undefined) {
+      const candidate = this.verifiedCandidate(caller, memhubUserId, {
+        candidateId: input.candidateId,
+        version: input.candidateVersion,
+      });
+      if (candidate.projectId !== input.targetProjectId) {
+        throw new PanelTeambitionError('TB_CHANGE_PROJECT_CHANGED', 409);
+      }
+      const identity = await this.verifyTeambitionUser(
+        candidate.tokenSet.accessToken,
+        candidate.requestedOrganizationId ?? candidate.project.organization_id,
+      );
+      if (identity.userId !== candidate.tbUserId) {
+        throw new PanelTeambitionError('TB_CHANGE_AUTHORIZATION_REQUIRED', 403);
+      }
+      const project = await this.readCandidateProject(candidate, identity, candidate.tokenSet);
+      return {
+        project,
+        authorizationMode: 'candidate',
+        authorization: {
+          tbUserId: identity.userId,
+          createdAt: candidate.createdAt,
+        },
+      };
+    }
+
+    let loaded;
+    try {
+      loaded = await this.loadAuthorized(caller);
+    } catch (err) {
+      if (err instanceof PanelTeambitionError && [
+        'TB_NOT_CONFIGURED',
+        'TB_NOT_CONNECTED',
+        'TB_AUTH_REJECTED',
+        'TB_USER_MISMATCH',
+      ].includes(err.code)) {
+        throw new PanelTeambitionError('TB_CHANGE_AUTHORIZATION_REQUIRED', 403);
+      }
+      throw err;
+    }
+    const factory = await this.getQueryFactory();
+    const query = await factory(
+      { ...loaded.scope, projectIds: [input.targetProjectId] },
+      async () => loaded.grant,
+    );
+    let raw: {
+      id: string;
+      organizationId: string;
+      name: string;
+      uniqueIdPrefix: string;
+    };
+    try {
+      raw = await query.getProject(input.targetProjectId) as {
+        id: string;
+        organizationId: string;
+        name: string;
+        uniqueIdPrefix: string;
+      };
+    } catch (err) {
+      const normalized = normalizeTeambitionError(err);
+      if (
+        normalized instanceof PanelTeambitionError &&
+        ['TB_NOT_CONNECTED', 'TB_AUTH_REJECTED', 'TB_USER_MISMATCH'].includes(normalized.code)
+      ) {
+        throw new PanelTeambitionError('TB_CHANGE_AUTHORIZATION_REQUIRED', 403);
+      }
+      throw normalized;
+    }
+    this.assertGrantUnchanged(loaded.scope, loaded.authorization);
+    return {
+      project: {
+        id: raw.id,
+        organization_id: raw.organizationId,
+        name: raw.name,
+        unique_id_prefix: raw.uniqueIdPrefix,
+      },
+      authorizationMode: 'reused_personal_grant',
+      authorization: loaded.authorization,
+    };
+  }
+
+  private appendAssociationFailure(
+    caller: TeambitionCaller,
+    memhubUserId: string,
+    action: 'change_project' | 'disconnect',
+    errorCode: string,
+    requestId: string,
+  ): void {
+    let record: TeambitionTeamConfigurationRecord | null = null;
+    try {
+      record = this.configurationStore.get(caller.instanceId, caller.teamId);
+    } catch {
+      record = null;
+    }
+    const beforeRevision = record?.revision ?? 0;
+    this.configurationStore.appendFailure({
+      instanceId: caller.instanceId,
+      teamId: caller.teamId,
+      memhubUserId,
+      organizationId: record?.organizationId ?? '',
+      projectId: record?.projectId ?? '',
+      beforeRevision,
+      afterRevision: beforeRevision,
+      errorCode,
+      requestId,
+      now: new Date(this.now()).toISOString(),
+      action,
     });
   }
 
@@ -2933,6 +3345,21 @@ function validOpaqueValue(value: unknown, maxLength: number): value is string {
 
 function sameStrings(left: readonly string[], right: readonly string[]): boolean {
   return left.length === right.length && left.every((value, index) => value === right[index]);
+}
+
+function associationGeneration(record: TeambitionTeamConfigurationRecord): number {
+  return record.associationGeneration ?? record.revision;
+}
+
+function sessionHandoff(
+  policy: TeambitionAssociationSessionHandoff['write_binding_policy'],
+): TeambitionAssociationSessionHandoff {
+  return {
+    required: true,
+    selection_required: true,
+    historical_context_available: true,
+    write_binding_policy: policy,
+  };
 }
 
 function assertGrantSecret(

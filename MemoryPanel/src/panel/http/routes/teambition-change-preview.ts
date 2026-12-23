@@ -52,6 +52,37 @@ function optionalProject(body: Record<string, unknown>): string | undefined {
   return value;
 }
 
+function requiredProject(body: Record<string, unknown>, key = 'project_id'): string {
+  const value = body[key];
+  if (value === undefined) {
+    throw new PanelTeambitionError(`MISSING_${key.toUpperCase()}`, 400);
+  }
+  if (typeof value !== 'string' || !value || value.length > 200 || /\s/.test(value)) {
+    throw new PanelTeambitionError(`INVALID_${key.toUpperCase()}`, 400);
+  }
+  return value;
+}
+
+function requiredExpectedRevision(body: Record<string, unknown>): number {
+  const value = body.expected_revision;
+  if (value === undefined) {
+    throw new PanelTeambitionError('MISSING_EXPECTED_REVISION', 400);
+  }
+  if (!Number.isInteger(value) || (value as number) < 0) {
+    throw new PanelTeambitionError('INVALID_EXPECTED_REVISION', 400);
+  }
+  return value as number;
+}
+
+function optionalVersion(body: Record<string, unknown>): number | undefined {
+  const value = body.candidate_version;
+  if (value === undefined) return undefined;
+  if (!Number.isInteger(value) || (value as number) < 1) {
+    throw new PanelTeambitionError('INVALID_CANDIDATE_VERSION', 400);
+  }
+  return value as number;
+}
+
 function requiredConfirmationId(body: Record<string, unknown>): string {
   const value = body.confirmation_id;
   if (typeof value !== 'string' || !CONFIRMATION_ID.test(value)) {
@@ -143,6 +174,63 @@ export function registerTeambitionChangePreviewRoutes(api: Hono, deps: PanelDeps
         ...(projectId === undefined ? {} : { projectId }),
         ...(reason === undefined ? {} : { reason }),
         requestId: optionalRequestId(c),
+      }),
+    );
+  });
+
+  api.post('/teambition/admin/change/apply', auth, async (c) => {
+    const body = await readBody(c);
+    const candidateId = optionalId(body, 'candidate_id');
+    const candidateVersion = optionalVersion(body);
+    const reason = optionalReason(body);
+    return run(c, deps, async () =>
+      deps.teambition!.changeProject(callerFrom(c, body), {
+        projectId: requiredProject(body),
+        targetProjectId: requiredProject(body, 'target_project_id'),
+        confirmationId: requiredConfirmationId(body),
+        expectedRevision: requiredExpectedRevision(body),
+        requestId: optionalRequestId(c),
+        ...(candidateId === undefined ? {} : { candidateId }),
+        ...(candidateVersion === undefined ? {} : { candidateVersion }),
+        ...(reason === undefined ? {} : { reason }),
+      }),
+    );
+  });
+
+  api.post('/teambition/admin/change/target', auth, async (c) => {
+    const body = await readBody(c);
+    const candidateId = optionalId(body, 'candidate_id');
+    const candidateVersion = optionalVersion(body);
+    return run(c, deps, async () =>
+      deps.teambition!.changeTargetPreview(callerFrom(c, body), {
+        targetProjectId: requiredProject(body, 'target_project_id'),
+        ...(candidateId === undefined ? {} : { candidateId }),
+        ...(candidateVersion === undefined ? {} : { candidateVersion }),
+      }),
+    );
+  });
+
+  api.post('/teambition/admin/change/disconnect', auth, async (c) => {
+    const body = await readBody(c);
+    const reason = optionalReason(body);
+    return run(c, deps, async () =>
+      deps.teambition!.disconnectAssociation(callerFrom(c, body), {
+        projectId: requiredProject(body),
+        confirmationId: requiredConfirmationId(body),
+        expectedRevision: requiredExpectedRevision(body),
+        requestId: optionalRequestId(c),
+        ...(reason === undefined ? {} : { reason }),
+      }),
+    );
+  });
+
+  api.post('/teambition/admin/change/audit', auth, async (c) => {
+    const body = await readBody(c);
+    return run(c, deps, async () =>
+      deps.teambition!.changeAudit(callerFrom(c, body), {
+        ...(body.request_id === undefined
+          ? {}
+          : { requestId: optionalId(body, 'request_id') }),
       }),
     );
   });

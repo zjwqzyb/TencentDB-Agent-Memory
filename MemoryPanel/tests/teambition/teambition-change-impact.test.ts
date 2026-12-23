@@ -9,6 +9,7 @@ import { API_PREFIX, DEFAULT_UPDATED, ORG, PROJECT, TEAM, createTeambitionHarnes
 import { registerTeambitionChangePreviewRoutes } from '../../src/panel/http/routes/teambition-change-preview.js';
 
 const OTHER_PROJECT = 'project-b';
+const OTHER_ORGANIZATION = 'org-b';
 const harnesses: TeambitionHarness[] = [];
 
 function harness(): TeambitionHarness {
@@ -23,6 +24,19 @@ function harness(): TeambitionHarness {
     sharedTasks: [
       taskFixture({ id: 'task-leave', projectId: PROJECT, tfsId: 'start' }),
       taskFixture({ id: 'task-other-project', projectId: OTHER_PROJECT, tfsId: 'start' }),
+    ],
+  });
+  harnesses.push(created);
+  mountPreviewRoutes(created);
+  return created;
+}
+
+function pageHarness(): TeambitionHarness {
+  const created = createTeambitionHarness({
+    writeEnabled: true,
+    scopes: [],
+    sharedTasks: [
+      taskFixture({ id: 'task-page', projectId: PROJECT, tfsId: 'start' }),
     ],
   });
   harnesses.push(created);
@@ -76,6 +90,43 @@ async function boundTask(created: TeambitionHarness): Promise<string> {
   });
   expect(prepared.response.status).toBe(200);
   return bound.body.data!.task_id as string;
+}
+
+async function activatePageAssociation(
+  created: TeambitionHarness,
+  project = PROJECT,
+  organizationId?: string,
+): Promise<void> {
+  const pending = await created.startCandidate('a', project, { organizationId });
+  await created.callback(pending);
+  const confirmed = await created.post('admin/candidates/confirm', 'a', {
+    candidate_id: pending.candidateId,
+    version: pending.version,
+  });
+  expect(confirmed.response.status).toBe(200);
+  const activated = await created.post('admin/activation/activate', 'a', {
+    candidate_id: pending.candidateId,
+    version: pending.version,
+    expected_revision: 0,
+  });
+  expect(activated.response.status).toBe(200);
+}
+
+async function confirmationForCurrentProject(
+  created: TeambitionHarness,
+  reason?: string,
+  user: HarnessUser = 'a',
+): Promise<string> {
+  const preview = await created.post('admin/change/preview', user, { project_id: PROJECT });
+  expect(preview.response.status).toBe(200);
+  const confirmationId = preview.body.data!.confirmation!.id as string;
+  const confirmed = await created.post('admin/change/confirm', user, {
+    project_id: PROJECT,
+    confirmation_id: confirmationId,
+    ...(reason === undefined ? {} : { reason }),
+  });
+  expect(confirmed.response.status).toBe(200);
+  return confirmationId;
 }
 
 function seedUnknownOperation(
@@ -424,6 +475,236 @@ describe('Teambition change impact preview', () => {
         total: 1,
         items: [{ request_id: 'other-project-operation' }],
       },
+    });
+  });
+
+  it('changes to another project in the same organization with a fresh impact confirmation', async () => {
+    const created = pageHarness();
+    created.projects.set(OTHER_PROJECT, {
+      name: 'Project B',
+      isArchived: false,
+      isSuspended: false,
+    });
+    await activatePageAssociation(created);
+    await connect(created);
+    await created.callback(await created.start('b'));
+    expect((await created.post('status', 'b', {})).body.data).toMatchObject({
+      configured: true,
+      default_project_id: PROJECT,
+      configuration_revision: 1,
+      association_generation: 1,
+    });
+    expect((await created.post('status', 'a', {})).body.data).toMatchObject({
+      configured: true,
+      default_project_id: PROJECT,
+      configuration_revision: 1,
+      association_generation: 1,
+    });
+    const target = await created.post('admin/change/target', 'a', {
+      target_project_id: OTHER_PROJECT,
+    });
+    expect(target.response.status).toBe(200);
+    expect(target.body.data).toMatchObject({
+      current_project: { id: PROJECT, organization_id: ORG },
+      target_project: {
+        id: OTHER_PROJECT,
+        organization_id: ORG,
+        name: 'Project B',
+      },
+      authorization_mode: 'reused_personal_grant',
+      task_source_unchanged: true,
+    });
+    const confirmationId = await confirmationForCurrentProject(created);
+
+    const changed = await created.post('admin/change/apply', 'a', {
+      project_id: PROJECT,
+      target_project_id: OTHER_PROJECT,
+      confirmation_id: confirmationId,
+      expected_revision: 1,
+    });
+    expect(changed.response.status).toBe(200);
+    expect(changed.body.data).toMatchObject({
+      configuration_revision: 2,
+      previous_revision: 1,
+      default_project_id: OTHER_PROJECT,
+      allowed_project_ids: [OTHER_PROJECT],
+      task_source: 'teambition',
+      authorization_mode: 'reused_personal_grant',
+      association_generation: 2,
+      invalidated_association_generation: 1,
+      session_handoff: {
+        required: true,
+        selection_required: true,
+        historical_context_available: true,
+        write_binding_policy: 'current_generation_only',
+      },
+      audit: { action: 'change_project', result: 'applied' },
+    });
+    expect((await created.post('status', 'a', {})).body.data).toMatchObject({
+      configured: true,
+      default_project_id: OTHER_PROJECT,
+      configuration_revision: 2,
+      association_generation: 2,
+    });
+  });
+
+  it('uses a cross-organization candidate while the old project keeps serving until commit', async () => {
+    const created = pageHarness();
+    const crossProject = 'project-cross';
+    created.projects.set(crossProject, {
+      name: 'Cross Organization Project',
+      isArchived: false,
+      isSuspended: false,
+      organizationId: OTHER_ORGANIZATION,
+      accessibleTo: ['tb-b'],
+    });
+    await activatePageAssociation(created);
+    await connect(created);
+    await created.callback(await created.start('b'));
+    expect((await created.post('status', 'b', {})).body.data).toMatchObject({
+      configured: true,
+      default_project_id: PROJECT,
+      configuration_revision: 1,
+      association_generation: 1,
+    });
+
+    const pending = await created.startCandidate('b', crossProject, {
+      organizationId: OTHER_ORGANIZATION,
+    });
+    created.tokenOrganizations.set('access-candidate-b', OTHER_ORGANIZATION);
+    await created.callback(pending);
+    const candidate = await created.post('admin/candidates/confirm', 'b', {
+      candidate_id: pending.candidateId,
+      version: pending.version,
+    });
+    expect(candidate.response.status).toBe(200);
+    const target = await created.post('admin/change/target', 'b', {
+      target_project_id: crossProject,
+      candidate_id: pending.candidateId,
+      candidate_version: pending.version,
+    });
+    expect(target.response.status).toBe(200);
+    expect(target.body.data).toMatchObject({
+      current_project: { id: PROJECT, organization_id: ORG },
+      target_project: {
+        id: crossProject,
+        organization_id: OTHER_ORGANIZATION,
+        name: 'Cross Organization Project',
+      },
+      authorization_mode: 'candidate',
+      task_source_unchanged: true,
+    });
+    const oldStatus = await created.post('admin/status', 'a', {});
+    expect(oldStatus.body.data).toMatchObject({
+      configured: true,
+      default_project_id: PROJECT,
+    });
+    const oldTasks = await created.post('tasks', 'a', { project_id: PROJECT });
+    expect(oldTasks.response.status).toBe(200);
+
+    const confirmationId = await confirmationForCurrentProject(created, undefined, 'b');
+    const changed = await created.post('admin/change/apply', 'b', {
+      project_id: PROJECT,
+      target_project_id: crossProject,
+      confirmation_id: confirmationId,
+      expected_revision: 1,
+      candidate_id: pending.candidateId,
+      candidate_version: pending.version,
+    });
+    expect(changed.response.status).toBe(200);
+    expect(changed.body.data).toMatchObject({
+      default_project_id: crossProject,
+      authorization_mode: 'candidate',
+      association_generation: 2,
+      invalidated_association_generation: 1,
+      audit: { action: 'change_project', result: 'applied' },
+    });
+    expect((await created.post('status', 'a', {})).body.data).toMatchObject({
+      configured: true,
+      default_project_id: crossProject,
+      configuration_revision: 2,
+      association_generation: 2,
+    });
+  });
+
+  it('disconnects, clears scoped grants, restores native writes, and advances the generation on reconnect', async () => {
+    const created = pageHarness();
+    await activatePageAssociation(created);
+    await connect(created);
+    await created.callback(await created.start('b'));
+    expect((await created.post('status', 'a', {})).body.data).toMatchObject({
+      configured: true,
+      default_project_id: PROJECT,
+      configuration_revision: 1,
+      association_generation: 1,
+    });
+    const confirmationId = await confirmationForCurrentProject(created);
+
+    const disconnected = await created.post('admin/change/disconnect', 'a', {
+      project_id: PROJECT,
+      confirmation_id: confirmationId,
+      expected_revision: 1,
+    });
+    expect(disconnected.response.status).toBe(200);
+    expect(disconnected.body.data).toMatchObject({
+      configuration_revision: 2,
+      previous_revision: 1,
+      task_source: 'native',
+      association_generation: 2,
+      invalidated_association_generation: 1,
+      grants_removed: 2,
+      session_handoff: {
+        required: true,
+        selection_required: true,
+        historical_context_available: true,
+        write_binding_policy: 'rebind_required',
+      },
+      audit: { action: 'disconnect', result: 'applied' },
+    });
+    const grants = JSON.parse(readFileSync(created.grantPath, 'utf8')) as {
+      grants: unknown[];
+    };
+    expect(grants.grants).toEqual([]);
+    expect((await created.post('status', 'a', {})).body.data).toMatchObject({
+      configured: false,
+      connected: false,
+      configuration_revision: 2,
+      association_generation: 2,
+    });
+    const nativeWrite = await created.app.request('/api/v1/meta/issue/create', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Tdai-Service-Id': 'instance-a',
+        'X-Tdai-User-Key': 'key-a',
+      },
+      body: JSON.stringify({ team_id: TEAM, title: 'native after disconnect' }),
+    });
+    expect(nativeWrite.status).toBe(200);
+
+    const pending = await created.startCandidate('a', PROJECT);
+    await created.callback(pending);
+    const confirmed = await created.post('admin/candidates/confirm', 'a', {
+      candidate_id: pending.candidateId,
+      version: pending.version,
+    });
+    expect(confirmed.response.status).toBe(200);
+    const reconnected = await created.post('admin/activation/activate', 'a', {
+      candidate_id: pending.candidateId,
+      version: pending.version,
+      expected_revision: 2,
+    });
+    expect(reconnected.response.status).toBe(200);
+    expect(reconnected.body.data).toMatchObject({
+      configuration_revision: 3,
+      association_generation: 3,
+      invalidated_association_generation: 2,
+    });
+    expect((await created.post('status', 'a', {})).body.data).toMatchObject({
+      configured: true,
+      default_project_id: PROJECT,
+      configuration_revision: 3,
+      association_generation: 3,
     });
   });
 });

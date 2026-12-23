@@ -221,6 +221,10 @@ export interface TeambitionConnectionView {
   connected: boolean;
   /** The team's default Teambition project, when the team is integrated. */
   default_project_id?: string;
+  /** Current page-managed configuration version, including disconnected records. */
+  configuration_revision?: number;
+  /** Stable association generation used by clients to invalidate old bindings. */
+  association_generation?: number;
   /**
    * Panel task writes are enabled and the member is connected, but the
    * personal grant lacks `task:write` (authorized before writes were enabled,
@@ -271,6 +275,7 @@ export interface TeambitionManagementStatus
   default_project_id: string | null;
   candidate: TeambitionCandidateView | null;
   configuration_revision?: number;
+  association_generation?: number;
   project?: TeambitionCandidateProject | null;
 }
 
@@ -317,9 +322,54 @@ export interface TeambitionActivationResult {
   configuration_revision: number;
   management_source: 'page';
   previous_revision: number;
+  association_generation: number;
+  invalidated_association_generation: number;
   project: Pick<TeambitionCandidateProject, 'id' | 'organization_id'>;
   default_project_id: string;
   allowed_project_ids: string[];
+  audit: TeambitionConfigurationAuditView;
+}
+
+export interface TeambitionAssociationSessionHandoff {
+  required: true;
+  selection_required: true;
+  historical_context_available: true;
+  write_binding_policy: 'current_generation_only' | 'rebind_required';
+}
+
+export interface TeambitionChangeTargetPreview {
+  current_project: Pick<TeambitionCandidateProject, 'id' | 'organization_id'>;
+  target_project: TeambitionCandidateProject;
+  authorization_mode: 'reused_personal_grant' | 'candidate';
+  target_verified_at: string;
+  task_source_unchanged: true;
+}
+
+export interface TeambitionChangeProjectResult {
+  configuration_revision: number;
+  previous_revision: number;
+  management_source: 'page';
+  project: TeambitionCandidateProject;
+  default_project_id: string;
+  allowed_project_ids: string[];
+  task_source: 'teambition';
+  authorization_mode: 'reused_personal_grant' | 'candidate';
+  association_generation: number;
+  invalidated_association_generation: number;
+  session_handoff: TeambitionAssociationSessionHandoff;
+  audit: TeambitionConfigurationAuditView;
+}
+
+export interface TeambitionDisconnectResult {
+  configuration_revision: number;
+  previous_revision: number;
+  management_source: 'page';
+  task_source: 'native';
+  project: Pick<TeambitionCandidateProject, 'id' | 'organization_id'>;
+  association_generation: number;
+  invalidated_association_generation: number;
+  grants_removed: number;
+  session_handoff: TeambitionAssociationSessionHandoff;
   audit: TeambitionConfigurationAuditView;
 }
 
@@ -328,7 +378,7 @@ export interface TeambitionConfigurationAuditView {
   instance_id: string;
   team_id: string;
   memhub_user_id: string;
-  action: 'activate';
+  action: 'activate' | 'change_project' | 'disconnect';
   organization_id: string;
   project_id: string;
   before_revision: number;
