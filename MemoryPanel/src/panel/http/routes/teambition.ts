@@ -92,6 +92,14 @@ function optionalReason(body: Record<string, unknown>): string | undefined {
   return value;
 }
 
+function managementMigrationRequestId(c: Context, body: Record<string, unknown>): string {
+  if (body.request_id !== undefined) return requiredId(body, 'request_id');
+  const requestId = c.req.header('x-request-id');
+  return requestId && requestId.length <= 200 && !/\s/.test(requestId)
+    ? requestId
+    : randomUUID();
+}
+
 function requiredVersion(body: Record<string, unknown>): number {
   const value = body.version;
   if (!Number.isInteger(value) || (value as number) < 1) {
@@ -202,7 +210,7 @@ export function registerTeambitionRoutes(api: Hono, deps: PanelDeps): void {
     const body = await readBody(c);
     return run(c, deps, async () =>
       deps.teambition!.managementMigrationCommit(callerFrom(c, body), {
-        requestId: requiredId(body, 'request_id'),
+        requestId: managementMigrationRequestId(c, body),
         targetProjectId: requiredId(body, 'target_project_id'),
         expectedOrganizationId: requiredId(body, 'expected_organization_id'),
         expectedProjectIds: requiredStringArray(body, 'expected_project_ids'),
