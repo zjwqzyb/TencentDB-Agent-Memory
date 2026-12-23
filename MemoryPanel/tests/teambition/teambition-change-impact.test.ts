@@ -11,6 +11,7 @@ import { registerTeambitionChangePreviewRoutes } from '../../src/panel/http/rout
 
 const OTHER_PROJECT = 'project-b';
 const OTHER_ORGANIZATION = 'org-b';
+const OTHER_TEAM = 'team-b';
 const harnesses: TeambitionHarness[] = [];
 
 function harness(): TeambitionHarness {
@@ -53,6 +54,12 @@ function pageHarness(options: {
 
 function storedGrants(created: TeambitionHarness): unknown[] {
   return (JSON.parse(readFileSync(created.grantPath, 'utf8')) as { grants: unknown[] }).grants;
+}
+
+function storedGrantTeams(created: TeambitionHarness): string[] {
+  return (JSON.parse(readFileSync(created.grantPath, 'utf8')) as {
+    grants: Array<{ teamId: string }>;
+  }).grants.map((grant) => grant.teamId);
 }
 
 function mountPreviewRoutes(created: TeambitionHarness): void {
@@ -138,6 +145,22 @@ async function confirmationForCurrentProject(
   });
   expect(confirmed.response.status).toBe(200);
   return confirmationId;
+}
+
+function pauseIdentityVerification(created: TeambitionHarness): {
+  started: Promise<void>;
+  resume: () => void;
+} {
+  let resumeIdentity: (() => void) | undefined;
+  const started = new Promise<void>((resolveStarted) => {
+    created.beforeTool.set('teambition.user.me', () => {
+      resolveStarted();
+      return new Promise<void>((resolveIdentity) => {
+        resumeIdentity = resolveIdentity;
+      });
+    });
+  });
+  return { started, resume: () => resumeIdentity?.() };
 }
 
 function seedUnknownOperation(
@@ -886,4 +909,75 @@ describe('Teambition change impact preview', () => {
     await restarted.post('status', 'a', {});
     expect(storedGrants(created)).toHaveLength(2);
   });
+
+  it('rejects a member callback that races disconnect and reconnect', async () => {
+    const created = pageHarness();
+    await activatePageAssociation(created);
+    await connect(created);
+
+    const otherTeam = createTeambitionHarness({
+      writeEnabled: true,
+      teamId: OTHER_TEAM,
+      scopes: [{
+        teamId: OTHER_TEAM,
+        organizationId: ORG,
+        projectIds: [PROJECT],
+        defaultProjectId: PROJECT,
+        statusMap: { start: 'todo', done: 'done', cancelled: 'cancelled' },
+      }],
+      configurationStorePath: created.config.configurationStorePath,
+      grantStorePath: created.grantPath,
+    });
+    harnesses.push(otherTeam);
+    await connect(otherTeam);
+
+    const pending = await created.start('b');
+    const pause = pauseIdentityVerification(created);
+    const callback = created.callback(pending);
+    await pause.started;
+
+    const confirmationId = await confirmationForCurrentProject(created);
+    const disconnected = await created.post('admin/change/disconnect', 'a', {
+      project_id: PROJECT,
+      confirmation_id: confirmationId,
+      expected_revision: 1,
+    });
+    expect(disconnected.response.status).toBe(200);
+    expect(disconnected.body.data).toMatchObject({
+      task_source: 'native',
+      association_generation: 2,
+    });
+
+    const reconnectCandidate = await created.startCandidate('a', PROJECT);
+    await created.callback(reconnectCandidate);
+    const confirmed = await created.post('admin/candidates/confirm', 'a', {
+      candidate_id: reconnectCandidate.candidateId,
+      version: reconnectCandidate.version,
+    });
+    expect(confirmed.response.status).toBe(200);
+    const reconnected = await created.post('admin/activation/activate', 'a', {
+      candidate_id: reconnectCandidate.candidateId,
+      version: reconnectCandidate.version,
+      expected_revision: 2,
+    });
+    expect(reconnected.response.status).toBe(200);
+
+    pause.resume();
+    const result = await callback;
+    expect(result.headers.get('location')).toBe(
+      '/#/?teambition=error&reason=authorization_changed',
+    );
+    expect(storedGrantTeams(created)).toEqual([OTHER_TEAM]);
+
+    const newAuthorization = await created.callback(await created.start('b'));
+    expect(newAuthorization.headers.get('location')).toBe('/#/?teambition=connected');
+    expect(storedGrantTeams(created)).toEqual(expect.arrayContaining([TEAM, OTHER_TEAM]));
+
+    const otherStatus = await otherTeam.post('status', 'a', {});
+    expect(otherStatus.body.data).toMatchObject({
+      configured: true,
+      connected: true,
+      default_project_id: PROJECT,
+    });
+  }, 30_000);
 });
