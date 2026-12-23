@@ -15,6 +15,7 @@ import { ApiError } from '@/lib/api/base';
 import TeambitionActivationDialog from './TeambitionActivationDialog';
 import TeambitionChangeImpactDialog from './TeambitionChangeImpactDialog';
 import TeambitionProjectChangeDialog from './TeambitionProjectChangeDialog';
+import TeambitionManagementMigrationDialog from './TeambitionManagementMigrationDialog';
 import type { TeambitionChangeTargetPreview } from './teambition-change-impact-api';
 import TeambitionStatusDefaults from './TeambitionStatusDefaults';
 import TeambitionStatusMapping from './TeambitionStatusMapping';
@@ -137,6 +138,7 @@ export default function TeambitionTaskSourceSection({ teamId }: { teamId: string
   const [activationNotice, setActivationNotice] = useState('');
   const [changeImpactOpen, setChangeImpactOpen] = useState(false);
   const [changeTargetOpen, setChangeTargetOpen] = useState(false);
+  const [migrationOpen, setMigrationOpen] = useState(false);
   const [changeScope, setChangeScope] = useState<{
     teamId: string;
     revision: number;
@@ -414,6 +416,7 @@ export default function TeambitionTaskSourceSection({ teamId }: { teamId: string
             setActivationNotice('');
             setChangeImpactOpen(false);
             setChangeTargetOpen(false);
+            setMigrationOpen(false);
             setChangeScope(null);
             clearChangeCandidate();
             setDisconnectScope(null);
@@ -443,7 +446,26 @@ export default function TeambitionTaskSourceSection({ teamId }: { teamId: string
             </div>
             <div>
               <dt>{t('team.taskSource.managementSource')}</dt>
-              <dd>{t(`team.taskSource.source.${status.management_source}`)}</dd>
+              <dd className="_memory-task-source-management">
+                <span>
+                  {status.management_source === 'deployment'
+                    ? zh ? '由部署配置管理' : 'Managed by deployment configuration'
+                    : t(`team.taskSource.source.${status.management_source}`)}
+                </span>
+                {status.management_source === 'deployment' && status.can_manage && (
+                  <Button
+                    type="text"
+                    className="_memory-task-source-migration-link"
+                    disabled={busy || !status.default_project_id}
+                    onClick={() => {
+                      setActivationNotice('');
+                      setMigrationOpen(true);
+                    }}
+                  >
+                    <ArrowRightLeft size={14} /> {zh ? '迁移到页面管理' : 'Migrate to page management'}
+                  </Button>
+                )}
+              </dd>
             </div>
             <div>
               <dt>{t('team.taskSource.personalAuthorization')}</dt>
@@ -658,6 +680,28 @@ export default function TeambitionTaskSourceSection({ teamId }: { teamId: string
       )}
       {changeImpactOpen && (
         <TeambitionChangeImpactDialog teamId={teamId} onClose={() => setChangeImpactOpen(false)} />
+      )}
+      {migrationOpen && status?.management_source === 'deployment' && status.default_project_id && (
+        <TeambitionManagementMigrationDialog
+          teamId={teamId}
+          projectIds={status.project_ids ?? [status.default_project_id]}
+          defaultProjectId={status.default_project_id}
+          onClose={() => setMigrationOpen(false)}
+          onResultUnknown={async () => {
+            setMigrationOpen(false);
+            await loadStatus();
+          }}
+          onSucceeded={async (result) => {
+            setMigrationOpen(false);
+            setActivationNotice(
+              zh
+                ? `已迁移到页面管理，仅保留 ${result.default_project_id}，配置版本 ${result.configuration_revision}，请求编号 ${result.audit.request_id}。${result.status_mapping.state === 'published' ? '已采用现有共享映射。' : '原部署映射已保留为草稿，尚未生效，可在共享状态映射中核对并发布。'}移除项目的旧会话须重新选择任务或暂不绑定。`
+                : `Migrated to page management with only ${result.default_project_id} at revision ${result.configuration_revision}. Request ${result.audit.request_id}. ${result.status_mapping.state === 'published' ? 'The existing shared mapping is active.' : 'The deployment mapping is retained as an inactive draft. Review and publish it in Shared status mapping.'} Old sessions for removed projects require a current task selection or no task before continuing.`,
+            );
+            refreshStatusDefaults();
+            await loadStatus();
+          }}
+        />
       )}
       {changeTargetOpen && status?.management_source === 'page' && status.default_project_id && status.project?.organization_id && (
         <TeambitionProjectChangeDialog

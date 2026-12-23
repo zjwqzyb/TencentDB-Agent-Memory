@@ -74,6 +74,23 @@
   overflow-wrap: anywhere;
 }
 
+._memory-task-source-management {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+}
+
+._memory-task-source-management > span {
+  min-width: 0;
+}
+
+._memory-task-source-migration-link.tea-btn {
+  flex: 0 0 auto;
+  min-height: 24px;
+  padding: 0;
+}
+
 ._memory-task-source-candidate {
   display: flex;
   flex-direction: column;
