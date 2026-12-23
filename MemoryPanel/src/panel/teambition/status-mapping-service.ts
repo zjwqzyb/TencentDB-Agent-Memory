@@ -165,7 +165,7 @@ export class PanelTeambitionStatusMappingService {
     teamId: string;
     organizationId: string;
     projectId: string;
-    deploymentStatusMap: TeambitionStatusMapping;
+    deploymentStatusMap?: TeambitionStatusMapping;
     teamDefaults?: Partial<Record<TeambitionIssueStage, string>>;
   }): Promise<TeambitionStatusMappingMigrationView> {
     const published = this.deps.store.get(
@@ -182,7 +182,9 @@ export class PanelTeambitionStatusMappingService {
     const state = published ? 'published' : draft ? 'draft' : 'unpublished';
     const statusMap = published?.statusMap ?? {};
     const draftStatusMap = published ? null : draft?.statusMap ?? null;
-    const deploymentStatusMap = normalizeStatusMap(input.deploymentStatusMap);
+    const deploymentStatusMap = normalizeStatusMap(
+      input.deploymentStatusMap ?? draft?.statusMap ?? statusMap,
+    );
     const effectiveMapping = state === 'published' ? statusMap : draftStatusMap ?? {};
     const differences = state === 'published'
       ? statusMappingDiff(deploymentStatusMap, statusMap).map((entry) => ({
