@@ -507,4 +507,66 @@ describe('Teambition workbench frontend contract', () => {
       rawMessage: 'TB_AGENT_NOT_OWNED',
     });
   });
+
+  it('releases the caller claim with the latest revision without completing the task', async () => {
+    const harness = createTeambitionHarness({
+      writeEnabled: true,
+      scopes: [{ ...STATUS_SCOPE, defaultProjectId: PROJECT }],
+    });
+    harnesses.push(harness);
+    await harness.callback(await harness.start('a'));
+    const created = await harness.post('issue', 'a', {
+      operation: 'create',
+      agent_id: 'agent-a',
+      teambition: { project_id: PROJECT },
+      title: 'Release from the workbench',
+      issue: { stage: 'todo' },
+      request_id: 'web2-create-release',
+    });
+    expect(created.response.status).toBe(200);
+    const prepared = await harness.post('issue', 'a', {
+      operation: 'prepare',
+      agent_id: 'agent-a',
+      task_id: created.body.data!.task_id,
+      issue: {
+        kind: 'enhancement',
+        triage: 'ready-for-agent',
+        stage: 'todo',
+        acceptance: [{ text: 'Release keeps the task open', done: false }],
+      },
+      request_id: 'web2-prepare-release',
+    });
+    expect(prepared.response.status).toBe(200);
+    const claimed = await harness.post('issue', 'a', {
+      operation: 'claim',
+      agent_id: 'agent-a',
+      task_id: created.body.data!.task_id,
+      expected_revision: prepared.body.data!.work_item!.revision,
+      request_id: 'web2-claim-release',
+    });
+    expect(claimed.response.status).toBe(200);
+    const task = claimed.body.data!;
+    const requests = usePanelFetch(harness);
+
+    const released = await teambitionConnectionApi.releaseIssue(TEAM, 'agent-a', {
+      task_id: task.task_id,
+      expected_revision: task.work_item!.revision,
+      request_id: 'web2-self-release',
+    });
+
+    expect(requests.at(-1)).toEqual({
+      operation: 'release',
+      team_id: TEAM,
+      agent_id: 'agent-a',
+      task_id: task.task_id,
+      expected_revision: task.work_item!.revision,
+      request_id: 'web2-self-release',
+    });
+    expect(released.claim).toBeNull();
+    expect(released.work_item).toMatchObject({
+      stage: 'todo',
+      revision: task.work_item!.revision + 1,
+    });
+    expect(released.external.is_done).toBe(false);
+  });
 });

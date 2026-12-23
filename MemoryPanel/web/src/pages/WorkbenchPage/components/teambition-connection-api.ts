@@ -210,7 +210,18 @@ export interface TeambitionIssueView {
   trace: {
     bound_at: string[];
     sessions: Array<{ session_id: string; bound_at: string; last_seen_at: string }>;
-    claims: Array<{ agent_id: string; state: string; at: string }>;
+    claims: Array<{
+      agent_id: string;
+      state: string;
+      at: string;
+      release?: {
+        user_id: string;
+        agent_id: string;
+        role: 'claimant' | 'owner' | 'admin';
+        reason?: string;
+        request_id: string;
+      };
+    }>;
     acceptances: Array<{
       agent_id: string;
       at: string;
@@ -259,6 +270,13 @@ export interface TeambitionIssueUpdateInput {
     stage: TeambitionIssueStage;
     status_id?: string;
   };
+}
+
+export interface TeambitionIssueReleaseInput {
+  task_id: string;
+  expected_revision: number;
+  request_id: string;
+  reason?: string;
 }
 
 interface TeambitionStartResult {
@@ -598,10 +616,46 @@ function parseIssueView(value: unknown): TeambitionIssueView {
         };
       }),
       claims: traceClaims.map((entry, index) => {
+        const releaseValue = entry.release;
+        const release = releaseValue === undefined
+          ? null
+          : objectValue(releaseValue, `trace.claims[${index}].release`);
+        const role = release ? stringValue(release.role, `trace.claims[${index}].release.role`) : null;
+        if (role !== null && !['claimant', 'owner', 'admin'].includes(role)) {
+          throw new Error(`Invalid Teambition response field: trace.claims[${index}].release.role`);
+        }
         return {
           agent_id: stringValue(entry.agent_id, `trace.claims[${index}].agent_id`),
           state: stringValue(entry.state, `trace.claims[${index}].state`),
           at: stringValue(entry.at, `trace.claims[${index}].at`),
+          ...(release
+            ? {
+                release: {
+                  user_id: stringValue(
+                    release.user_id,
+                    `trace.claims[${index}].release.user_id`,
+                  ),
+                  agent_id: stringValue(
+                    release.agent_id,
+                    `trace.claims[${index}].release.agent_id`,
+                  ),
+                  role: role as 'claimant' | 'owner' | 'admin',
+                  ...(release.reason === undefined
+                    ? {}
+                    : {
+                        reason: stringValue(
+                          release.reason,
+                          `trace.claims[${index}].release.reason`,
+                          true,
+                        ),
+                      }),
+                  request_id: stringValue(
+                    release.request_id,
+                    `trace.claims[${index}].release.request_id`,
+                  ),
+                },
+              }
+            : {}),
         };
       }),
       acceptances: traceAcceptances.map((entry, index) => {
@@ -1213,6 +1267,31 @@ export const teambitionConnectionApi = {
             teambition: { updated: input.updated },
             request_id: input.request_id,
             issue: input.issue,
+          },
+          signal,
+        ),
+      ),
+      { teamId, taskId: input.task_id },
+    ),
+
+  releaseIssue: async (
+    teamId: string,
+    agentId: string,
+    input: TeambitionIssueReleaseInput,
+    signal?: AbortSignal,
+  ) =>
+    verifyIssueScope(
+      parseIssueView(
+        await post<unknown>(
+          'issue',
+          teamId,
+          {
+            operation: 'release',
+            agent_id: agentId,
+            task_id: input.task_id,
+            expected_revision: input.expected_revision,
+            request_id: input.request_id,
+            ...(input.reason === undefined ? {} : { reason: input.reason }),
           },
           signal,
         ),
