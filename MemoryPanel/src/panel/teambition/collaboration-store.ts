@@ -302,6 +302,14 @@ export class FileTeambitionCollaborationStore {
       .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
   }
 
+  /** All operation receipts of one team, including an unbound create still being reconciled. */
+  listOperationsForTeam(teamId: string): TeambitionOperationReceipt[] {
+    return [...this.operations.values()]
+      .filter((receipt) => receipt.teamId === teamId)
+      .map((receipt) => ({ ...receipt }))
+      .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
+  }
+
   getSession(key: string): TeambitionSessionRecord | null {
     const record = this.sessions.get(key);
     return record ? { ...record } : null;
@@ -324,6 +332,13 @@ export class FileTeambitionCollaborationStore {
       )
       .map((record) => ({ ...record }))
       .sort((left, right) => right.lastSeenAt.localeCompare(left.lastSeenAt));
+  }
+
+  listSessionsForTask(taskId: string, teamId: string): TeambitionSessionRecord[] {
+    return [...this.sessions.values()]
+      .filter((record) => record.taskId === taskId && record.teamId === teamId)
+      .map((record) => ({ ...record }))
+      .sort((left, right) => left.boundAt.localeCompare(right.boundAt));
   }
 
   getAttachments(taskId: string): TeambitionAttachmentRecord[] {
