@@ -28,8 +28,16 @@ export interface TeambitionTeamConfigurationRecord {
   projectName: string;
   uniqueIdPrefix: string;
   statusMap: Record<string, string>;
+  managementMigration?: TeambitionManagementMigrationMarker;
   updatedByUserId: string;
   updatedAt: string;
+}
+
+export interface TeambitionManagementMigrationMarker {
+  source: 'deployment';
+  fromProjectIds: string[];
+  requestId: string;
+  migratedAt: string;
 }
 
 export interface TeambitionConfigurationAuditRecord {
@@ -37,7 +45,7 @@ export interface TeambitionConfigurationAuditRecord {
   instanceId: string;
   teamId: string;
   memhubUserId: string;
-  action: 'activate' | 'change_project' | 'disconnect';
+  action: 'activate' | 'change_project' | 'disconnect' | 'migrate_management';
   organizationId: string;
   projectId: string;
   beforeRevision: number;
@@ -150,7 +158,7 @@ export class FileTeambitionTeamConfigurationStore {
     errorCode: string;
     requestId: string;
     now: string;
-    action?: 'activate' | 'change_project' | 'disconnect';
+    action?: 'activate' | 'change_project' | 'disconnect' | 'migrate_management';
   }): void {
     const audit: TeambitionConfigurationAuditRecord = {
       requestId: input.requestId,
@@ -299,6 +307,95 @@ export class FileTeambitionTeamConfigurationStore {
         name: current.projectName,
         unique_id_prefix: current.uniqueIdPrefix,
       },
+    });
+  }
+
+  async migrateFromDeployment(input: {
+    instanceId: string;
+    teamId: string;
+    expectedOrganizationId: string;
+    expectedProjectIds: string[];
+    organizationId: string;
+    project: {
+      id: string;
+      organization_id: string;
+      name: string;
+      unique_id_prefix: string;
+    };
+    userId: string;
+    requestId: string;
+    now: string;
+    beforeCommit?: () => Promise<void>;
+  }): Promise<TeambitionTeamConfigurationRecord> {
+    return withStoreFileLock(this.filePath, `${this.filePath}.lock`, async () => {
+      this.refresh();
+      this.assertReadable();
+      if (this.degraded) {
+        throw new PanelTeambitionError('TB_CONFIGURATION_STORE_INVALID', 503);
+      }
+      const current = this.configurations.get(key(input.instanceId, input.teamId));
+      if (current) {
+        throw new PanelTeambitionError(
+          current.state === 'active' ? 'TB_ALREADY_ACTIVE' : 'TB_ALREADY_MIGRATED',
+          409,
+          'request_failed',
+          { current_revision: current.revision },
+        );
+      }
+      if (
+        input.expectedOrganizationId !== input.organizationId ||
+        !sameProjectIds(input.expectedProjectIds, [...new Set(input.expectedProjectIds)])
+      ) {
+        throw new PanelTeambitionError('TB_DEPLOYMENT_SCOPE_CHANGED', 409, 'request_failed');
+      }
+      await input.beforeCommit?.();
+      const record: TeambitionTeamConfigurationRecord = {
+        instanceId: input.instanceId,
+        teamId: input.teamId,
+        revision: 1,
+        associationGeneration: 1,
+        managementSource: 'page',
+        state: 'active',
+        organizationId: input.project.organization_id,
+        projectId: input.project.id,
+        projectName: input.project.name,
+        uniqueIdPrefix: input.project.unique_id_prefix,
+        statusMap: {},
+        managementMigration: {
+          source: 'deployment',
+          fromProjectIds: [...input.expectedProjectIds],
+          requestId: input.requestId,
+          migratedAt: input.now,
+        },
+        updatedByUserId: input.userId,
+        updatedAt: input.now,
+      };
+      const audit: TeambitionConfigurationAuditRecord = {
+        requestId: input.requestId,
+        instanceId: input.instanceId,
+        teamId: input.teamId,
+        memhubUserId: input.userId,
+        action: 'migrate_management',
+        organizationId: input.organizationId,
+        projectId: input.project.id,
+        beforeRevision: 0,
+        afterRevision: record.revision,
+        result: 'applied',
+        createdAt: input.now,
+      };
+      const previous = this.fileSnapshot();
+      this.configurations.set(key(input.instanceId, input.teamId), record);
+      this.audits.push(audit);
+      const next = this.fileSnapshot();
+      try {
+        this.commitFile(previous, next);
+      } catch (error) {
+        this.reload();
+        throw new PanelTeambitionError('TB_CONFIGURATION_WRITE_FAILED', 409, 'request_failed', {
+          reason: error instanceof Error ? error.name : 'write_failed',
+        });
+      }
+      return { ...record, statusMap: {} };
     });
   }
 
@@ -579,6 +676,10 @@ function key(instanceId: string, teamId: string): string {
   return JSON.stringify([instanceId, teamId]);
 }
 
+function sameProjectIds(left: readonly string[], right: readonly string[]): boolean {
+  return left.length === right.length && left.every((value, index) => value === right[index]);
+}
+
 function validateFile(file: ConfigurationFile): void {
   if (
     !file ||
@@ -621,6 +722,22 @@ function validateFile(file: ConfigurationFile): void {
     ) {
       throw new Error('invalid Teambition team configuration record');
     }
+    if (record.managementMigration !== undefined) {
+      const marker = record.managementMigration;
+      if (
+        marker.source !== 'deployment' ||
+        !Array.isArray(marker.fromProjectIds) ||
+        marker.fromProjectIds.length < 1 ||
+        marker.fromProjectIds.some((projectId) => typeof projectId !== 'string' || !projectId) ||
+        new Set(marker.fromProjectIds).size !== marker.fromProjectIds.length ||
+        typeof marker.requestId !== 'string' ||
+        !marker.requestId ||
+        typeof marker.migratedAt !== 'string' ||
+        !marker.migratedAt
+      ) {
+        throw new Error('invalid Teambition team configuration migration marker');
+      }
+    }
     for (const [statusId, stage] of Object.entries(record.statusMap)) {
       if (!statusId || typeof stage !== 'string' || !CONFIGURATION_STAGES.has(stage)) {
         throw new Error('invalid Teambition team configuration record');
@@ -662,7 +779,12 @@ function validateAudit(audit: TeambitionConfigurationAuditRecord): boolean {
     !!audit.teamId &&
     typeof audit.memhubUserId === 'string' &&
     !!audit.memhubUserId &&
-    ['activate', 'change_project', 'disconnect'].includes(audit.action) &&
+    [
+      'activate',
+      'change_project',
+      'disconnect',
+      'migrate_management',
+    ].includes(audit.action) &&
     typeof audit.organizationId === 'string' &&
     !!audit.organizationId &&
     typeof audit.projectId === 'string' &&
