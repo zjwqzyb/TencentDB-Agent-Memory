@@ -69,6 +69,7 @@ export interface TeambitionManagementStatus {
   candidate: TeambitionCandidate | null;
   configuration_revision?: number;
   project?: TeambitionCandidateProject | null;
+  project_ids?: string[];
 }
 
 export interface TeambitionActivationNativeTask {
@@ -1134,6 +1135,9 @@ function parseManagementStatus(value: unknown): TeambitionManagementStatus {
     throw new Error('Invalid Teambition page configuration revision');
   }
   const defaultProjectId = status.default_project_id;
+  const projectIds = status.project_ids === undefined
+    ? undefined
+    : stringArray(status.project_ids, 'project_ids');
   if (
     defaultProjectId !== null &&
     (typeof defaultProjectId !== 'string' || !defaultProjectId.trim())
@@ -1153,6 +1157,7 @@ function parseManagementStatus(value: unknown): TeambitionManagementStatus {
     candidate: status.candidate === null ? null : parseCandidate(status.candidate),
     ...(configurationRevision === undefined ? {} : { configuration_revision: configurationRevision }),
     ...(project === undefined ? {} : { project }),
+    ...(projectIds === undefined ? {} : { project_ids: projectIds }),
   };
 }
 
