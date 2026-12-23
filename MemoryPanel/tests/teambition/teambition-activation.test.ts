@@ -1,16 +1,20 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   ORG,
   PROJECT,
+  TEAM,
   createTeambitionHarness,
+  taskFixture,
   type HarnessUser,
   type TeambitionHarness,
 } from './harness.js';
 import { FileTeambitionTeamConfigurationStore } from '../../src/panel/teambition/team-configuration-store.js';
 
 const harnesses: TeambitionHarness[] = [];
+const migrationDirectories: string[] = [];
 
 function activeConfiguration(projectId = PROJECT) {
   return {
@@ -52,6 +56,9 @@ async function confirmedCandidate(h: TeambitionHarness, user: HarnessUser = 'a')
 
 afterEach(() => {
   for (const created of harnesses.splice(0)) created.dispose();
+  for (const directory of migrationDirectories.splice(0)) {
+    rmSync(directory, { recursive: true, force: true });
+  }
 });
 
 describe('Teambition team project activation', () => {
@@ -190,6 +197,98 @@ describe('Teambition team project activation', () => {
     });
     expect(activated.response.status).toBe(200);
     expect(activated.body.data).toMatchObject({ configuration_revision: 1 });
+  });
+
+  it('rechecks native claims when activation is submitted', async () => {
+    const h = harness();
+    const candidate = await confirmedCandidate(h);
+    const preview = await h.post('admin/activation/preview', 'a', {
+      candidate_id: candidate.candidateId,
+      version: candidate.version,
+    });
+    expect(preview.response.status).toBe(200);
+
+    h.localIssues.push({
+      task_id: 'task-late-claim',
+      team_id: 'team-a',
+      title: '预览后领取的原生任务',
+      status: 'running',
+      updated_at: '2026-12-22T00:00:00Z',
+      issue: { stage: 'in_progress', assignee_agent_id: 'agent-a' },
+    });
+    const rejected = await h.post('admin/activation/activate', 'a', {
+      candidate_id: candidate.candidateId,
+      version: candidate.version,
+      expected_revision: 0,
+    });
+
+    expect(rejected.response.status).toBe(409);
+    expect(rejected.body.message).toBe('TB_NATIVE_CLAIMS_ACTIVE');
+    expect((await h.post('admin/status', 'a', {})).body.data).toMatchObject({
+      configured: false,
+      management_source: 'none',
+    });
+  });
+
+  it('uses the page-managed project for historical resolution and collaboration context', async () => {
+    const migrationDirectory = mkdtempSync(join(tmpdir(), 'tb64-activation-migration-'));
+    migrationDirectories.push(migrationDirectory);
+    const migrationPath = join(migrationDirectory, 'migration-links.json');
+    writeFileSync(migrationPath, JSON.stringify([{
+      teamId: TEAM,
+      organizationId: ORG,
+      projectId: PROJECT,
+      memhubTaskId: 'task-legacy0001',
+      tbTaskId: 'task-shared',
+    }]));
+    const h = createTeambitionHarness({
+      scopes: [],
+      writeEnabled: true,
+      migrationPath,
+      sharedTasks: [taskFixture({
+        id: 'task-shared',
+        projectId: PROJECT,
+        content: 'Migrated task title',
+        note: 'Migrated task body',
+      })],
+    });
+    harnesses.push(h);
+    const candidate = await confirmedCandidate(h);
+    const activated = await h.post('admin/activation/activate', 'a', {
+      candidate_id: candidate.candidateId,
+      version: candidate.version,
+      expected_revision: 0,
+    });
+    expect(activated.response.status).toBe(200);
+    await h.callback(await h.start('a'));
+
+    const resolved = await h.post('resolve', 'a', {
+      agent_id: 'agent-a',
+      task_id: 'task-legacy0001',
+    });
+    expect(resolved.response.status).toBe(200);
+    expect(resolved.body.data).toMatchObject({
+      project_id: PROJECT,
+      external_id: 'task-shared',
+      legacy_task_id: 'task-legacy0001',
+    });
+
+    const context = await h.post('context', 'a', {
+      agent_id: 'agent-a',
+      task_id: resolved.body.data!.task_id,
+    });
+    expect(context.response.status).toBe(200);
+    expect(context.body.data).toMatchObject({
+      title: 'Migrated task title',
+      external: { project_id: PROJECT, external_id: 'task-shared' },
+    });
+
+    const defaults = await h.post('status-defaults', 'a', {});
+    expect(defaults.response.status).toBe(200);
+    expect(defaults.body.data).toMatchObject({
+      configured: true,
+      project_id: PROJECT,
+    });
   });
 
   it('records safe audit entries for rejected activations', async () => {
