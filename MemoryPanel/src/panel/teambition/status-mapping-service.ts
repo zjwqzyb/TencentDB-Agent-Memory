@@ -1,0 +1,245 @@
+import type {
+  TeambitionAuthorizedAccess,
+  TeambitionCaller,
+  TeambitionIssueStage,
+  TeambitionManagementSource,
+} from './contracts.js';
+import { PanelTeambitionError } from './contracts.js';
+import { unwrapTeambitionToolResult } from './official-mcp.js';
+import { availableStatusIds } from './status-target.js';
+import type {
+  FileTeambitionStatusMappingStore,
+  TeambitionStatusMappingAuditRecord,
+} from './status-mapping-store.js';
+
+const STAGES = new Set(['backlog', 'todo', 'in_progress', 'in_review', 'done', 'cancelled']);
+const ID = /^[^\s]{1,200}$/;
+
+export type TeambitionProjectManagementVerifier = (input: {
+  caller: TeambitionCaller;
+  tbUserId: string;
+  organizationId: string;
+  projectId: string;
+}) => Promise<boolean>;
+
+export interface TeambitionStatusMappingContext {
+  memhubUserId: string;
+  canManage: boolean;
+  managementSource: TeambitionManagementSource;
+  scope: {
+    organizationId: string;
+    projectId: string | null;
+    statusMap: Record<string, string>;
+  } | null;
+}
+
+export interface TeambitionStatusMappingView {
+  configured: boolean;
+  can_manage: boolean;
+  management_source: TeambitionManagementSource;
+  project_id: string | null;
+  published: boolean;
+  revision: number;
+  status_map: Record<string, string>;
+}
+
+export interface TeambitionStatusMappingPublishResult extends TeambitionStatusMappingView {
+  previous_revision: number;
+}
+
+/** View and publication of the status mapping shared by page-managed teams. */
+export class PanelTeambitionStatusMappingService {
+  constructor(private readonly deps: {
+    store: FileTeambitionStatusMappingStore;
+    context: (caller: TeambitionCaller) => Promise<TeambitionStatusMappingContext>;
+    access: (caller: TeambitionCaller) => Promise<TeambitionAuthorizedAccess>;
+    projectManagementVerifier?: TeambitionProjectManagementVerifier;
+    now?: () => number;
+  }) {}
+
+  private nowIso(): string {
+    return new Date((this.deps.now ?? Date.now)()).toISOString();
+  }
+
+  async view(caller: TeambitionCaller): Promise<TeambitionStatusMappingView> {
+    const context = await this.deps.context(caller);
+    if (!context.scope) {
+      return {
+        configured: false,
+        can_manage: context.canManage,
+        management_source: context.managementSource,
+        project_id: null,
+        published: false,
+        revision: 0,
+        status_map: {},
+      };
+    }
+    if (!context.scope.projectId) {
+      return {
+        configured: true,
+        can_manage: context.canManage,
+        management_source: context.managementSource,
+        project_id: null,
+        published: false,
+        revision: 0,
+        status_map: context.scope.statusMap,
+      };
+    }
+    if (context.managementSource !== 'page') {
+      return {
+        configured: true,
+        can_manage: context.canManage,
+        management_source: context.managementSource,
+        project_id: context.scope.projectId,
+        published: false,
+        revision: 0,
+        status_map: context.scope.statusMap,
+      };
+    }
+    const record = this.deps.store.get(
+      caller.instanceId,
+      context.scope.organizationId,
+      context.scope.projectId,
+    );
+    return {
+      configured: true,
+      can_manage: context.canManage,
+      management_source: context.managementSource,
+      project_id: context.scope.projectId,
+      published: !!record,
+      revision: record?.revision ?? 0,
+      status_map: record?.statusMap ?? {},
+    };
+  }
+
+  async publish(
+    caller: TeambitionCaller,
+    input: {
+      expectedRevision: number;
+      requestId: string;
+      statusMap: Record<string, string>;
+    },
+  ): Promise<TeambitionStatusMappingPublishResult> {
+    const context = await this.deps.context(caller);
+    if (!context.canManage) {
+      throw new PanelTeambitionError('TB_MANAGEMENT_FORBIDDEN', 403);
+    }
+    if (context.managementSource !== 'page') {
+      throw new PanelTeambitionError('TB_STATUS_MAPPING_PAGE_MANAGED_REQUIRED', 409);
+    }
+    if (!context.scope?.projectId) {
+      throw new PanelTeambitionError('TB_PROJECT_NOT_AUTHORIZED', 403);
+    }
+    const projectId = context.scope.projectId;
+    const organizationId = context.scope.organizationId;
+    const statusMap = normalizeStatusMap(input.statusMap);
+    const access = await this.deps.access(caller);
+    if (Object.keys(statusMap).length > 0) {
+      await this.verifyWorkflowStatuses(access, projectId, statusMap);
+    }
+    if (!this.deps.projectManagementVerifier) {
+      throw new PanelTeambitionError('TB_PROJECT_MANAGEMENT_UNVERIFIED', 403, 'request_failed', {
+        reason: 'project_management_evidence_unavailable',
+      });
+    }
+    const verified = await this.deps.projectManagementVerifier({
+      caller,
+      tbUserId: access.authorization.tbUserId,
+      organizationId,
+      projectId,
+    });
+    if (!verified) {
+      throw new PanelTeambitionError('TB_PROJECT_MANAGEMENT_UNVERIFIED', 403, 'request_failed', {
+        reason: 'project_management_permission_not_granted',
+      });
+    }
+    const previousRevision = this.deps.store.get(caller.instanceId, organizationId, projectId)?.revision ?? 0;
+    const record = await this.deps.store.publish({
+      instanceId: caller.instanceId,
+      organizationId,
+      projectId,
+      expectedRevision: input.expectedRevision,
+      statusMap,
+      memhubUserId: context.memhubUserId,
+      requestId: input.requestId,
+      now: this.nowIso(),
+    });
+    return {
+      configured: true,
+      can_manage: true,
+      management_source: 'page',
+      project_id: projectId,
+      published: true,
+      revision: record.revision,
+      previous_revision: previousRevision,
+      status_map: { ...record.statusMap },
+    };
+  }
+
+  async audit(
+    caller: TeambitionCaller,
+    input: { requestId?: string },
+  ): Promise<{ items: TeambitionStatusMappingAuditRecord[] }> {
+    const context = await this.deps.context(caller);
+    if (!context.scope?.projectId) {
+      throw new PanelTeambitionError('TB_PROJECT_NOT_AUTHORIZED', 403);
+    }
+    if (!context.canManage) {
+      throw new PanelTeambitionError('TB_MANAGEMENT_FORBIDDEN', 403);
+    }
+    const items = this.deps.store.auditsFor(
+      caller.instanceId,
+      context.scope.organizationId,
+      context.scope.projectId,
+      input.requestId,
+    );
+    return { items };
+  }
+
+  private async verifyWorkflowStatuses(
+    access: TeambitionAuthorizedAccess,
+    projectId: string,
+    statusMap: Record<string, TeambitionIssueStage>,
+  ): Promise<void> {
+    const page = await access.query.listTasks(projectId, { pageSize: 100 }) as {
+      items?: Array<{ id?: unknown }>;
+    };
+    const first = page.items?.[0];
+    const taskId = typeof first?.id === 'string' ? first.id : null;
+    if (!taskId) {
+      throw new PanelTeambitionError('TB_STATUS_WORKFLOW_UNVERIFIED', 409, 'request_failed', {
+        reason: 'no_task_available',
+      });
+    }
+    const raw = await access.callReadTool('teambition.task.tfs-available', {
+      taskId,
+    });
+    const payload = unwrapTeambitionToolResult(raw);
+    const available = availableStatusIds(payload);
+    if (!available) {
+      throw new PanelTeambitionError('TB_STATUS_WORKFLOW_UNVERIFIED', 409, 'request_failed', {
+        reason: 'status_shape_unrecognized',
+      });
+    }
+    const missing = Object.keys(statusMap).filter((statusId) => !available.options.includes(statusId));
+    if (missing.length > 0) {
+      throw new PanelTeambitionError('TB_STATUS_WORKFLOW_UNVERIFIED', 409, 'request_failed', {
+        reason: 'status_not_offered_by_workflow',
+        missing_status_ids: missing,
+      });
+    }
+  }
+}
+
+function normalizeStatusMap(value: Record<string, string>): Record<string, TeambitionIssueStage> {
+  const result: Record<string, TeambitionIssueStage> = {};
+  for (const [statusId, stage] of Object.entries(value)) {
+    if (!ID.test(statusId) || typeof stage !== 'string' || !STAGES.has(stage)) {
+      throw new PanelTeambitionError('TB_STATUS_MAPPING_INVALID', 400, 'request_failed', {
+        status_id: statusId,
+      });
+    }
+    result[statusId] = stage as TeambitionIssueStage;
+  }
+  return result;
+}
