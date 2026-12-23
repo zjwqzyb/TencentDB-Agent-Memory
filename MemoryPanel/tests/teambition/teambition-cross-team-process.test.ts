@@ -11,17 +11,15 @@ const WORKER = fileURLToPath(new URL('./claim-worker.ts', import.meta.url));
 const workers: ChildProcess[] = [];
 const directories: string[] = [];
 
-async function waitForPendingStoreLock(storeDirectory: string): Promise<void> {
-  const lockDirectory = join(storeDirectory, 'collaboration.json.claim-locks');
+async function waitForPendingTeamSourceLock(storeDirectory: string): Promise<void> {
+  const lockDirectory = join(storeDirectory, 'collaboration.json.source-locks');
   const startedAt = Date.now();
   while (Date.now() - startedAt < 5_000) {
-    const pending = readdirSync(lockDirectory).some(
-      (name) => name.startsWith('store.lock.') && name.endsWith('.pending'),
-    );
+    const pending = readdirSync(lockDirectory).some((name) => name.endsWith('.pending'));
     if (pending) return;
     await new Promise((resolve) => setImmediate(resolve));
   }
-  throw new Error('release did not queue on the shared store lock');
+  throw new Error('release did not queue on the shared team source lock');
 }
 
 interface ReadyMessage {
@@ -41,7 +39,7 @@ function nextMessage<T extends WorkerResponse>(
   child: ChildProcess,
   type: T['type'],
 ): Promise<T> {
-  return new Promise((resolve, reject) => {
+  const message = new Promise<T>((resolve, reject) => {
     const timeout = setTimeout(
       () => finish(new Error(`timed out waiting for worker ${type}`)),
       20_000,
@@ -62,6 +60,10 @@ function nextMessage<T extends WorkerResponse>(
     child.on('message', onMessage);
     child.on('exit', onExit);
   });
+  // A failed assertion can abandon a wait before afterEach kills the worker.
+  // Keep that cleanup rejection from becoming a separate unhandled Vitest error.
+  message.catch(() => undefined);
+  return message;
 }
 
 async function startWorker(input: {
@@ -360,7 +362,7 @@ describe('cross-process Teambition claims', () => {
       expectedRevision: 1,
       reason: 'testing recovery and release ordering',
     });
-    await waitForPendingStoreLock(sharedStoreDirectory);
+    await waitForPendingTeamSourceLock(sharedStoreDirectory);
 
     claimant.child.send({ type: 'resume' });
     const retryResult = await retry;
@@ -452,8 +454,8 @@ describe('cross-process Teambition claims', () => {
     expect(claimResult.body!.message).toBe('TB_ALREADY_CLAIMED');
   }, 30_000);
 
-  it('keeps the claimant on the work item when another process updates it from a stale snapshot', async () => {
-    const sharedStoreDirectory = mkdtempSync(join(tmpdir(), 'tb64-cross-process-stale-'));
+  it('serializes same-team updates with claims and preserves the claimant across revision-safe updates', async () => {
+    const sharedStoreDirectory = mkdtempSync(join(tmpdir(), 'tb64-same-team-update-'));
     directories.push(sharedStoreDirectory);
     const claimant = await startWorker({
       teamId: 'team-a',
@@ -475,44 +477,87 @@ describe('cross-process Teambition claims', () => {
     updater.child.send({ type: 'bind', externalId: 'task-cross-team-process' });
     expect((await bound).status).toBe(200);
 
-    // The updater reads work item revision 0 and then waits before the remote read.
     const paused = nextMessage(updater.child, 'paused');
-    const updated = nextMessage<WorkerResponse & { type: 'update-result' }>(
+    const commented = nextMessage<WorkerResponse & { type: 'comment-result' }>(
       updater.child,
-      'update-result',
+      'comment-result',
     );
     updater.child.send({
-      type: 'update',
-      requestId: 'update-from-stale-snapshot',
-      stage: 'in_progress',
+      type: 'comment',
+      requestId: 'same-team-comment-before-claim',
       pauseBeforeWrite: true,
     });
     await paused;
+
+    const blockedClaim = nextMessage<WorkerResponse & { type: 'claim-result' }>(
+      claimant.child,
+      'claim-result',
+    );
+    claimant.child.send({ type: 'claim', requestId: 'claim-during-same-team-comment' });
+    const blockedClaimResult = await blockedClaim;
+    expect(blockedClaimResult.status).toBe(503);
+    expect(blockedClaimResult.body!.message).toBe('TB_SOURCE_LOCK_BUSY');
+
+    updater.child.send({ type: 'resume' });
+    const commentBeforeClaim = await commented;
+    expect(commentBeforeClaim.status).toBe(200);
 
     const claimed = nextMessage<WorkerResponse & { type: 'claim-result' }>(
       claimant.child,
       'claim-result',
     );
-    claimant.child.send({ type: 'claim', requestId: 'claim-before-stale-update' });
-    expect((await claimed).status).toBe(200);
-
-    updater.child.send({ type: 'resume' });
-    const result = await updated;
-    expect(result.status).toBe(200);
-    expect(result.body!.data!.work_item).toMatchObject({
-      stage: 'in_progress',
+    claimant.child.send({
+      type: 'claim',
+      requestId: 'claim-after-same-team-comment',
+    });
+    const claimedResult = await claimed;
+    expect(claimedResult.status).toBe(200);
+    expect(claimedResult.body!.data!.work_item).toMatchObject({
+      stage: 'todo',
       assignee_agent_id: 'agent-a',
-      revision: 2,
+      revision: 1,
     });
 
-    const observed = nextMessage<WorkerResponse & { type: 'get-result' }>(
-      claimant.child,
+    const staleUpdate = nextMessage<WorkerResponse & { type: 'update-result' }>(
+      updater.child,
+      'update-result',
+    );
+    updater.child.send({
+      type: 'update',
+      requestId: 'same-team-update-from-old-revision',
+      stage: 'in_progress',
+      expectedRevision: 0,
+    });
+    const staleUpdateResult = await staleUpdate;
+    expect(staleUpdateResult.status).toBe(409);
+    expect(staleUpdateResult.body!.message).toBe('TB_REVISION_CONFLICT');
+
+    const unchanged = nextMessage<WorkerResponse & { type: 'get-result' }>(
+      updater.child,
       'get-result',
     );
-    claimant.child.send({ type: 'get' });
-    const view = (await observed).body!.data!;
-    expect(view.claim).toMatchObject({ agent_id: 'agent-a', state: 'claimed' });
-    expect(view.work_item).toMatchObject({
+    updater.child.send({ type: 'get' });
+    const unchangedResult = await unchanged;
+    expect(unchangedResult.body!.data!.work_item).toMatchObject({
+      stage: 'todo',
+      assignee_agent_id: 'agent-a',
+      revision: 1,
+    });
+    expect(unchangedResult.body!.data!.claim).toMatchObject({ agent_id: 'agent-a' });
+
+    const currentUpdate = nextMessage<WorkerResponse & { type: 'update-result' }>(
+      updater.child,
+      'update-result',
+    );
+    updater.child.send({
+      type: 'update',
+      requestId: 'same-team-update-from-current-revision',
+      stage: 'in_progress',
+      expectedRevision: 1,
+    });
+    const currentUpdateResult = await currentUpdate;
+    expect(currentUpdateResult.status).toBe(200);
+    expect(currentUpdateResult.body!.data!.work_item).toMatchObject({
       stage: 'in_progress',
       assignee_agent_id: 'agent-a',
       revision: 2,
