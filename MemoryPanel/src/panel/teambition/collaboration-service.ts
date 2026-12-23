@@ -2072,7 +2072,12 @@ export class PanelTeambitionCollaborationService {
             error instanceof PanelTeambitionError &&
             ['TB_WRITE_INDETERMINATE', 'TB_RECONCILIATION_UNSUPPORTED'].includes(error.code)
           ) {
-            return this.replay(access, request, existing);
+            const taskId = existing.taskId ?? request.taskId ?? '';
+            const acceptance = this.store
+              .getAcceptances(taskId)
+              .find((item) => item.requestId === request.requestId);
+            if (acceptance) return this.replay(access, request, existing);
+            throw error;
           }
           throw error;
         }
@@ -2493,11 +2498,30 @@ export class PanelTeambitionCollaborationService {
       let accomplishment: TeambitionAccomplishObservation | undefined;
       if (request.operation === 'complete') {
         const acceptances = this.store.getAcceptances(record.taskId);
-        const index = acceptances.findIndex((item) => item.requestId === request.requestId);
+        let index = acceptances.findIndex((item) => item.requestId === request.requestId);
         // A transition this request sent is only read back here, never sent
         // again. The target on the receipt is what it aimed at; until a read
         // proves it, the receipt stays indeterminate for another look.
         const statusId = receipt.intent?.statusId;
+        if (index < 0) {
+          const restored = this.restoreCompletionRecord(
+            access,
+            record,
+            request,
+            receipt,
+            found,
+            detail,
+            statusId,
+          );
+          acceptances.push(restored.acceptance);
+          await this.store.saveCompletion(
+            record.taskId,
+            acceptances,
+            restored.claims,
+            restored.workItem,
+          );
+          index = acceptances.length - 1;
+        }
         if (statusId !== undefined && !this.completionConfirmed(detail, statusId, access)) {
           if (index >= 0) {
             acceptances[index] = {
@@ -2636,6 +2660,147 @@ export class PanelTeambitionCollaborationService {
       includeChildren: true,
       readinessMode: 'full',
     });
+  }
+
+  /**
+   * Rebuild the local half of a completion whose summary was confirmed in
+   * Teambition but whose final local save never ran. The retry request supplies
+   * the same acceptance and evidence because its digest was checked. The
+   * confirmed comment and the original claim supply the Agent times. Nothing
+   * here sends another summary or business-status write.
+   */
+  private restoreCompletionRecord(
+    access: TeambitionAuthorizedAccess,
+    record: TeambitionBindingRecord,
+    request: TeambitionIssueRequest,
+    receipt: TeambitionOperationReceipt,
+    found: TeambitionCommentView,
+    detail: TeambitionTaskDetail,
+    statusId: string | undefined,
+  ): {
+    acceptance: TeambitionAcceptanceRecord;
+    claims: TeambitionClaimRecord[];
+    workItem: TeambitionWorkItemRecord;
+  } {
+    const incomplete = (pending: string[]): PanelTeambitionError =>
+      new PanelTeambitionError('TB_WRITE_INDETERMINATE', 409, 'request_failed', {
+        reconciliation: 'partial',
+        pending,
+      });
+
+    const workItem = this.store.getWorkItem(record.taskId);
+    if (!workItem || !workItem.acceptance.length) throw incomplete(['work_item']);
+    const supplied = request.issue?.acceptance ?? [];
+    const evidence = request.issue?.evidence ?? '';
+    if (
+      supplied.length !== workItem.acceptance.length ||
+      !workItem.acceptance.every((item) => {
+        const match = supplied.find((candidate) => candidate.text === item.text);
+        return match?.done === true;
+      }) ||
+      !evidence.trim()
+    ) {
+      throw incomplete(['acceptance']);
+    }
+
+    const claims = this.store.getClaims(record.taskId);
+    const claim = claims.find(
+      (item) =>
+        item.agentId === request.agentId &&
+        item.teamId === record.teamId &&
+        item.userId === access.memhubUserId &&
+        ['claimed', 'accepted'].includes(item.state),
+    );
+    const claimUpdatedMs = claim ? Date.parse(claim.updatedAt) : Number.NaN;
+    const receiptCreatedMs = Date.parse(receipt.createdAt);
+    const receiptUpdatedMs = Date.parse(receipt.updatedAt);
+    if (
+      !claim ||
+      !Number.isFinite(Date.parse(claim.claimedAt)) ||
+      !Number.isFinite(claimUpdatedMs) ||
+      !Number.isFinite(receiptCreatedMs) ||
+      !Number.isFinite(receiptUpdatedMs) ||
+      Date.parse(claim.claimedAt) > receiptCreatedMs ||
+      claimUpdatedMs > receiptUpdatedMs
+    ) {
+      throw incomplete(['claim']);
+    }
+
+    const times = this.summaryTimesOf(found);
+    const submittedAt = times.completedAt;
+    const submittedMs = Date.parse(submittedAt ?? '');
+    if (
+      !times.startedAt ||
+      !submittedAt ||
+      !Number.isFinite(submittedMs) ||
+      times.startedAt !== claim.claimedAt ||
+      submittedMs < Date.parse(claim.claimedAt)
+    ) {
+      throw incomplete(['summary_times']);
+    }
+
+    const now = new Date(this.now()).toISOString();
+    const completedItems = workItem.acceptance.map((item) => ({ ...item, done: true }));
+    const writeback = {
+      state: 'applied' as const,
+      at: now,
+      commentId: found.id,
+    };
+    const statusConfirmed =
+      statusId === undefined || this.completionConfirmed(detail, statusId, access);
+    const acceptance: TeambitionAcceptanceRecord = {
+      taskId: record.taskId,
+      teamId: record.teamId,
+      requestId: request.requestId!,
+      agentId: request.agentId,
+      userId: access.memhubUserId,
+      state: 'accepted',
+      startedAt: claim.claimedAt,
+      submittedAt,
+      items: completedItems,
+      evidence,
+      evidenceSha256: sha256(evidence),
+      summary: found.content,
+      remoteUpdated: detail.updated ?? '',
+      writeback,
+      accomplishTime: this.observeAccomplishTime(detail, now, claim.claimedAt),
+      summaryTimes: this.summaryTimesState(
+        { startedAt: claim.claimedAt, submittedAt },
+        writeback,
+        found,
+      ),
+      transition:
+        statusId === undefined
+          ? {
+              state: 'skipped' as const,
+              at: now,
+              status_id: null,
+              detail: 'status_intent_missing',
+            }
+          : {
+              state: statusConfirmed ? ('applied' as const) : ('indeterminate' as const),
+              at: now,
+              status_id: statusId,
+              detail: statusConfirmed
+                ? ('reconciled' as const)
+                : ('status_unconfirmed_on_retry' as const),
+            },
+    };
+    const nextClaims = claims.map((item) =>
+      item === claim
+        ? { ...item, state: 'accepted' as const, updatedAt: submittedAt }
+        : item,
+    );
+    const alreadyCompleted =
+      workItem.stage === 'done' && workItem.acceptance.every((item) => item.done);
+    const nextWorkItem: TeambitionWorkItemRecord = {
+      ...workItem,
+      stage: 'done',
+      acceptance: completedItems,
+      revision: alreadyCompleted ? workItem.revision : workItem.revision + 1,
+      updatedAt: submittedAt,
+    };
+    return { acceptance, claims: nextClaims, workItem: nextWorkItem };
   }
 
   private activeClaim(
