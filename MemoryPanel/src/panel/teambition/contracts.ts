@@ -975,6 +975,11 @@ export interface TeambitionAuthorizedAccess {
     * was created, e.g. during a lock wait or a remote read-back.
     */
   assertGrantUnchanged(): void;
+  /**
+   * Fails when the effective team project changed after this access was
+   * created, e.g. while a write waited for the team source lock.
+   */
+  assertSourceUnchanged(): void;
 }
 
 export interface TeambitionTeamManagement {
