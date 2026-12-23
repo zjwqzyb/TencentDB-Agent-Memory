@@ -5,6 +5,7 @@ import {
   isTeambitionInternalTaskId,
   safeTeambitionTaskUrl,
   teambitionAdminApi,
+  teambitionActivationApi,
   teambitionConnectionApi,
   teambitionStatusDefaultsApi,
 } from '../../web/src/pages/WorkbenchPage/components/teambition-connection-api.js';
@@ -568,5 +569,108 @@ describe('Teambition workbench frontend contract', () => {
       revision: task.work_item!.revision + 1,
     });
     expect(released.external.is_done).toBe(false);
+  });
+
+  it('previews and activates a confirmed candidate with the expected configuration revision', async () => {
+    localStorage.setItem(
+      'tdai-panel.session',
+      JSON.stringify({ instanceId: 'instance-a', userKey: 'key-a' }),
+    );
+    const requests: Array<Record<string, unknown>> = [];
+    const preview = {
+      configuration_revision: 0,
+      management_source: 'none',
+      project: {
+        id: PROJECT,
+        organization_id: ORG,
+        name: '业务设计工作台',
+        unique_id_prefix: 'P',
+      },
+      default_project_id: PROJECT,
+      status_map: { doing: 'in_progress' },
+      native_tasks: {
+        total: 2,
+        claimed: [{
+          task_id: 'task-1',
+          title: '进行中的原生任务',
+          stage: 'in_progress',
+          assignee_agent_id: 'agent-a',
+          session_ids: ['session-1'],
+        }],
+        unclaimed_bound: [{
+          task_id: 'task-2',
+          title: '只有历史绑定的任务',
+          stage: 'todo',
+          assignee_agent_id: null,
+          session_ids: ['session-2'],
+        }],
+        participation_associations: 0,
+      },
+      sessions: {
+        total: 2,
+        items: [
+          { task_id: 'task-1', agent_id: 'agent-a', user_id: 'usr-a', session_id: 'session-1' },
+          { task_id: 'task-2', agent_id: 'agent-a', user_id: 'usr-a', session_id: 'session-2' },
+        ],
+      },
+      impact: {
+        native_task_entry: 'hidden',
+        native_task_writes: 'rejected',
+        default_project_id: PROJECT,
+        allowed_project_ids: [PROJECT],
+        history: 'preserved',
+        member_authorization: 'each_member_separately',
+      },
+    };
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      requests.push(body);
+      const activating = String(input).endsWith('/admin/activation/activate');
+      const data = activating
+        ? {
+            configuration_revision: 1,
+            management_source: 'page',
+            previous_revision: 0,
+            project: { id: PROJECT, organization_id: ORG },
+            default_project_id: PROJECT,
+            allowed_project_ids: [PROJECT],
+            audit: {
+              request_id: 'activation-request-1',
+              action: 'activate',
+              result: 'applied',
+              before_revision: 0,
+              after_revision: 1,
+            },
+          }
+        : preview;
+      return new Response(JSON.stringify({ code: 0, message: 'ok', data }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+    const expected = { project_id: PROJECT, organization_id: ORG };
+    const previewed = await teambitionActivationApi.preview(
+      TEAM,
+      { candidate_id: 'candidate-1', version: 1 },
+      expected,
+    );
+    expect(previewed.native_tasks.claimed).toHaveLength(1);
+    expect(previewed.native_tasks.unclaimed_bound[0]?.assignee_agent_id).toBeNull();
+
+    const activated = await teambitionActivationApi.activate(
+      TEAM,
+      { candidate_id: 'candidate-1', version: 1, expected_revision: 0 },
+      expected,
+    );
+    expect(activated).toMatchObject({
+      configuration_revision: 1,
+      previous_revision: 0,
+      default_project_id: PROJECT,
+      audit: { request_id: 'activation-request-1', result: 'applied' },
+    });
+    expect(requests).toEqual([
+      { team_id: TEAM, candidate_id: 'candidate-1', version: 1 },
+      { team_id: TEAM, candidate_id: 'candidate-1', version: 1, expected_revision: 0 },
+    ]);
   });
 });
