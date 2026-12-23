@@ -545,11 +545,13 @@ def teambition_write(request, binding, operation, external_issue, bound_task):
     if "reason" in request and (
         not isinstance(request["reason"], str)
         or not request["reason"].strip()
-        or len(request["reason"]) > 500
+        or len(request["reason"].strip()) > 500
     ):
         raise TaskRequestRejected(
             "TB_INVALID_REASON: release reason must be 1-500 characters"
         )
+    if "reason" in request:
+        request["reason"] = request["reason"].strip()
     if operation == "create":
         title = request.get("title")
         if not isinstance(title, str) or not title.strip():

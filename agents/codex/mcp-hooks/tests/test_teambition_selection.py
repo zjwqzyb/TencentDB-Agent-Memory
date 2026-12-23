@@ -1273,6 +1273,7 @@ class TeambitionSelectionTests(TeambitionFakeMixin, unittest.TestCase):
                     "reason": "   ",
                 }
             )
+        max_length_reason = "  " + ("交接" * 249) + "原因  "
         released = rt.run(
             {
                 "action": "task",
@@ -1280,12 +1281,12 @@ class TeambitionSelectionTests(TeambitionFakeMixin, unittest.TestCase):
                 "session_id": "tb-test",
                 "request_id": "release-1",
                 "expected_revision": 1,
-                "reason": "原领取者已离职，交接给其他 Agent",
+                "reason": max_length_reason,
             }
         )
         self.assertIsNone(released["claim"])
         release_body = [body for op, body in self.tb_operations if op == "release"][-1]
-        self.assertEqual(release_body["reason"], "原领取者已离职，交接给其他 Agent")
+        self.assertEqual(release_body["reason"], max_length_reason.strip())
         self.assertEqual(release_body["task_id"], bound)
         # Both refused requests were rejected before any Panel call.
         self.assertEqual([op for op, _ in self.tb_operations].count("release"), 1)
