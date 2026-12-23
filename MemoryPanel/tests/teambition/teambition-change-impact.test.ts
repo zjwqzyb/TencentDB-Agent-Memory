@@ -1,10 +1,11 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Hono } from 'hono';
 import type { PanelDeps } from '../../src/panel/panel-deps.js';
 import { buildPanelApp } from '../../src/panel/http/app.js';
 import { teambitionOperationKey } from '../../src/panel/teambition/collaboration-store.js';
+import { FileTeambitionTeamConfigurationStore } from '../../src/panel/teambition/team-configuration-store.js';
 import { API_PREFIX, DEFAULT_UPDATED, ORG, PROJECT, TEAM, createTeambitionHarness, taskFixture, type TeambitionHarness } from './harness.js';
 import { registerTeambitionChangePreviewRoutes } from '../../src/panel/http/routes/teambition-change-preview.js';
 
@@ -31,10 +32,15 @@ function harness(): TeambitionHarness {
   return created;
 }
 
-function pageHarness(): TeambitionHarness {
+function pageHarness(options: {
+  configurationStorePath?: string;
+  grantStorePath?: string;
+} = {}): TeambitionHarness {
   const created = createTeambitionHarness({
     writeEnabled: true,
     scopes: [],
+    configurationStorePath: options.configurationStorePath,
+    grantStorePath: options.grantStorePath,
     projectManagers: { 'tb-a': [PROJECT] },
     sharedTasks: [
       taskFixture({ id: 'task-page', projectId: PROJECT, tfsId: 'start' }),
@@ -43,6 +49,10 @@ function pageHarness(): TeambitionHarness {
   harnesses.push(created);
   mountPreviewRoutes(created);
   return created;
+}
+
+function storedGrants(created: TeambitionHarness): unknown[] {
+  return (JSON.parse(readFileSync(created.grantPath, 'utf8')) as { grants: unknown[] }).grants;
 }
 
 function mountPreviewRoutes(created: TeambitionHarness): void {
@@ -747,5 +757,133 @@ describe('Teambition change impact preview', () => {
       configuration_revision: 3,
       association_generation: 3,
     });
+  });
+
+  it('keeps scoped grants and the active source when the configuration commit fails', async () => {
+    const created = pageHarness();
+    await activatePageAssociation(created);
+    await connect(created);
+    await created.callback(await created.start('b'));
+    const confirmationId = await confirmationForCurrentProject(created);
+    const commitFile = vi.spyOn(
+      FileTeambitionTeamConfigurationStore.prototype as unknown as {
+        commitFile(previous: unknown, next: unknown): void;
+      },
+      'commitFile',
+    ).mockImplementationOnce(() => {
+      throw new Error('forced configuration write failure');
+    });
+
+    try {
+      const failed = await created.post('admin/change/disconnect', 'a', {
+        project_id: PROJECT,
+        confirmation_id: confirmationId,
+        expected_revision: 1,
+      });
+      expect(failed.response.status).toBe(409);
+      expect(failed.body.message).toBe('TB_CONFIGURATION_WRITE_FAILED');
+    } finally {
+      commitFile.mockRestore();
+    }
+
+    expect(storedGrants(created)).toHaveLength(2);
+    expect((await created.post('status', 'a', {})).body.data).toMatchObject({
+      configured: true,
+      connected: true,
+      default_project_id: PROJECT,
+      configuration_revision: 1,
+      association_generation: 1,
+    });
+  });
+
+  it('clears stale grants after a post-commit crash and repeated recovery is idempotent', async () => {
+    const created = pageHarness();
+    await activatePageAssociation(created);
+    await connect(created);
+    await created.callback(await created.start('b'));
+    const configurationStore = new FileTeambitionTeamConfigurationStore(
+      created.config.configurationStorePath,
+    );
+    const disconnected = await configurationStore.disconnect({
+      instanceId: 'instance-a',
+      teamId: TEAM,
+      expectedRevision: 1,
+      userId: 'usr-a',
+      requestId: 'post-commit-crash',
+      now: '2026-12-23T00:00:00Z',
+    });
+    expect(disconnected.state).toBe('disconnected');
+    expect(storedGrants(created)).toHaveLength(2);
+    const serializedGrants = readFileSync(created.grantPath, 'utf8');
+    const serializedConfiguration = readFileSync(created.config.configurationStorePath, 'utf8');
+    for (const secret of ['access-a', 'refresh-a', 'access-b', 'refresh-b']) {
+      expect(serializedGrants).not.toContain(secret);
+      expect(serializedConfiguration).not.toContain(secret);
+    }
+
+    const restarted = pageHarness({
+      configurationStorePath: created.config.configurationStorePath,
+      grantStorePath: created.grantPath,
+    });
+    const status = await restarted.post('status', 'a', {});
+    expect(status.body.data).toMatchObject({
+      configured: false,
+      connected: false,
+      configuration_revision: 2,
+      association_generation: 2,
+    });
+    expect(storedGrants(created)).toHaveLength(0);
+
+    await restarted.post('status', 'a', {});
+    expect(storedGrants(created)).toHaveLength(0);
+  });
+
+  it('does not revive old grants or remove later grants after reconnecting the same project', async () => {
+    const created = pageHarness();
+    await activatePageAssociation(created);
+    await connect(created);
+    await created.callback(await created.start('b'));
+    const configurationStore = new FileTeambitionTeamConfigurationStore(
+      created.config.configurationStorePath,
+    );
+    await configurationStore.disconnect({
+      instanceId: 'instance-a',
+      teamId: TEAM,
+      expectedRevision: 1,
+      userId: 'usr-a',
+      requestId: 'post-commit-crash-before-reconnect',
+      now: '2026-12-23T00:00:00Z',
+    });
+    expect(storedGrants(created)).toHaveLength(2);
+
+    const restarted = pageHarness({
+      configurationStorePath: created.config.configurationStorePath,
+      grantStorePath: created.grantPath,
+    });
+    const pending = await restarted.startCandidate('a', PROJECT);
+    await restarted.callback(pending);
+    const confirmed = await restarted.post('admin/candidates/confirm', 'a', {
+      candidate_id: pending.candidateId,
+      version: pending.version,
+    });
+    expect(confirmed.response.status).toBe(200);
+    const reconnected = await restarted.post('admin/activation/activate', 'a', {
+      candidate_id: pending.candidateId,
+      version: pending.version,
+      expected_revision: 2,
+    });
+    expect(reconnected.response.status).toBe(200);
+    expect(reconnected.body.data).toMatchObject({
+      configuration_revision: 3,
+      association_generation: 3,
+      invalidated_association_generation: 2,
+    });
+    expect(storedGrants(created)).toHaveLength(0);
+
+    await connect(restarted);
+    await restarted.callback(await restarted.start('b'));
+    expect(storedGrants(created)).toHaveLength(2);
+    await restarted.post('status', 'a', {});
+    expect(storedGrants(created)).toHaveLength(2);
   });
 });

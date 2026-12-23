@@ -203,6 +203,8 @@ export interface HarnessOptions {
   sharedStoreDirectory?: string;
   /** Share the page-managed team configuration store across Panel processes. */
   configurationStorePath?: string;
+  /** Share the personal grant store across Panel processes. */
+  grantStorePath?: string;
   /** Tasks visible to both simulated TB accounts, e.g. one task bound by two members. */
   sharedTasks?: TbTaskFixture[];
   /** Enable the simulated write path. Production defaults to false. */
@@ -1486,6 +1488,7 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
     ...(options.configurationStorePath
       ? { configurationStorePath: options.configurationStorePath }
       : {}),
+    ...(options.grantStorePath ? { grantStorePath: options.grantStorePath } : {}),
     ...(options.sharedStoreDirectory
       ? {
           bindingStorePath: join(options.sharedStoreDirectory, 'bindings.json'),
