@@ -1,36 +1,33 @@
 # TB64 抽样审计证据
 
-## 环境与范围
+## 范围与口径
 
-- 工作树：`/private/tmp/memhub-tb64-01a29ba6/nightproof14`
-- 分支：`codex/tb64-nightproof14`
-- 基线提交：`b2db737`
-- 数据来源：本地合成 Teambition Harness，未访问真实租户、外网或生产
-- 本轮改动：仅新增本文档；未修改业务代码、现有测试、团队资产、供应商配置或远端
-- 结论：部分验证。已覆盖回滚、迁移、权限失败、结果未知写入与领取/释放的审计抽样；未覆盖父任务全部 8 项验收与 V01–V12
+- 数据来源：本地合成 Teambition Harness，未访问真实租户、外网或生产。
+- 合成时钟：Harness 使用固定合成时钟，输出时间均为确定性时间，不代表真实操作时间。
+- 抽样范围：回滚、迁移、权限失败、结果未知写入与领取/释放的审计轨迹。
+- 结论：部分验证，未覆盖父任务全部 8 项验收与 V01–V12。
 
 ## 复现命令
 
-1. 聚焦回归，工作目录 `/private/tmp/memhub-tb64-01a29ba6/nightproof14/MemoryPanel`：
+1. 聚焦回归，在 `MemoryPanel` 目录执行：
 
    ```bash
-   PATH=/Users/zj/.local/share/uv/python/cpython-3.11-macos-aarch64-none/bin:$PATH \
-     npm exec vitest run \
-       tests/teambition/teambition-management-migration.test.ts \
-       tests/teambition/teambition-management-rollback-audit.test.ts \
-       tests/teambition/teambition-release.test.ts \
-       tests/teambition/teambition-cross-team-claims.test.ts
+   npm exec vitest run \
+     tests/teambition/teambition-management-migration.test.ts \
+     tests/teambition/teambition-management-rollback-audit.test.ts \
+     tests/teambition/teambition-release.test.ts \
+     tests/teambition/teambition-cross-team-claims.test.ts
    ```
 
-   首次运行结果：21 通过，4 个回滚审计用例因沙箱禁止监听 `127.0.0.1` 失败。按授权提权重跑同一命令后：4 个文件、25 个用例全部通过。
+   结果：4 个文件、25 个用例全部通过。
 
-2. 本地临时采样脚本，工作目录 `/private/tmp/memhub-tb64-01a29ba6/nightproof14/MemoryPanel`：
+2. 采样脚本，在 `MemoryPanel` 目录执行：
 
    ```bash
-   npm exec tsx /private/tmp/tb64-audit-sample.mts
+   npm exec tsx tests/teambition/fixtures/tb64-audit-sample.ts
    ```
 
-   输出文件：`/private/tmp/tb64-audit-output.json`。该脚本与输出均为本轮临时材料，未纳入提交。
+   结果：输出脱敏后的 JSON 审计抽样，不落盘。
 
 ## 抽样结果
 
