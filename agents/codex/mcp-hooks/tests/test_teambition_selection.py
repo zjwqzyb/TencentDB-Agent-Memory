@@ -1032,6 +1032,9 @@ class TeambitionSelectionTests(TeambitionFakeMixin, unittest.TestCase):
         )
         self.assertEqual(self.tb_memory_imports[-1]["task_id"], old)
         self.assertEqual(self.tb_memory_imports[-1]["session_id"], "codex-tb-test-g2")
+        self.assertEqual(
+            self.tb_memory_imports[-1]["association_generation"], 5
+        )
 
     def test_direct_teambition_id_uses_context_once_without_binding(self):
         task_id = internal_id("proj-a", "tb-1")
