@@ -438,6 +438,37 @@ describe('Teambition writeback status targets', () => {
     expect(h.mcpCalls.filter((call) => call.tool === 'teambition.task.create').length).toBe(creates);
   });
 
+  it('restores the derived stage of a status-only update after a lost response', async () => {
+    const h = await connected();
+    const created = await createTask(h, 'Lost status response');
+    const taskId = created.task_id as string;
+    const before = await get(h, taskId);
+    const statusWritesBefore = statusWrites(h);
+    h.failNext.set('teambition.task.update-status', 'lost');
+
+    const updated = await h.post('issue', 'a', {
+      operation: 'update',
+      agent_id: 'agent-a',
+      task_id: taskId,
+      expected_revision: before.work_item.revision,
+      teambition: { updated: before.external.updated },
+      issue: { status_id: 'joint' },
+      request_id: 'status-only-lost-response',
+    });
+    expect(updated.response.status).toBe(200);
+    expect(statusWrites(h)).toBe(statusWritesBefore + 1);
+
+    h.restart({
+      scopes: [{
+        ...SHARED_MAPPING,
+        statusMap: { ...SHARED_MAPPING.statusMap, joint: 'todo' },
+      }],
+    });
+    const after = await get(h, taskId);
+    expect(after.external.tfs_id).toBe('joint');
+    expect(after.work_item!.stage).toBe('in_progress');
+  });
+
   it('refuses an ambiguous create before a task exists and retries a partial status write once', async () => {
     const h = await connected();
     const createCalls = h.mcpCalls.filter((call) => call.tool === 'teambition.task.create').length;

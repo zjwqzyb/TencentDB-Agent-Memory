@@ -850,6 +850,7 @@ export class PanelTeambitionCollaborationService {
       noteSha256: note === undefined ? undefined : sha256(note),
       parentExternalId: parentExternalId === undefined ? undefined : parentExternalId,
       ...(statusId === undefined ? {} : { statusId }),
+      ...(localStage === undefined ? {} : { stage: localStage }),
       ...this.expectedAttachments(request),
     };
     const write = this.writeFactory(access.callTool);
@@ -2036,7 +2037,7 @@ export class PanelTeambitionCollaborationService {
       this.assertAttachmentsSettled(record.taskId, receipt, this.store.getAttachments(record.taskId));
       // A stage change is mirrored into the local work item in the direct
       // path; a confirmed retry must leave the same local state behind.
-      const stage = request.issue?.stage;
+      const stage = request.issue?.stage ?? receipt.intent?.stage;
       if (stage) {
         await this.store.updateWorkItem(record.taskId, (current) =>
           current && current.stage !== stage
