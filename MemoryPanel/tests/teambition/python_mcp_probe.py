@@ -380,6 +380,7 @@ def main():
         old_update = call(
             "manage_project_task",
             {
+                "session_id": session_id,
                 "operation": "update",
                 "request_id": "handoff-old-update",
                 "task_id": bound_task_id,
@@ -387,9 +388,11 @@ def main():
                 "title": "must not write",
             },
         )
-        update_step = step("old_update", old_update)
-        update_step["bound_task_id"] = bound_task_id
+        step("old_update", old_update)
         try:
+            os.environ["TENCENT_MEMORY_PROJECT"] = profile["project_key"]
+            os.environ["TENCENT_MEMORY_CONFIG_DIR"] = connection["config_dir"]
+            os.environ["TENCENT_MEMORY_STATE_DIR"] = state_dir
             from project_runtime import run as runtime_run
 
             hook_save = runtime_run(

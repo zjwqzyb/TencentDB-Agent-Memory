@@ -301,7 +301,7 @@ describe('Teambition Panel change driven MCP and Hooks handoff', () => {
     });
     const disconnectedContext = step(disconnectedGuard, 'old_context');
     expect(disconnectedContext.ok).toBe(false);
-    expect(sourceChanged(disconnectedContext.error)).toBe(true);
+    expect(sourceChanged(disconnectedContext.error), disconnectedContext.error).toBe(true);
     const disconnectedUpdate = step(disconnectedGuard, 'old_update');
     expect(disconnectedUpdate.ok).toBe(false);
     expect(sourceChanged(disconnectedUpdate.error)).toBe(true);
