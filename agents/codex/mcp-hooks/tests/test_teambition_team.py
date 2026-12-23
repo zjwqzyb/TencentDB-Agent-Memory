@@ -660,36 +660,86 @@ class TeambitionTeamTests(TeambitionFakeMixin, unittest.TestCase):
         self.assertEqual(self.tb_routes(), [])
         self.assertEqual(self.native_routes(), [])
 
-    def test_disassociation_rejects_the_old_binding_without_fallback(self):
+    def test_disassociation_keeps_external_history_readable_without_new_attribution(self):
+        self.tb_status = {
+            "configured": True,
+            "connected": True,
+            "default_project_id": PROJECT,
+            "association_generation": 1,
+            "configuration_revision": 1,
+        }
         self.bind_tb()
-        self.tb_status = {"configured": False, "connected": False}
+        self.tb_status = {
+            "configured": False,
+            "connected": False,
+            "association_generation": 2,
+            "configuration_revision": 2,
+        }
         self.tb_calls.clear()
         self.status_calls.clear()
 
+        result = rt.run({"action": "context", "session_id": "tb-test"})
+        self.assertEqual(result["task"]["task_id"], TB_1)
+        self.assertEqual(result["task_source"], "native")
+        self.assertEqual(self.tb_routes(), ["teambition/context"])
+
         with self.assertRaisesRegex(ValueError, "TB_TASK_SOURCE_CHANGED"):
-            rt.run({"action": "context", "session_id": "tb-test"})
-
-        self.assertEqual(self.tb_routes(), [])
+            rt.run(
+                {
+                    "action": "task",
+                    "operation": "update",
+                    "session_id": "tb-test",
+                    "request_id": "old-write",
+                    "expected_revision": 0,
+                    "title": "must not write",
+                }
+            )
+        with self.assertRaisesRegex(ValueError, "TB_TASK_SOURCE_CHANGED"):
+            rt.run(
+                {
+                    "action": "save_v2",
+                    "session_id": "tb-test",
+                    "generation": 1,
+                    "request_id": "old-memory",
+                    "messages": [{"role": "user", "content": "new memory"}],
+                }
+            )
+        self.assertEqual(self.tb_routes(), ["teambition/context"])
         self.assertEqual(self.native_routes(), [])
+        self.assertEqual(self.tb_memory_imports, [])
 
-    def test_disassociation_blocks_get_and_trace_on_the_old_binding(self):
+    def test_disassociation_allows_authorized_get_and_trace_history(self):
+        self.tb_status = {
+            "configured": True,
+            "connected": True,
+            "default_project_id": PROJECT,
+            "association_generation": 1,
+            "configuration_revision": 1,
+        }
         self.bind_tb()
-        self.tb_status = {"configured": False, "connected": False}
+        self.tb_status = {
+            "configured": False,
+            "connected": False,
+            "association_generation": 2,
+            "configuration_revision": 2,
+        }
         self.tb_calls.clear()
         self.status_calls.clear()
 
         for operation in ("get", "trace"):
             with self.subTest(operation=operation):
                 self.tb_calls.clear()
-                with self.assertRaisesRegex(ValueError, "TB_TASK_SOURCE_CHANGED"):
-                    rt.run(
-                        {
-                            "action": "task",
-                            "operation": operation,
-                            "session_id": "tb-test",
-                        }
+                result = rt.run(
+                    {"action": "task", "operation": operation, "session_id": "tb-test"}
+                )
+                if operation == "get":
+                    self.assertEqual(result["task_id"], TB_1)
+                    self.assertEqual(self.tb_routes(), ["teambition/issue"])
+                else:
+                    self.assertEqual(
+                        result["sessions"][0]["session_id"], "tb-test"
                     )
-                self.assertEqual(self.tb_routes(), [])
+                    self.assertEqual(self.tb_routes(), ["teambition/trace"])
         self.assertEqual(self.native_routes(), [])
 
     def test_disassociation_restores_the_native_list_for_the_old_session(self):
@@ -891,6 +941,50 @@ class TeambitionTeamTests(TeambitionFakeMixin, unittest.TestCase):
         self.assertEqual(claimed["claim"]["agent_id"], "agent")
         self.assertEqual(claimed["task_id"], TB_1)
         self.assertEqual(self.native_routes(), [])
+
+    def test_native_history_requires_explicit_reselection_after_reconnect(self):
+        self.bind_native_before_team_integration()
+        self.tb_status = {
+            "configured": False,
+            "connected": False,
+            "association_generation": 4,
+            "configuration_revision": 4,
+        }
+        rt.C.pop("teambition_project_id", None)
+        self.tb_memory_imports.clear()
+
+        with self.assertRaisesRegex(ValueError, "TB_BINDING_SOURCE_CHANGED"):
+            rt.run(
+                {
+                    "action": "save_v2",
+                    "session_id": "tb-test",
+                    "generation": 1,
+                    "request_id": "old-native-memory",
+                    "messages": [{"role": "user", "content": "new memory"}],
+                }
+            )
+        self.assertEqual(self.tb_memory_imports, [])
+
+        self.call("reset", expected_generation=1)
+        self.call("confirm_assets", confirmed=True, expected_generation=2)
+        self.call("select_team", team_id="team", expected_generation=2)
+        self.call(
+            "select_agent_task", agent_id="agent", task_id=LEGACY, expected_generation=2
+        )
+        self.assertEqual(rt.binding("tb-test")["association_generation"], 4)
+        rt.run(
+            {
+                "action": "save_v2",
+                "session_id": "tb-test",
+                "generation": 2,
+                "request_id": "new-native-memory",
+                "messages": [{"role": "user", "content": "new memory"}],
+            }
+        )
+        self.assertEqual(self.tb_memory_imports[-1]["task_id"], LEGACY)
+        self.assertEqual(
+            self.tb_memory_imports[-1]["session_id"], "codex-tb-test-g2"
+        )
 
     def test_complete_states_the_writeback_result_explicitly(self):
         self.bind_tb()

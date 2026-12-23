@@ -174,7 +174,10 @@ def binding_source_is_current(binding):
         if current_generation is None:
             return binding_association_generation(binding) is None
         return binding_association_generation(binding) == current_generation
-    return source["project"] is None
+    if source["project"] is not None:
+        return False
+    current_generation = source["association_generation"]
+    return binding_association_generation(binding) == current_generation
 
 
 class TeambitionRejected(ValueError):
@@ -225,6 +228,24 @@ def assert_external_binding_source(binding):
         )
 
 
+def assert_external_binding_read_source(binding):
+    """Reject cross-project history before reading it."""
+    if not external_task(binding):
+        return
+    source = team_task_source(binding["team_id"])
+    project = source["project"]
+    external = binding.get("external") if isinstance(binding.get("external"), dict) else {}
+    if project is not None and external.get("project_id") != project:
+        raise TeambitionRejected(
+            "TB_CROSS_PROJECT: the bound task belongs to Teambition project "
+            + str(external.get("project_id"))
+            + ", but this team is now bound to project "
+            + project
+            + ". The old binding was not read. Reset or select a task from the "
+            + "current source."
+        )
+
+
 def assert_binding_source_current(binding):
     """Block writes and new memory attribution from a historical binding."""
     source = team_task_source(binding["team_id"])
@@ -235,6 +256,18 @@ def assert_binding_source_current(binding):
             "TB_BINDING_SOURCE_CHANGED: the native task binding is history only "
             "because this team now uses Teambition. Reset or select a task from "
             "the current source before writing or saving new memory."
+        )
+    generation = binding_association_generation(binding)
+    current_generation = source["association_generation"]
+    if generation != current_generation:
+        raise TeambitionRejected(
+            "TB_BINDING_SOURCE_CHANGED: the native task binding belongs to association "
+            + "generation "
+            + str(generation if generation is not None else "unknown")
+            + ", but this team is now on generation "
+            + str(current_generation)
+            + ". Reset or select a task from the current source before writing or "
+            + "saving new memory. The old binding remains history only."
         )
 
 
@@ -633,7 +666,7 @@ def teambition_route_request(request, binding, bound_task, team_project):
         require_team_project(
             binding["team_id"], scope["project_id"], "teambition.project_id"
         )
-    else:
+    elif team_project is not None:
         scope["project_id"] = team_project
     r["teambition"] = scope
 
@@ -758,7 +791,7 @@ def validate(b, task=None, session_id=None, verify_task=True):
             raise RuntimeError("Resolved task does not match the binding; nothing was saved")
     elif b.get("task_id") and verify_task:
         if external_task(b):
-            assert_external_binding_source(b)
+            assert_external_binding_read_source(b)
             task = teambition_context(
                 b["team_id"], b["agent_id"], b["task_id"], session_id=session_id
             )
@@ -1621,8 +1654,8 @@ def _run(r):
         raw = raw_binding(sid)
         if operation not in ("list", "get", "trace"):
             assert_task_write_source(raw)
-        if external_task(raw) and operation not in ("list", "create"):
-            assert_external_binding_source(raw)
+        elif external_task(raw) and operation in ("get", "trace"):
+            assert_external_binding_read_source(raw)
         team_project = team_teambition_project(raw["team_id"])
         routed = teambition_target(r, raw, team_project)
         if operation != "get":
