@@ -232,6 +232,57 @@ describe('Teambition shared status mapping', () => {
     });
   });
 
+  it('reports distinct reasons when workflow status verification fails', async () => {
+    const h = createTeambitionHarness({
+      scopes: [],
+      writeEnabled: true,
+      projectManagers: { 'tb-a': [PROJECT] },
+    });
+    harnesses.push(h);
+    await activate(h);
+    await h.callback(await h.start('a'));
+    const input = {
+      expected_revision: 0,
+      status_map: {
+        start: 'todo',
+        dev: 'in_progress',
+        done: 'done',
+        cancelled: 'cancelled',
+      },
+    };
+
+    h.removeTask('task-tb-a');
+    const noTask = await h.post('admin/status-mapping/publish', 'a', {
+      ...input,
+      request_id: 'mapping-workflow-no-task',
+    });
+    expect(noTask.response.status).toBe(409);
+    expect(noTask.body.message).toBe('TB_STATUS_WORKFLOW_UNVERIFIED');
+    expect(noTask.body.data).toMatchObject({ reason: 'no_task_available' });
+
+    h.upsertTask(taskFixture({ id: 'task-tb-a', content: 'Workflow task' }));
+    h.setAvailableStatuses('task-tb-a', null);
+    const unrecognizedShape = await h.post('admin/status-mapping/publish', 'a', {
+      ...input,
+      request_id: 'mapping-workflow-unrecognized',
+    });
+    expect(unrecognizedShape.response.status).toBe(409);
+    expect(unrecognizedShape.body.message).toBe('TB_STATUS_WORKFLOW_UNVERIFIED');
+    expect(unrecognizedShape.body.data).toMatchObject({ reason: 'status_shape_unrecognized' });
+
+    h.setAvailableStatuses('task-tb-a', ['start', 'done', 'cancelled']);
+    const notOffered = await h.post('admin/status-mapping/publish', 'a', {
+      ...input,
+      request_id: 'mapping-workflow-not-offered',
+    });
+    expect(notOffered.response.status).toBe(409);
+    expect(notOffered.body.message).toBe('TB_STATUS_WORKFLOW_UNVERIFIED');
+    expect(notOffered.body.data).toMatchObject({
+      reason: 'status_not_offered_by_workflow',
+      missing_status_ids: ['dev'],
+    });
+  });
+
   it('publishes one mapping that both page-managed teams read', async () => {
     const shared = mkdtempSync(join(tmpdir(), 'tb64-status-mapping-'));
     sharedDirectories.push(shared);
