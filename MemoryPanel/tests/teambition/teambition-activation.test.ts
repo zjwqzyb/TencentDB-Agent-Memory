@@ -9,16 +9,21 @@ import {
   createTeambitionHarness,
   taskFixture,
   type HarnessUser,
+  type NativeIssueFixture,
   type TeambitionHarness,
 } from './harness.js';
-import { FileTeambitionTeamConfigurationStore } from '../../src/panel/teambition/team-configuration-store.js';
+import {
+  FileTeambitionTeamConfigurationStore,
+  type TeambitionConfigurationAuditRecord,
+} from '../../src/panel/teambition/team-configuration-store.js';
 
 const harnesses: TeambitionHarness[] = [];
 const migrationDirectories: string[] = [];
 
 function activeConfiguration(projectId = PROJECT) {
   return {
-    version: 1,
+    version: 1 as 1 | 2,
+    commitState: undefined as 'committed' | undefined,
     configurations: [{
       instanceId: 'instance-a',
       teamId: 'team-a',
@@ -33,7 +38,7 @@ function activeConfiguration(projectId = PROJECT) {
       updatedByUserId: 'usr-a',
       updatedAt: '2026-12-22T00:00:00Z',
     }],
-    audits: [],
+    audits: [] as TeambitionConfigurationAuditRecord[],
   };
 }
 
@@ -228,6 +233,60 @@ describe('Teambition team project activation', () => {
       configured: false,
       management_source: 'none',
     });
+  });
+
+  it('fails closed when a native issue row cannot be parsed', async () => {
+    const h = harness();
+    const candidate = await confirmedCandidate(h);
+    h.localIssues.push({
+      task_id: 'task-malformed-claim',
+      team_id: 'team-a',
+      title: undefined,
+      status: 'running',
+      updated_at: '2026-12-22T00:00:00Z',
+      issue: { stage: 'in_progress', assignee_agent_id: 'agent-a' },
+    } as unknown as NativeIssueFixture);
+
+    const preview = await h.post('admin/activation/preview', 'a', {
+      candidate_id: candidate.candidateId,
+      version: candidate.version,
+    });
+    expect(preview.response.status).toBe(503);
+    expect(preview.body.message).toBe('TB_NATIVE_PREVIEW_UNAVAILABLE');
+
+    const rejected = await h.post('admin/activation/activate', 'a', {
+      candidate_id: candidate.candidateId,
+      version: candidate.version,
+      expected_revision: 0,
+    });
+    expect(rejected.response.status).toBe(503);
+    expect(rejected.body.message).toBe('TB_NATIVE_PREVIEW_UNAVAILABLE');
+    expect((await h.post('admin/status', 'a', {})).body.data).toMatchObject({
+      configured: false,
+      management_source: 'none',
+    });
+  });
+
+  it('fails closed when native issue pagination reaches its safety limit', async () => {
+    const h = harness();
+    const candidate = await confirmedCandidate(h);
+    for (let index = 0; index < 10_001; index += 1) {
+      h.localIssues.push({
+        task_id: `task-limit-${index}`,
+        team_id: 'team-a',
+        title: `Native task ${index}`,
+        status: 'running',
+        updated_at: '2026-12-22T00:00:00Z',
+        issue: { stage: 'todo', assignee_agent_id: null },
+      });
+    }
+
+    const preview = await h.post('admin/activation/preview', 'a', {
+      candidate_id: candidate.candidateId,
+      version: candidate.version,
+    });
+    expect(preview.response.status).toBe(503);
+    expect(preview.body.message).toBe('TB_NATIVE_PREVIEW_UNAVAILABLE');
   });
 
   it('uses the page-managed project for historical resolution and collaboration context', async () => {

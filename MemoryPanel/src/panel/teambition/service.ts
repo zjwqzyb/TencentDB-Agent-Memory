@@ -948,6 +948,7 @@ export class PanelTeambitionService {
     > = [];
     const seenOffsets = new Set<number>();
     let offset = 0;
+    let complete = false;
     while (seenOffsets.size < 100 && items.length < 10_000) {
       seenOffsets.add(offset);
       const result = await this.metaKernel.invoke('issue/list', {
@@ -967,13 +968,31 @@ export class PanelTeambitionService {
       if (!Array.isArray(data.items)) {
         throw new PanelTeambitionError('TB_NATIVE_PREVIEW_UNAVAILABLE', 503);
       }
-      const page = data.items.map(parseNativeIssue).filter((item) => item !== null);
+      const page: Array<
+        Omit<TeambitionActivationPreview['native_tasks']['claimed'][number], 'session_ids'>
+      > = [];
+      for (const item of data.items) {
+        const parsed = parseNativeIssue(item);
+        if (!parsed) {
+          throw new PanelTeambitionError('TB_NATIVE_PREVIEW_UNAVAILABLE', 503);
+        }
+        page.push(parsed);
+      }
       items.push(...page);
       const total = typeof data.total === 'number' ? data.total : items.length;
       const nextOffset = typeof data.offset === 'number' ? data.offset + page.length : offset + page.length;
-      if (page.length === 0 || (total <= items.length && nextOffset >= total)) break;
-      if (seenOffsets.has(nextOffset)) break;
+      if (page.length === 0 || (total <= items.length && nextOffset >= total)) {
+        complete = total <= items.length;
+        break;
+      }
+      if (seenOffsets.has(nextOffset)) {
+        complete = total <= items.length;
+        break;
+      }
       offset = nextOffset;
+    }
+    if (!complete) {
+      throw new PanelTeambitionError('TB_NATIVE_PREVIEW_UNAVAILABLE', 503);
     }
     return items;
   }
