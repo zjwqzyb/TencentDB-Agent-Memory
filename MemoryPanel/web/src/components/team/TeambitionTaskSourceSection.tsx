@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Alert, Button, Form, Input } from 'tea-component';
-import { Check, ExternalLink, Link2, RefreshCw, X } from 'lucide-react';
+import { Check, ExternalLink, FileSearch, Link2, RefreshCw, X } from 'lucide-react';
 import {
   teambitionActivationApi,
   teambitionAdminApi,
@@ -13,6 +13,7 @@ import {
 import { getErrorMessage } from '@/lib/error-message';
 import { ApiError } from '@/lib/api/base';
 import TeambitionActivationDialog from './TeambitionActivationDialog';
+import TeambitionChangeImpactDialog from './TeambitionChangeImpactDialog';
 import TeambitionStatusDefaults from './TeambitionStatusDefaults';
 import './teambition-task-source.css';
 
@@ -111,6 +112,7 @@ export default function TeambitionTaskSourceSection({ teamId }: { teamId: string
   } | null>(null);
   const [activationError, setActivationError] = useState('');
   const [activationNotice, setActivationNotice] = useState('');
+  const [changeImpactOpen, setChangeImpactOpen] = useState(false);
   const requestSequence = useRef(0);
   const activeRequest = useRef<AbortController | null>(null);
   const callbackConsumed = useRef(false);
@@ -359,6 +361,7 @@ export default function TeambitionTaskSourceSection({ teamId }: { teamId: string
             setActivation(null);
             setActivationError('');
             setActivationNotice('');
+            setChangeImpactOpen(false);
             void loadStatus();
           }}
           title={t('team.taskSource.refresh')}
@@ -392,6 +395,14 @@ export default function TeambitionTaskSourceSection({ teamId }: { teamId: string
               <dd>{t(status.connected ? 'team.taskSource.connected' : 'team.taskSource.disconnected')}</dd>
             </div>
           </dl>
+
+          {status.configured && status.can_manage && (
+            <div className="_memory-task-source-change-action">
+              <Button disabled={busy} onClick={() => setChangeImpactOpen(true)}>
+                <FileSearch size={16} /> {zh ? '预览变更影响' : 'Preview change impact'}
+              </Button>
+            </div>
+          )}
 
           {!status.can_manage && (
             <Alert type="info">{t('team.taskSource.readOnly')}</Alert>
@@ -541,6 +552,9 @@ export default function TeambitionTaskSourceSection({ teamId }: { teamId: string
           onRefresh={() => void previewActivation(activation.candidate, true)}
           onConfirm={() => void activateCandidate()}
         />
+      )}
+      {changeImpactOpen && (
+        <TeambitionChangeImpactDialog teamId={teamId} onClose={() => setChangeImpactOpen(false)} />
       )}
     </section>
   );

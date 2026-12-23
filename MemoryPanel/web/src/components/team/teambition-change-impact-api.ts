@@ -1,0 +1,448 @@
+import { ApiError, request, unwrapEnvelope } from '@/lib/api/base';
+import type { MetaEnvelope } from '@/lib/api/types';
+import { getPanelSession } from '@/lib/panelSession';
+
+export type TeambitionChangeOperationState = 'pending' | 'indeterminate' | 'applied' | 'failed';
+export type TeambitionChangeReconciliationState = 'verified' | 'unknown' | 'not_attempted';
+
+export interface TeambitionChangeOperation {
+  request_id: string;
+  operation: string;
+  task_id: string | null;
+  agent_id: string;
+  user_id: string;
+  state: TeambitionChangeOperationState;
+  updated_at: string;
+  reconciliation: {
+    state: TeambitionChangeReconciliationState;
+    reason?: string;
+  };
+}
+
+export interface TeambitionChangeClaim {
+  task_id: string;
+  external_id: string;
+  agent_id: string;
+  user_id: string;
+  state: 'claimed';
+  claimed_at: string;
+  updated_at: string;
+}
+
+export interface TeambitionChangeTask {
+  task_id: string;
+  external_id: string;
+  project_id: string;
+  legacy_task_ids: string[];
+  links: Array<{ user_id: string; agent_id: string; bound_at: string }>;
+  sessions: Array<{
+    user_id: string;
+    agent_id: string;
+    session_id: string;
+    bound_at: string;
+    last_seen_at: string;
+  }>;
+  claims: TeambitionChangeClaim[];
+  other_team_active_claims: number;
+  pending_operations: TeambitionChangeOperation[];
+}
+
+export interface TeambitionChangePreview {
+  project: { id: string; organization_id: string };
+  allowed_project_ids: string[];
+  tasks: { total: number; items: TeambitionChangeTask[] };
+  claims: {
+    blocking: boolean;
+    items: TeambitionChangeClaim[];
+    other_team_active_count: number;
+  };
+  pending_operations: { total: number; items: TeambitionChangeOperation[] };
+  reconciled_operations: { total: number; items: TeambitionChangeOperation[] };
+  confirmation: {
+    id: string;
+    project_id: string;
+    required: boolean;
+    allowed: boolean;
+    reason_required: boolean;
+    state_digest: string;
+    claim_digest: string;
+    pending_digest: string;
+    issued_at: string;
+  };
+  untrusted_content: true;
+}
+
+export interface TeambitionChangeConfirmation {
+  confirmation_id: string;
+  request_id: string;
+  instance_id: string;
+  team_id: string;
+  user_id: string;
+  project_id: string;
+  reason: string | null;
+  state_digest: string;
+  claim_digest: string;
+  pending_digest: string;
+  pending_operations: Array<{
+    request_id: string;
+    operation: string;
+    task_id: string | null;
+    state: 'pending' | 'indeterminate';
+  }>;
+  task_source_unchanged: true;
+  confirmed_at: string;
+}
+
+const API_BASE = '/api/v1/teambition/admin/change';
+const HEX_DIGEST = /^[0-9a-f]{64}$/;
+
+function identityHeaders(requestId?: string): Record<string, string> {
+  const session = getPanelSession();
+  if (!session) throw new ApiError(401, 'Unauthorized', 'no active panel session');
+  const headers: Record<string, string> = { 'X-Tdai-Service-Id': session.instanceId };
+  if (session.userKey) headers['X-Tdai-User-Key'] = session.userKey;
+  if (requestId) headers['X-Request-Id'] = requestId;
+  return headers;
+}
+
+async function post<T>(
+  action: 'preview' | 'confirm',
+  teamId: string,
+  body: Record<string, unknown>,
+  signal?: AbortSignal,
+  requestId?: string,
+): Promise<T> {
+  const envelope = await request<MetaEnvelope<T>>(
+    'POST',
+    `${API_BASE}/${action}`,
+    { ...body, team_id: teamId },
+    identityHeaders(requestId),
+    { signal },
+  );
+  return unwrapEnvelope(envelope, 'empty Teambition change impact response');
+}
+
+function objectValue(value: unknown, label: string): Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error(`Invalid Teambition change response field: ${label}`);
+  }
+  return value as Record<string, unknown>;
+}
+
+function stringValue(value: unknown, label: string): string {
+  if (typeof value !== 'string' || !value) {
+    throw new Error(`Invalid Teambition change response field: ${label}`);
+  }
+  return value;
+}
+
+function booleanValue(value: unknown, label: string): boolean {
+  if (typeof value !== 'boolean') {
+    throw new Error(`Invalid Teambition change response field: ${label}`);
+  }
+  return value;
+}
+
+function countValue(value: unknown, label: string): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+    throw new Error(`Invalid Teambition change response field: ${label}`);
+  }
+  return value;
+}
+
+function objectArray(value: unknown, label: string): Record<string, unknown>[] {
+  if (!Array.isArray(value)) throw new Error(`Invalid Teambition change response field: ${label}`);
+  return value.map((item, index) => objectValue(item, `${label}[${index}]`));
+}
+
+function parseClaim(value: unknown, label: string): TeambitionChangeClaim {
+  const claim = objectValue(value, label);
+  if (claim.state !== 'claimed') throw new Error(`Invalid Teambition change claim state: ${label}`);
+  return {
+    task_id: stringValue(claim.task_id, `${label}.task_id`),
+    external_id: stringValue(claim.external_id, `${label}.external_id`),
+    agent_id: stringValue(claim.agent_id, `${label}.agent_id`),
+    user_id: stringValue(claim.user_id, `${label}.user_id`),
+    state: 'claimed',
+    claimed_at: stringValue(claim.claimed_at, `${label}.claimed_at`),
+    updated_at: stringValue(claim.updated_at, `${label}.updated_at`),
+  };
+}
+
+function parseOperation(value: unknown, label: string): TeambitionChangeOperation {
+  const operation = objectValue(value, label);
+  const state = stringValue(operation.state, `${label}.state`);
+  if (!['pending', 'indeterminate', 'applied', 'failed'].includes(state)) {
+    throw new Error(`Invalid Teambition change operation state: ${label}`);
+  }
+  const reconciliation = objectValue(operation.reconciliation, `${label}.reconciliation`);
+  const reconciliationState = stringValue(reconciliation.state, `${label}.reconciliation.state`);
+  if (!['verified', 'unknown', 'not_attempted'].includes(reconciliationState)) {
+    throw new Error(`Invalid Teambition reconciliation state: ${label}`);
+  }
+  return {
+    request_id: stringValue(operation.request_id, `${label}.request_id`),
+    operation: stringValue(operation.operation, `${label}.operation`),
+    task_id: operation.task_id === null ? null : stringValue(operation.task_id, `${label}.task_id`),
+    agent_id: stringValue(operation.agent_id, `${label}.agent_id`),
+    user_id: stringValue(operation.user_id, `${label}.user_id`),
+    state: state as TeambitionChangeOperationState,
+    updated_at: stringValue(operation.updated_at, `${label}.updated_at`),
+    reconciliation: {
+      state: reconciliationState as TeambitionChangeReconciliationState,
+      ...(reconciliation.reason === undefined
+        ? {}
+        : { reason: stringValue(reconciliation.reason, `${label}.reconciliation.reason`) }),
+    },
+  };
+}
+
+function parseOperations(
+  value: unknown,
+  label: string,
+  states: TeambitionChangeOperationState[],
+): { total: number; items: TeambitionChangeOperation[] } {
+  const group = objectValue(value, label);
+  const items = objectArray(group.items, `${label}.items`).map((item, index) =>
+    parseOperation(item, `${label}.items[${index}]`),
+  );
+  const total = countValue(group.total, `${label}.total`);
+  if (total !== items.length || items.some((item) => !states.includes(item.state))) {
+    throw new Error(`Invalid Teambition change operation group: ${label}`);
+  }
+  return { total, items };
+}
+
+function parseTask(value: unknown, label: string, projectId: string): TeambitionChangeTask {
+  const task = objectValue(value, label);
+  const taskProjectId = stringValue(task.project_id, `${label}.project_id`);
+  if (taskProjectId !== projectId)
+    throw new Error('Teambition change preview contains another project');
+  const legacyTaskIds = task.legacy_task_ids;
+  if (
+    !Array.isArray(legacyTaskIds) ||
+    legacyTaskIds.some((item) => typeof item !== 'string' || !item)
+  ) {
+    throw new Error(`Invalid Teambition change response field: ${label}.legacy_task_ids`);
+  }
+  return {
+    task_id: stringValue(task.task_id, `${label}.task_id`),
+    external_id: stringValue(task.external_id, `${label}.external_id`),
+    project_id: taskProjectId,
+    legacy_task_ids: legacyTaskIds,
+    links: objectArray(task.links, `${label}.links`).map((link, index) => ({
+      user_id: stringValue(link.user_id, `${label}.links[${index}].user_id`),
+      agent_id: stringValue(link.agent_id, `${label}.links[${index}].agent_id`),
+      bound_at: stringValue(link.bound_at, `${label}.links[${index}].bound_at`),
+    })),
+    sessions: objectArray(task.sessions, `${label}.sessions`).map((session, index) => ({
+      user_id: stringValue(session.user_id, `${label}.sessions[${index}].user_id`),
+      agent_id: stringValue(session.agent_id, `${label}.sessions[${index}].agent_id`),
+      session_id: stringValue(session.session_id, `${label}.sessions[${index}].session_id`),
+      bound_at: stringValue(session.bound_at, `${label}.sessions[${index}].bound_at`),
+      last_seen_at: stringValue(session.last_seen_at, `${label}.sessions[${index}].last_seen_at`),
+    })),
+    claims: objectArray(task.claims, `${label}.claims`).map((claim, index) =>
+      parseClaim(claim, `${label}.claims[${index}]`),
+    ),
+    other_team_active_claims: countValue(
+      task.other_team_active_claims,
+      `${label}.other_team_active_claims`,
+    ),
+    pending_operations: objectArray(task.pending_operations, `${label}.pending_operations`).map(
+      (operation, index) => parseOperation(operation, `${label}.pending_operations[${index}]`),
+    ),
+  };
+}
+
+function parsePreview(value: unknown, expectedProjectId?: string): TeambitionChangePreview {
+  const preview = objectValue(value, 'preview');
+  const project = objectValue(preview.project, 'project');
+  const projectId = stringValue(project.id, 'project.id');
+  if (expectedProjectId && projectId !== expectedProjectId) {
+    throw new Error('Teambition change preview does not match the selected project');
+  }
+  const allowedProjectIds = preview.allowed_project_ids;
+  if (
+    !Array.isArray(allowedProjectIds) ||
+    allowedProjectIds.some((item) => typeof item !== 'string' || !item) ||
+    !allowedProjectIds.includes(projectId)
+  ) {
+    throw new Error('Invalid Teambition change response field: allowed_project_ids');
+  }
+  const tasksValue = objectValue(preview.tasks, 'tasks');
+  const tasks = objectArray(tasksValue.items, 'tasks.items').map((task, index) =>
+    parseTask(task, `tasks.items[${index}]`, projectId),
+  );
+  if (countValue(tasksValue.total, 'tasks.total') !== tasks.length) {
+    throw new Error('Invalid Teambition change response field: tasks.total');
+  }
+  const claimsValue = objectValue(preview.claims, 'claims');
+  const claims = objectArray(claimsValue.items, 'claims.items').map((claim, index) =>
+    parseClaim(claim, `claims.items[${index}]`),
+  );
+  const blocking = booleanValue(claimsValue.blocking, 'claims.blocking');
+  const pending = parseOperations(preview.pending_operations, 'pending_operations', [
+    'pending',
+    'indeterminate',
+  ]);
+  const reconciled = parseOperations(preview.reconciled_operations, 'reconciled_operations', [
+    'applied',
+    'failed',
+  ]);
+  const confirmationValue = objectValue(preview.confirmation, 'confirmation');
+  const confirmation = {
+    id: stringValue(confirmationValue.id, 'confirmation.id'),
+    project_id: stringValue(confirmationValue.project_id, 'confirmation.project_id'),
+    required: booleanValue(confirmationValue.required, 'confirmation.required'),
+    allowed: booleanValue(confirmationValue.allowed, 'confirmation.allowed'),
+    reason_required: booleanValue(
+      confirmationValue.reason_required,
+      'confirmation.reason_required',
+    ),
+    state_digest: stringValue(confirmationValue.state_digest, 'confirmation.state_digest'),
+    claim_digest: stringValue(confirmationValue.claim_digest, 'confirmation.claim_digest'),
+    pending_digest: stringValue(confirmationValue.pending_digest, 'confirmation.pending_digest'),
+    issued_at: stringValue(confirmationValue.issued_at, 'confirmation.issued_at'),
+  };
+  if (
+    confirmation.project_id !== projectId ||
+    !HEX_DIGEST.test(confirmation.id) ||
+    !HEX_DIGEST.test(confirmation.state_digest) ||
+    !HEX_DIGEST.test(confirmation.claim_digest) ||
+    !HEX_DIGEST.test(confirmation.pending_digest) ||
+    blocking !== claims.length > 0 ||
+    confirmation.allowed !== !blocking ||
+    confirmation.required !== confirmation.reason_required ||
+    confirmation.reason_required !== pending.total > 0 ||
+    preview.untrusted_content !== true
+  ) {
+    throw new Error('Invalid Teambition change confirmation scope');
+  }
+  return {
+    project: {
+      id: projectId,
+      organization_id: stringValue(project.organization_id, 'project.organization_id'),
+    },
+    allowed_project_ids: allowedProjectIds,
+    tasks: { total: tasks.length, items: tasks },
+    claims: {
+      blocking,
+      items: claims,
+      other_team_active_count: countValue(
+        claimsValue.other_team_active_count,
+        'claims.other_team_active_count',
+      ),
+    },
+    pending_operations: pending,
+    reconciled_operations: reconciled,
+    confirmation,
+    untrusted_content: true,
+  };
+}
+
+function parseConfirmation(
+  value: unknown,
+  expected: { teamId: string; projectId: string; confirmationId: string },
+): TeambitionChangeConfirmation {
+  const confirmation = objectValue(value, 'confirmation');
+  const pendingOperations = objectArray(
+    confirmation.pending_operations,
+    'confirmation.pending_operations',
+  ).map((operation, index) => {
+    const state = stringValue(operation.state, `confirmation.pending_operations[${index}].state`);
+    if (state !== 'pending' && state !== 'indeterminate') {
+      throw new Error('Invalid Teambition confirmed operation state');
+    }
+    return {
+      request_id: stringValue(
+        operation.request_id,
+        `confirmation.pending_operations[${index}].request_id`,
+      ),
+      operation: stringValue(
+        operation.operation,
+        `confirmation.pending_operations[${index}].operation`,
+      ),
+      task_id:
+        operation.task_id === null
+          ? null
+          : stringValue(operation.task_id, `confirmation.pending_operations[${index}].task_id`),
+      state: state as 'pending' | 'indeterminate',
+    };
+  });
+  if (
+    stringValue(confirmation.team_id, 'confirmation.team_id') !== expected.teamId ||
+    stringValue(confirmation.project_id, 'confirmation.project_id') !== expected.projectId ||
+    stringValue(confirmation.confirmation_id, 'confirmation.confirmation_id') !==
+      expected.confirmationId ||
+    confirmation.task_source_unchanged !== true
+  ) {
+    throw new Error('Teambition change confirmation does not match the requested scope');
+  }
+  return {
+    confirmation_id: expected.confirmationId,
+    request_id: stringValue(confirmation.request_id, 'confirmation.request_id'),
+    instance_id: stringValue(confirmation.instance_id, 'confirmation.instance_id'),
+    team_id: expected.teamId,
+    user_id: stringValue(confirmation.user_id, 'confirmation.user_id'),
+    project_id: expected.projectId,
+    reason:
+      confirmation.reason === null ? null : stringValue(confirmation.reason, 'confirmation.reason'),
+    state_digest: stringValue(confirmation.state_digest, 'confirmation.state_digest'),
+    claim_digest: stringValue(confirmation.claim_digest, 'confirmation.claim_digest'),
+    pending_digest: stringValue(confirmation.pending_digest, 'confirmation.pending_digest'),
+    pending_operations: pendingOperations,
+    task_source_unchanged: true,
+    confirmed_at: stringValue(confirmation.confirmed_at, 'confirmation.confirmed_at'),
+  };
+}
+
+export function ambiguousProjectIds(error: unknown): string[] | null {
+  if (!(error instanceof ApiError) || error.rawMessage !== 'TB_CHANGE_PROJECT_AMBIGUOUS') {
+    return null;
+  }
+  const data = error.data;
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
+  const ids = (data as Record<string, unknown>).allowed_project_ids;
+  if (!Array.isArray(ids) || ids.length < 2 || ids.some((id) => typeof id !== 'string' || !id)) {
+    return null;
+  }
+  return [...new Set(ids)];
+}
+
+export const teambitionChangeImpactApi = {
+  preview: async (teamId: string, projectId?: string, signal?: AbortSignal) =>
+    parsePreview(
+      await post<unknown>('preview', teamId, projectId ? { project_id: projectId } : {}, signal),
+      projectId,
+    ),
+
+  confirm: async (
+    teamId: string,
+    input: {
+      projectId: string;
+      confirmationId: string;
+      reason?: string;
+      requestId: string;
+    },
+    signal?: AbortSignal,
+  ) =>
+    parseConfirmation(
+      await post<unknown>(
+        'confirm',
+        teamId,
+        {
+          project_id: input.projectId,
+          confirmation_id: input.confirmationId,
+          ...(input.reason === undefined ? {} : { reason: input.reason }),
+        },
+        signal,
+        input.requestId,
+      ),
+      {
+        teamId,
+        projectId: input.projectId,
+        confirmationId: input.confirmationId,
+      },
+    ),
+};
