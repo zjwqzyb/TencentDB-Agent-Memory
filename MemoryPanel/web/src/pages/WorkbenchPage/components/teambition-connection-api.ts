@@ -52,6 +52,13 @@ export interface TeambitionCandidate {
   failure: { code: TeambitionCandidateFailureCode; message: string } | null;
 }
 
+export interface TeambitionCandidateProject {
+  id: string;
+  organization_id: string;
+  name: string;
+  unique_id_prefix: string;
+}
+
 export interface TeambitionManagementStatus {
   configured: boolean;
   connected: boolean;
@@ -60,6 +67,68 @@ export interface TeambitionManagementStatus {
   management_source: 'deployment' | 'page' | 'none';
   default_project_id: string | null;
   candidate: TeambitionCandidate | null;
+  configuration_revision?: number;
+  project?: TeambitionCandidateProject | null;
+}
+
+export interface TeambitionActivationNativeTask {
+  task_id: string;
+  title: string;
+  stage: TeambitionIssueStage;
+  assignee_agent_id: string | null;
+  session_ids: string[];
+}
+
+export interface TeambitionActivationPreview {
+  configuration_revision: number;
+  management_source: 'none';
+  project: TeambitionCandidateProject;
+  default_project_id: string;
+  status_map: Record<string, TeambitionIssueStage>;
+  native_tasks: {
+    total: number;
+    claimed: TeambitionActivationNativeTask[];
+    unclaimed_bound: TeambitionActivationNativeTask[];
+    participation_associations?: number;
+  };
+  sessions: {
+    total: number;
+    items: Array<{
+      task_id: string;
+      agent_id: string;
+      user_id: string;
+      session_id: string;
+    }>;
+  };
+  impact: {
+    native_task_entry: 'hidden';
+    native_task_writes: 'rejected';
+    default_project_id: string;
+    allowed_project_ids: string[];
+    history: 'preserved';
+    member_authorization: 'each_member_separately';
+  };
+}
+
+export interface TeambitionActivationResult {
+  configuration_revision: number;
+  management_source: 'page';
+  previous_revision: number;
+  project: { id: string; organization_id: string };
+  default_project_id: string;
+  allowed_project_ids: string[];
+  audit: {
+    request_id: string;
+    action: 'activate';
+    result: 'applied';
+    before_revision: number;
+    after_revision: number;
+  };
+}
+
+interface TeambitionActivationScope {
+  project_id: string;
+  organization_id: string;
 }
 
 export type TeambitionStatusResolution =
@@ -340,6 +409,14 @@ function numberValue(value: unknown, label: string): number {
     throw new Error(`Invalid Teambition response field: ${label}`);
   }
   return value;
+}
+
+function nonNegativeIntegerValue(value: unknown, label: string): number {
+  const number = numberValue(value, label);
+  if (!Number.isSafeInteger(number) || number < 0) {
+    throw new Error(`Invalid Teambition response field: ${label}`);
+  }
+  return number;
 }
 
 function stringArray(value: unknown, label: string): string[] {
@@ -866,6 +943,179 @@ function parseCandidate(value: unknown): TeambitionCandidate {
   };
 }
 
+function parseCandidateProject(value: unknown, label: string): TeambitionCandidateProject {
+  const project = objectValue(value, label);
+  return {
+    id: stringValue(project.id, `${label}.id`),
+    organization_id: stringValue(project.organization_id, `${label}.organization_id`),
+    name: stringValue(project.name, `${label}.name`, true),
+    unique_id_prefix: stringValue(project.unique_id_prefix, `${label}.unique_id_prefix`, true),
+  };
+}
+
+function parseActivationNativeTask(value: unknown, label: string): TeambitionActivationNativeTask {
+  const task = objectValue(value, label);
+  const assignee = task.assignee_agent_id;
+  if (assignee !== null && (typeof assignee !== 'string' || !assignee)) {
+    throw new Error(`Invalid Teambition response field: ${label}.assignee_agent_id`);
+  }
+  return {
+    task_id: stringValue(task.task_id, `${label}.task_id`),
+    title: stringValue(task.title, `${label}.title`, true),
+    stage: parseIssueStage(task.stage, `${label}.stage`),
+    assignee_agent_id: assignee,
+    session_ids: stringArray(task.session_ids, `${label}.session_ids`),
+  };
+}
+
+function assertActivationProject(
+  project: { id: string; organization_id: string },
+  defaultProjectId: string,
+  allowedProjectIds: string[],
+  expected: TeambitionActivationScope,
+) {
+  if (
+    project.id !== expected.project_id ||
+    project.organization_id !== expected.organization_id ||
+    defaultProjectId !== project.id ||
+    allowedProjectIds.length !== 1 ||
+    allowedProjectIds[0] !== project.id
+  ) {
+    throw new Error('Teambition activation response does not match the requested project scope');
+  }
+}
+
+function parseActivationPreview(
+  value: unknown,
+  expected: TeambitionActivationScope,
+): TeambitionActivationPreview {
+  const preview = objectValue(value, 'activation preview');
+  const project = parseCandidateProject(preview.project, 'project');
+  const defaultProjectId = stringValue(preview.default_project_id, 'default_project_id');
+  const configurationRevision = nonNegativeIntegerValue(
+    preview.configuration_revision,
+    'configuration_revision',
+  );
+  if (preview.management_source !== 'none' || configurationRevision !== 0) {
+    throw new Error('Invalid Teambition activation starting configuration');
+  }
+  const nativeTasks = objectValue(preview.native_tasks, 'native_tasks');
+  const sessions = objectValue(preview.sessions, 'sessions');
+  const impact = objectValue(preview.impact, 'impact');
+  const allowedProjectIds = stringArray(impact.allowed_project_ids, 'impact.allowed_project_ids');
+  assertActivationProject(project, defaultProjectId, allowedProjectIds, expected);
+  if (
+    impact.native_task_entry !== 'hidden' ||
+    impact.native_task_writes !== 'rejected' ||
+    impact.default_project_id !== defaultProjectId ||
+    impact.history !== 'preserved' ||
+    impact.member_authorization !== 'each_member_separately'
+  ) {
+    throw new Error('Invalid Teambition activation impact');
+  }
+  const statusMap = objectValue(preview.status_map, 'status_map');
+  const participationAssociations = nativeTasks.participation_associations;
+  return {
+    configuration_revision: configurationRevision,
+    management_source: 'none',
+    project,
+    default_project_id: defaultProjectId,
+    status_map: Object.fromEntries(
+      Object.entries(statusMap).map(([statusId, stage]) => [
+        statusId,
+        parseIssueStage(stage, `status_map.${statusId}`),
+      ]),
+    ),
+    native_tasks: {
+      total: nonNegativeIntegerValue(nativeTasks.total, 'native_tasks.total'),
+      claimed: objectArray(nativeTasks.claimed, 'native_tasks.claimed').map((task, index) =>
+        parseActivationNativeTask(task, `native_tasks.claimed[${index}]`),
+      ),
+      unclaimed_bound: objectArray(
+        nativeTasks.unclaimed_bound,
+        'native_tasks.unclaimed_bound',
+      ).map((task, index) =>
+        parseActivationNativeTask(task, `native_tasks.unclaimed_bound[${index}]`),
+      ),
+      ...(participationAssociations === undefined
+        ? {}
+        : {
+            participation_associations: nonNegativeIntegerValue(
+              participationAssociations,
+              'native_tasks.participation_associations',
+            ),
+          }),
+    },
+    sessions: {
+      total: nonNegativeIntegerValue(sessions.total, 'sessions.total'),
+      items: objectArray(sessions.items, 'sessions.items').map((session, index) => ({
+        task_id: stringValue(session.task_id, `sessions.items[${index}].task_id`),
+        agent_id: stringValue(session.agent_id, `sessions.items[${index}].agent_id`),
+        user_id: stringValue(session.user_id, `sessions.items[${index}].user_id`),
+        session_id: stringValue(session.session_id, `sessions.items[${index}].session_id`),
+      })),
+    },
+    impact: {
+      native_task_entry: 'hidden',
+      native_task_writes: 'rejected',
+      default_project_id: defaultProjectId,
+      allowed_project_ids: allowedProjectIds,
+      history: 'preserved',
+      member_authorization: 'each_member_separately',
+    },
+  };
+}
+
+function parseActivationResult(
+  value: unknown,
+  expectedRevision: number,
+  expected: TeambitionActivationScope,
+): TeambitionActivationResult {
+  const result = objectValue(value, 'activation result');
+  const projectValue = objectValue(result.project, 'project');
+  const project = {
+    id: stringValue(projectValue.id, 'project.id'),
+    organization_id: stringValue(projectValue.organization_id, 'project.organization_id'),
+  };
+  const defaultProjectId = stringValue(result.default_project_id, 'default_project_id');
+  const allowedProjectIds = stringArray(result.allowed_project_ids, 'allowed_project_ids');
+  assertActivationProject(project, defaultProjectId, allowedProjectIds, expected);
+  const previousRevision = nonNegativeIntegerValue(result.previous_revision, 'previous_revision');
+  const configurationRevision = nonNegativeIntegerValue(
+    result.configuration_revision,
+    'configuration_revision',
+  );
+  const audit = objectValue(result.audit, 'audit');
+  const beforeRevision = nonNegativeIntegerValue(audit.before_revision, 'audit.before_revision');
+  const afterRevision = nonNegativeIntegerValue(audit.after_revision, 'audit.after_revision');
+  if (
+    result.management_source !== 'page' ||
+    previousRevision !== expectedRevision ||
+    configurationRevision !== previousRevision + 1 ||
+    audit.action !== 'activate' ||
+    audit.result !== 'applied' ||
+    beforeRevision !== previousRevision ||
+    afterRevision !== configurationRevision
+  ) {
+    throw new Error('Invalid Teambition activation result');
+  }
+  return {
+    configuration_revision: configurationRevision,
+    management_source: 'page',
+    previous_revision: previousRevision,
+    project,
+    default_project_id: defaultProjectId,
+    allowed_project_ids: allowedProjectIds,
+    audit: {
+      request_id: stringValue(audit.request_id, 'audit.request_id'),
+      action: 'activate',
+      result: 'applied',
+      before_revision: beforeRevision,
+      after_revision: afterRevision,
+    },
+  };
+}
+
 function parseManagementStatus(value: unknown): TeambitionManagementStatus {
   const status = objectValue(value, 'management status');
   const configured = booleanValue(status.configured, 'configured');
@@ -873,6 +1123,15 @@ function parseManagementStatus(value: unknown): TeambitionManagementStatus {
   const managementSource = stringValue(status.management_source, 'management_source');
   if (!['deployment', 'page', 'none'].includes(managementSource)) {
     throw new Error('Invalid Teambition response field: management_source');
+  }
+  const configurationRevision = status.configuration_revision === undefined
+    ? undefined
+    : nonNegativeIntegerValue(status.configuration_revision, 'configuration_revision');
+  const project = status.project === undefined || status.project === null
+    ? (status.project as undefined | null)
+    : parseCandidateProject(status.project, 'project');
+  if (managementSource === 'page' && configured && configurationRevision === undefined) {
+    throw new Error('Invalid Teambition page configuration revision');
   }
   const defaultProjectId = status.default_project_id;
   if (
@@ -892,6 +1151,8 @@ function parseManagementStatus(value: unknown): TeambitionManagementStatus {
     management_source: managementSource as TeambitionManagementStatus['management_source'],
     default_project_id: defaultProjectId,
     candidate: status.candidate === null ? null : parseCandidate(status.candidate),
+    ...(configurationRevision === undefined ? {} : { configuration_revision: configurationRevision }),
+    ...(project === undefined ? {} : { project }),
   };
 }
 
@@ -1120,6 +1381,31 @@ export const teambitionAdminApi = {
     input: { candidate_id: string; version: number },
     signal?: AbortSignal,
   ) => parseCandidate(await post<unknown>('admin/candidates/cancel', teamId, input, signal)),
+};
+
+export const teambitionActivationApi = {
+  preview: async (
+    teamId: string,
+    input: { candidate_id: string; version: number },
+    expected: TeambitionActivationScope,
+    signal?: AbortSignal,
+  ) =>
+    parseActivationPreview(
+      await post<unknown>('admin/activation/preview', teamId, input, signal),
+      expected,
+    ),
+
+  activate: async (
+    teamId: string,
+    input: { candidate_id: string; version: number; expected_revision: number },
+    expected: TeambitionActivationScope,
+    signal?: AbortSignal,
+  ) =>
+    parseActivationResult(
+      await post<unknown>('admin/activation/activate', teamId, input, signal),
+      input.expected_revision,
+      expected,
+    ),
 };
 
 export const teambitionStatusDefaultsApi = {

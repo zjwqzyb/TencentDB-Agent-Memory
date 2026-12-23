@@ -3,16 +3,20 @@ import { useTranslation } from 'react-i18next';
 import { Alert, Button, Form, Input } from 'tea-component';
 import { Check, ExternalLink, Link2, RefreshCw, X } from 'lucide-react';
 import {
+  teambitionActivationApi,
   teambitionAdminApi,
+  type TeambitionActivationPreview,
   type TeambitionCandidate,
   type TeambitionCandidateFailureCode,
   type TeambitionManagementStatus,
 } from '@/pages/WorkbenchPage/components/teambition-connection-api';
 import { getErrorMessage } from '@/lib/error-message';
+import { ApiError } from '@/lib/api/base';
+import TeambitionActivationDialog from './TeambitionActivationDialog';
 import TeambitionStatusDefaults from './TeambitionStatusDefaults';
 import './teambition-task-source.css';
 
-type PendingAction = 'status' | 'start' | 'confirm' | 'cancel' | null;
+type PendingAction = 'status' | 'start' | 'confirm' | 'cancel' | 'preview' | 'activate' | null;
 type CandidateCallback = {
   candidateId: string | null;
   outcome: 'validated' | 'failed' | 'rejected';
@@ -36,6 +40,25 @@ const FAILURE_CODES: TeambitionCandidateFailureCode[] = [
 function failureCode(value: string | null): TeambitionCandidateFailureCode | null {
   const normalized = value?.toUpperCase() as TeambitionCandidateFailureCode | undefined;
   return normalized && FAILURE_CODES.includes(normalized) ? normalized : null;
+}
+
+const ACTIVATION_ERRORS: Record<string, [string, string]> = {
+  TB_MANAGEMENT_FORBIDDEN: ['只有有效团队所有者或管理员可以激活。', 'Only an active team owner or administrator can activate.'],
+  TB_CANDIDATE_FORBIDDEN: ['只能由配置人使用本人候选完成激活。', 'Only the configurator can activate their own candidate.'],
+  TB_CANDIDATE_NOT_FOUND: ['候选不存在或已过期，请重新验证。', 'The candidate is missing or expired. Verify it again.'],
+  TB_CANDIDATE_CHANGED: ['候选已变化，请重新预览后再确认。', 'The candidate changed. Refresh the preview before confirming.'],
+  TB_CONFIGURATION_CHANGED: ['配置版本已变化，请重新预览后再确认。', 'The configuration revision changed. Refresh the preview before confirming.'],
+  TB_DEPLOYMENT_MANAGED: ['该团队仍由部署配置管理，不能通过首次激活覆盖。', 'This team is managed by deployment configuration and cannot be overwritten by first activation.'],
+  TB_NATIVE_CLAIMS_ACTIVE: ['仍有有效原生领取，请重新预览并完成或释放。', 'Active native claims remain. Refresh the preview and complete or release them.'],
+  TB_CONFIGURATION_WRITE_FAILED: ['保存失败，原任务来源保持不变。', 'Saving failed. The original task source remains active.'],
+  TB_CONFIGURATION_STORE_INVALID: ['配置存储不可用，原任务来源保持不变。', 'The configuration store is unavailable. The original task source remains active.'],
+  TB_CONFIGURATION_UNAVAILABLE: ['当前配置无法确认，已阻止激活和原生回退。', 'The current configuration cannot be verified. Activation and native fallback are blocked.'],
+};
+
+function activationErrorText(error: unknown, zh: boolean): string {
+  const code = error instanceof ApiError ? error.rawMessage?.trim() : '';
+  const text = code ? ACTIVATION_ERRORS[code] : undefined;
+  return text ? text[zh ? 0 : 1] : getErrorMessage(error);
 }
 
 export function consumeCandidateCallback(): CandidateCallback | null {
@@ -74,13 +97,20 @@ export function consumeCandidateCallback(): CandidateCallback | null {
 }
 
 export default function TeambitionTaskSourceSection({ teamId }: { teamId: string }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const zh = i18n.language.startsWith('zh');
   const [status, setStatus] = useState<TeambitionManagementStatus | null>(null);
   const [pending, setPending] = useState<PendingAction>(null);
   const [error, setError] = useState('');
   const [project, setProject] = useState('');
   const [organizationId, setOrganizationId] = useState('');
   const [callback, setCallback] = useState<CandidateCallback | null>(null);
+  const [activation, setActivation] = useState<{
+    candidate: TeambitionCandidate;
+    preview: TeambitionActivationPreview;
+  } | null>(null);
+  const [activationError, setActivationError] = useState('');
+  const [activationNotice, setActivationNotice] = useState('');
   const requestSequence = useRef(0);
   const activeRequest = useRef<AbortController | null>(null);
   const callbackConsumed = useRef(false);
@@ -213,6 +243,83 @@ export default function TeambitionTaskSourceSection({ teamId }: { teamId: string
     }
   }
 
+  async function previewActivation(candidate: TeambitionCandidate, refresh = false) {
+    if (
+      pending ||
+      candidate.status !== 'confirmed' ||
+      !candidate.project ||
+      status?.configured ||
+      status?.management_source !== 'none'
+    ) return;
+    const sequence = ++requestSequence.current;
+    activeRequest.current?.abort();
+    const controller = new AbortController();
+    activeRequest.current = controller;
+    setPending('preview');
+    setError('');
+    setActivationError('');
+    if (!refresh) setActivationNotice('');
+    try {
+      const result = await teambitionActivationApi.preview(
+        teamId,
+        { candidate_id: candidate.candidate_id, version: candidate.version },
+        { project_id: candidate.project.id, organization_id: candidate.project.organization_id },
+        controller.signal,
+      );
+      if (sequence === requestSequence.current && !controller.signal.aborted) {
+        setActivation({ candidate, preview: result });
+      }
+    } catch (requestError) {
+      if (sequence === requestSequence.current && !controller.signal.aborted) {
+        const message = activationErrorText(requestError, zh);
+        if (refresh) setActivationError(message);
+        else setError(message);
+      }
+    } finally {
+      if (sequence === requestSequence.current && !controller.signal.aborted) setPending(null);
+    }
+  }
+
+  async function activateCandidate() {
+    if (pending || !activation) return;
+    const current = activation;
+    const sequence = ++requestSequence.current;
+    activeRequest.current?.abort();
+    const controller = new AbortController();
+    activeRequest.current = controller;
+    setPending('activate');
+    setActivationError('');
+    try {
+      const result = await teambitionActivationApi.activate(
+        teamId,
+        {
+          candidate_id: current.candidate.candidate_id,
+          version: current.candidate.version,
+          expected_revision: current.preview.configuration_revision,
+        },
+        {
+          project_id: current.preview.project.id,
+          organization_id: current.preview.project.organization_id,
+        },
+        controller.signal,
+      );
+      if (sequence !== requestSequence.current || controller.signal.aborted) return;
+      setActivation(null);
+      setActivationNotice(
+        zh
+          ? `已激活 ${result.default_project_id}，配置版本 ${result.configuration_revision}，请求编号 ${result.audit.request_id}。`
+          : `Activated ${result.default_project_id} at configuration revision ${result.configuration_revision}. Request ${result.audit.request_id}.`,
+      );
+      await loadStatus();
+    } catch (requestError) {
+      if (sequence === requestSequence.current && !controller.signal.aborted) {
+        setActivationError(activationErrorText(requestError, zh));
+      }
+    } finally {
+      if (sequence === requestSequence.current && !controller.signal.aborted) setPending(null);
+    }
+  }
+
   const candidate = status?.can_manage ? status.candidate : null;
   const callbackRejected =
     callback !== null &&
@@ -249,6 +356,9 @@ export default function TeambitionTaskSourceSection({ teamId }: { teamId: string
           disabled={busy}
           onClick={() => {
             setCallback(null);
+            setActivation(null);
+            setActivationError('');
+            setActivationNotice('');
             void loadStatus();
           }}
           title={t('team.taskSource.refresh')}
@@ -264,6 +374,7 @@ export default function TeambitionTaskSourceSection({ teamId }: { teamId: string
         </p>
       )}
       {error && <Alert type="error">{error}</Alert>}
+      {activationNotice && <Alert type="success">{activationNotice}</Alert>}
 
       {status && (
         <>
@@ -349,6 +460,19 @@ export default function TeambitionTaskSourceSection({ teamId }: { teamId: string
                       <Check size={16} /> {t('team.taskSource.confirm')}
                     </Button>
                   )}
+                  {candidate.status === 'confirmed' &&
+                    !status.configured &&
+                    status.management_source === 'none' &&
+                    candidate.project && (
+                      <Button
+                        type="primary"
+                        disabled={busy}
+                        loading={pending === 'preview'}
+                        onClick={() => void previewActivation(candidate)}
+                      >
+                        <Check size={16} /> {zh ? '预览首次激活' : 'Preview first activation'}
+                      </Button>
+                    )}
                   <Button
                     disabled={busy}
                     loading={pending === 'cancel'}
@@ -361,7 +485,9 @@ export default function TeambitionTaskSourceSection({ teamId }: { teamId: string
             </div>
           )}
 
-          {status.can_manage && status.oauth_available && (
+          {status.can_manage &&
+            status.oauth_available &&
+            !(status.configured && status.management_source === 'page') && (
             <Form className="_memory-task-source-form">
               <div className="_memory-task-source-form-copy">
                 <h3>{t('team.taskSource.candidate.title')}</h3>
@@ -400,6 +526,21 @@ export default function TeambitionTaskSourceSection({ teamId }: { teamId: string
             </Form>
           )}
         </>
+      )}
+
+      {activation && (
+        <TeambitionActivationDialog
+          preview={activation.preview}
+          pending={pending === 'preview' || pending === 'activate'}
+          error={activationError}
+          onCancel={() => {
+            if (pending) return;
+            setActivation(null);
+            setActivationError('');
+          }}
+          onRefresh={() => void previewActivation(activation.candidate, true)}
+          onConfirm={() => void activateCandidate()}
+        />
       )}
     </section>
   );
