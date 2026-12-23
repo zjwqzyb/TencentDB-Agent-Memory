@@ -2186,13 +2186,24 @@ export class VectorStore implements IMemoryStore {
         conditions.push("task_id = ?");
         params.push(filter.taskId);
       }
-      if (filter?.timeStartMs !== undefined) {
-        conditions.push("timestamp >= ?");
-        params.push(filter.timeStartMs);
-      }
-      if (filter?.timeEndMs !== undefined) {
-        conditions.push("timestamp <= ?");
-        params.push(filter.timeEndMs);
+      if (filter?.timeBasis === "recorded_at") {
+        if (filter.timeStartMs !== undefined) {
+          conditions.push("recorded_at >= ?");
+          params.push(new Date(filter.timeStartMs).toISOString());
+        }
+        if (filter.timeEndMs !== undefined) {
+          conditions.push("recorded_at <= ?");
+          params.push(new Date(filter.timeEndMs).toISOString());
+        }
+      } else {
+        if (filter?.timeStartMs !== undefined) {
+          conditions.push("timestamp >= ?");
+          params.push(filter.timeStartMs);
+        }
+        if (filter?.timeEndMs !== undefined) {
+          conditions.push("timestamp <= ?");
+          params.push(filter.timeEndMs);
+        }
       }
 
       const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
@@ -2541,13 +2552,24 @@ export class VectorStore implements IMemoryStore {
         conditions.push("task_id = ?");
         params.push(filter.taskId);
       }
-      if (filter.timeStartMs !== undefined) {
-        conditions.push("timestamp >= ?");
-        params.push(filter.timeStartMs);
-      }
-      if (filter.timeEndMs !== undefined) {
-        conditions.push("timestamp <= ?");
-        params.push(filter.timeEndMs);
+      if (filter.timeBasis === "recorded_at") {
+        if (filter.timeStartMs !== undefined) {
+          conditions.push("recorded_at >= ?");
+          params.push(new Date(filter.timeStartMs).toISOString());
+        }
+        if (filter.timeEndMs !== undefined) {
+          conditions.push("recorded_at <= ?");
+          params.push(new Date(filter.timeEndMs).toISOString());
+        }
+      } else {
+        if (filter.timeStartMs !== undefined) {
+          conditions.push("timestamp >= ?");
+          params.push(filter.timeStartMs);
+        }
+        if (filter.timeEndMs !== undefined) {
+          conditions.push("timestamp <= ?");
+          params.push(filter.timeEndMs);
+        }
       }
 
       const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
@@ -2557,9 +2579,21 @@ export class VectorStore implements IMemoryStore {
       const countRow = this.db.prepare(countSql).get(...params) as { cnt: number } | undefined;
       const total = countRow?.cnt ?? 0;
 
+      const dataConditions = [...conditions];
+      const dataParams = [...params];
+      if (filter.timeBasis === "recorded_at" && filter.beforeRecordedAtMs !== undefined && filter.beforeRecordId !== undefined) {
+        const beforeIso = new Date(filter.beforeRecordedAtMs).toISOString();
+        dataConditions.push("(recorded_at < ? OR (recorded_at = ? AND record_id < ?))");
+        dataParams.push(beforeIso, beforeIso, filter.beforeRecordId);
+      }
+      const dataWhere = dataConditions.length > 0 ? `WHERE ${dataConditions.join(" AND ")}` : "";
+
       // Fetch page
-      const dataSql = `SELECT record_id, session_key, session_id, team_id, task_id, user_id, agent_id, role, message_text, recorded_at, timestamp FROM l0_conversations ${where} ORDER BY timestamp DESC LIMIT ? OFFSET ?`;
-      const rows = this.db.prepare(dataSql).all(...params, filter.limit, filter.offset) as unknown as L0QueryRow[];
+      const orderSql = filter.timeBasis === "recorded_at"
+        ? "ORDER BY recorded_at DESC, record_id DESC"
+        : "ORDER BY timestamp DESC";
+      const dataSql = `SELECT record_id, session_key, session_id, team_id, task_id, user_id, agent_id, role, message_text, recorded_at, timestamp FROM l0_conversations ${dataWhere} ${orderSql} LIMIT ? OFFSET ?`;
+      const rows = this.db.prepare(dataSql).all(...dataParams, filter.limit, filter.offset) as unknown as L0QueryRow[];
 
       return { rows, total };
     } catch (err) {

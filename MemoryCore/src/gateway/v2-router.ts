@@ -22,6 +22,7 @@ import { publicationStorageView } from "../core/profile/publication-view.js";
 import { unavailableInjectionDecision } from "../core/profile/injection-policy.js";
 import type http from "node:http";
 import { classifyError } from "./error-handler.js";
+import { L0QueryRangeTooLargeError } from "../core/store/types.js";
 import type { IMemoryStore, L0Record, ProfileSyncRecord } from "../core/store/types.js";
 import type { EmbeddingService } from "../core/store/embedding.js";
 import { createScopedStorageAdapter, scopeProfileStorageView, type StorageAdapter } from "../core/storage/adapter.js";
@@ -846,7 +847,7 @@ async function handleConversationAdd(body: unknown, auth: V2AuthContext, request
 async function handleConversationQuery(body: unknown, _auth: V2AuthContext, requestId: string, deps: V2RouterDeps): Promise<ApiResponseEnvelope> {
   const parsed = conversationQueryRequestSchema.safeParse(body);
   if (!parsed.success) return errorEnvelope(400, formatZodError(parsed.error), requestId);
-  const { session_id, time_start, time_end } = parsed.data;
+  const { session_id, time_start, time_end, time_basis, before_ts, before_id } = parsed.data;
   const limit = parsed.data.limit ?? 20;
   const offset = parsed.data.offset ?? 0;
 
@@ -860,17 +861,28 @@ async function handleConversationQuery(body: unknown, _auth: V2AuthContext, requ
 
   // Use paginated query if available (AR-3), else fallback
   if (store.queryL0Paginated) {
-    const result = await store.queryL0Paginated({
-      sessionId: session_id,
-      teamId: iso?.teamId,
-      userId: iso?.userId,
-      agentId: iso?.agentId,
-      taskId: iso?.taskId,
-      timeStartMs: time_start ? new Date(time_start).getTime() : undefined,
-      timeEndMs: time_end ? new Date(time_end).getTime() : undefined,
-      limit,
-      offset,
-    });
+    let result;
+    try {
+      result = await store.queryL0Paginated({
+        sessionId: session_id,
+        teamId: iso?.teamId,
+        userId: iso?.userId,
+        agentId: iso?.agentId,
+        taskId: iso?.taskId,
+        timeBasis: time_basis,
+        timeStartMs: time_start ? new Date(time_start).getTime() : undefined,
+        timeEndMs: time_end ? new Date(time_end).getTime() : undefined,
+        limit,
+        offset,
+        beforeRecordedAtMs: before_ts ? new Date(before_ts).getTime() : undefined,
+        beforeRecordId: before_id,
+      });
+    } catch (err) {
+      if (err instanceof L0QueryRangeTooLargeError) {
+        return errorEnvelope(400, "RANGE_TOO_LARGE", requestId, { total: err.total });
+      }
+      throw err;
+    }
 
     const messages: ConversationItem[] = result.rows.map((r) => ({
       id: r.record_id,
@@ -897,10 +909,34 @@ async function handleConversationQuery(body: unknown, _auth: V2AuthContext, requ
   if (iso?.userId) filtered = filtered.filter((r) => r.user_id === iso.userId);
   if (iso?.agentId) filtered = filtered.filter((r) => r.agent_id === iso.agentId);
   if (iso?.taskId) filtered = filtered.filter((r) => r.task_id === iso.taskId);
-  if (time_start) { const ms = new Date(time_start).getTime(); filtered = filtered.filter((r) => r.timestamp >= ms); }
-  if (time_end) { const ms = new Date(time_end).getTime(); filtered = filtered.filter((r) => r.timestamp <= ms); }
+  let cursorFiltered = filtered;
+  if (time_basis === "recorded_at") {
+    if (time_start) {
+      const ms = new Date(time_start).getTime();
+      filtered = filtered.filter((r) => Date.parse(r.recorded_at) >= ms);
+    }
+    if (time_end) {
+      const ms = new Date(time_end).getTime();
+      filtered = filtered.filter((r) => Date.parse(r.recorded_at) <= ms);
+    }
+    filtered.sort((a, b) => {
+      const left = Date.parse(a.recorded_at);
+      const right = Date.parse(b.recorded_at);
+      return right - left || (a.record_id < b.record_id ? 1 : a.record_id > b.record_id ? -1 : 0);
+    });
+  } else {
+    if (time_start) { const ms = new Date(time_start).getTime(); filtered = filtered.filter((r) => r.timestamp >= ms); }
+    if (time_end) { const ms = new Date(time_end).getTime(); filtered = filtered.filter((r) => r.timestamp <= ms); }
+  }
   const total = filtered.length;
-  const page = filtered.slice(offset, offset + limit);
+  if (before_ts !== undefined && before_id !== undefined) {
+    const beforeMs = new Date(before_ts).getTime();
+    cursorFiltered = filtered.filter((r) => {
+      const recordedMs = Date.parse(r.recorded_at);
+      return recordedMs < beforeMs || (recordedMs === beforeMs && r.record_id < before_id);
+    });
+  }
+  const page = cursorFiltered.slice(offset, offset + limit);
   const messages: ConversationItem[] = page.map((r) => ({
     id: r.record_id,
     session_id: r.session_id,

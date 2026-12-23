@@ -359,6 +359,8 @@ export type ProfileRowCapableStore = IMemoryStore & IProfileRowStore;
 
 /** Filter for v2 L0 paginated query (`/conversation/query`). */
 export interface L0CountFilter {
+  /** Opt in to filtering by ingestion time (`recorded_at`) instead of event time. */
+  timeBasis?: L0TimeBasis;
   /** Filter by session. */
   sessionId?: string;
   /** Isolation dimensions (any subset). */
@@ -377,6 +379,22 @@ export interface L0PaginatedFilter extends L0CountFilter {
   limit: number;
   /** Page offset. */
   offset: number;
+  /** Strict cursor boundary by ingestion time. */
+  beforeRecordedAtMs?: number;
+  /** Tie-breaker for {@link beforeRecordedAtMs}. */
+  beforeRecordId?: string;
+}
+
+export type L0TimeBasis = "recorded_at";
+
+export class L0QueryRangeTooLargeError extends Error {
+  readonly total: number;
+
+  constructor(total: number) {
+    super("RANGE_TOO_LARGE");
+    this.name = "L0QueryRangeTooLargeError";
+    this.total = total;
+  }
 }
 
 /** Result of v2 L0 paginated query. */

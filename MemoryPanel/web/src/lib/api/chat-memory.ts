@@ -78,8 +78,8 @@ export const chatMemoryApi = {
     chatMemoryCall<{ items: ChatMemoryBlock[] }>('my-agents', { team_id: teamId }),
 
   /** L0/L1/L2/L3 分层懒加载；L2 可传 path 懒读单个 Markdown 原文。
-   *  L0 游标分页：第一页传 offset=0；后续页传 beforeTs（最后一条消息的 created_at），
-   *  后端用 time_end 过滤，offset 归零，避免 VDB 大 offset 扫描。 */
+   *  L0 游标分页：第一页传 offset=0；后续页传最后一条消息的 created_at 与 id，
+   *  后端按记录时间和 id 继续查询，offset 归零，避免 VDB 大 offset 扫描。 */
   layer: (
     blockId: string,
     l: 'L0' | 'L1' | 'L2' | 'L3',
@@ -89,6 +89,7 @@ export const chatMemoryApi = {
     beforeTs?: string,
     timeStart?: string,
     timeEnd?: string,
+    beforeId?: string,
   ) =>
     chatMemoryCall<{
       layer: string;
@@ -103,6 +104,7 @@ export const chatMemoryApi = {
       offset,
       ...(path ? { path } : {}),
       ...(beforeTs ? { before_ts: beforeTs } : {}),
+      ...(beforeId ? { before_id: beforeId } : {}),
       // 详情页时间筛选器（ISO8601），仅 L0 / L1 生效，后端对 L2 / L3 忽略
       ...(timeStart ? { time_start: timeStart } : {}),
       ...(timeEnd ? { time_end: timeEnd } : {}),

@@ -145,7 +145,9 @@ v3 接口按鉴权方式分四层（均需 `Authorization: Bearer <KERNEL_AUTH_T
 
 分页查询 L0 消息。
 
-**请求体**：`session_id?`、`limit?`(默认20/上限100)、`offset?`、`time_start?`、`time_end?` + 隔离字段。
+**请求体**：`session_id?`、`limit?`(默认20/上限100)、`offset?`、`time_start?`、`time_end?`、`time_basis?`(`recorded_at`)、`before_ts?`、`before_id?` + 隔离字段。
+
+默认时间过滤沿用各存储既有事件时间/录入时间语义。`time_basis: "recorded_at"` 为显式 opt-in：日期过滤、排序和游标统一按 `recorded_at` 处理。`before_ts` 与 `before_id` 必须成对传入，且仅在 `time_basis: "recorded_at"` 下生效；游标按 `recorded_at DESC, record_id DESC` 严格续读，`total` 保持原日期窗口与 scope 的计数。TCVDB 超出排序匹配集上限时返回 `400 RANGE_TOO_LARGE`，并在 `data.total` 中保留已确认计数。
 
 **响应** `data`：`{ messages: ConversationItem[], total }`，ConversationItem = `{ id, version, role, content, timestamp?, recorded_at?, session_id?, team_id?, user_id?, agent_id? }`。
 

@@ -47,7 +47,7 @@ import type {
   MemoryContentClearFilter,
   MemoryContentClearResult,
 } from "../types.js";
-import { DEFAULT_ISOLATION_ID } from "../types.js";
+import { DEFAULT_ISOLATION_ID, L0QueryRangeTooLargeError } from "../types.js";
 import { TcvdbClient, TcvdbApiError } from "./client.js";
 import type { BM25LocalEncoder } from "../bm25-local.js";
 import type { SparseVector } from "@tencentdb-agent-memory/tcvdb-text";
@@ -130,6 +130,9 @@ const DEFAULT_MEMORY_TYPE = "default";
 
 /** Max documents per /document/query page (VectorDB API limit). */
 const QUERY_PAGE_SIZE = 100;
+
+/** TCVDB document/query rejects sorted match sets above this documented size. */
+const TCVDB_SORTED_QUERY_LIMIT = 1000;
 
 /** All L1 output fields returned by query/search (excludes vector/sparse_vector). */
 const L1_OUTPUT_FIELDS = [
@@ -1250,27 +1253,139 @@ export class TcvdbMemoryStore implements IMemoryStore {
 
   // ── L0 Read Operations ───────────────────────────────────
 
+  private buildL0FilterConditions(filter?: L0CountFilter): string[] {
+    const conditions: string[] = [];
+    if (filter?.sessionId) {
+      const sid = escapeFilterString(filter.sessionId);
+      conditions.push(`(session_key = "${sid}" or session_id = "${sid}")`);
+    }
+    conditions.push(...buildIsolationConditions({
+      teamId: filter?.teamId,
+      userId: filter?.userId,
+      agentId: filter?.agentId,
+      taskId: filter?.taskId,
+    }));
+    if (filter?.timeStartMs !== undefined) {
+      conditions.push(`recorded_at_ms >= ${filter.timeStartMs}`);
+    }
+    if (filter?.timeEndMs !== undefined) {
+      conditions.push(`recorded_at_ms <= ${filter.timeEndMs}`);
+    }
+    return conditions;
+  }
+
+  private l0DocsToRows(
+    docs: Array<Record<string, unknown>>,
+    options: { timestampFallbackToRecordedAt?: boolean } = {},
+  ): L0QueryRow[] {
+    return docs.map((doc) => ({
+      record_id: String(doc.id ?? ""),
+      session_key: String(doc.session_key ?? ""),
+      session_id: String(doc.session_id ?? ""),
+      team_id: String(doc.team_id ?? ""),
+      task_id: String(doc.task_id ?? ""),
+      user_id: String(doc.user_id ?? ""),
+      agent_id: String(doc.agent_id ?? ""),
+      role: String(doc.role ?? ""),
+      message_text: String(doc.message_text ?? ""),
+      recorded_at: epochMsToIso(Number(doc.recorded_at_ms ?? 0)),
+      timestamp: options.timestampFallbackToRecordedAt === false
+        ? Number(doc.timestamp ?? 0)
+        : Number(doc.timestamp ?? doc.recorded_at_ms ?? 0),
+    }));
+  }
+
+  private async queryL0Bucket(
+    conditions: string[],
+    recordedAtMs: number,
+  ): Promise<L0QueryRow[]> {
+    const resp = await this.client.query(this.l0Collection, {
+      retrieveVector: false,
+      limit: TCVDB_SORTED_QUERY_LIMIT,
+      offset: 0,
+      filter: joinFilter([...conditions, `recorded_at_ms = ${recordedAtMs}`]),
+      outputFields: L0_OUTPUT_FIELDS,
+    });
+    const docs = resp.documents ?? [];
+    const rows = this.l0DocsToRows(docs, { timestampFallbackToRecordedAt: false });
+    rows.sort((a, b) => (a.record_id < b.record_id ? 1 : a.record_id > b.record_id ? -1 : 0));
+    return rows;
+  }
+
+  private async queryL0RecordedAtPage(filter: L0PaginatedFilter): Promise<L0PaginatedResult> {
+    const conditions = this.buildL0FilterConditions(filter);
+    const total = await this.client.count(this.l0Collection, joinFilter(conditions));
+    if (total > TCVDB_SORTED_QUERY_LIMIT) {
+      throw new L0QueryRangeTooLargeError(total);
+    }
+    if (total === 0 || filter.offset >= total) return { rows: [], total };
+
+    let candidateRows: L0QueryRow[];
+    let candidateFetchLimit: number;
+    const cursorMs = filter.beforeRecordedAtMs;
+    candidateFetchLimit = filter.offset + filter.limit + 1;
+
+    if (cursorMs !== undefined && filter.beforeRecordId !== undefined) {
+      const cursorBucket = await this.queryL0Bucket(conditions, cursorMs);
+      const cursorRows = cursorBucket.filter((row) => row.record_id < filter.beforeRecordId);
+      const olderLimit = Math.max(0, Math.min(total, candidateFetchLimit - cursorRows.length));
+      let olderRows: L0QueryRow[] = [];
+      if (olderLimit > 0) {
+        const olderResponse = await this.client.query(this.l0Collection, {
+          retrieveVector: false,
+          limit: olderLimit,
+          offset: 0,
+          filter: joinFilter([...conditions, `recorded_at_ms < ${cursorMs}`]),
+          outputFields: L0_OUTPUT_FIELDS,
+          sort: [{ fieldName: "recorded_at_ms", direction: "desc" }],
+        });
+        olderRows = this.l0DocsToRows(olderResponse.documents ?? [], { timestampFallbackToRecordedAt: false });
+      }
+      candidateRows = [...cursorRows, ...olderRows];
+    } else {
+      const response = await this.client.query(this.l0Collection, {
+        retrieveVector: false,
+        limit: Math.min(total, candidateFetchLimit),
+        offset: 0,
+        filter: joinFilter(conditions),
+        outputFields: L0_OUTPUT_FIELDS,
+        sort: [{ fieldName: "recorded_at_ms", direction: "desc" }],
+      });
+      candidateRows = this.l0DocsToRows(response.documents ?? [], { timestampFallbackToRecordedAt: false });
+    }
+
+    if (candidateRows.length <= filter.offset) return { rows: [], total };
+    const endIndex = Math.min(filter.offset + filter.limit - 1, candidateRows.length - 1);
+    const endMs = Date.parse(candidateRows[endIndex]!.recorded_at);
+    const nextPageRow = candidateRows[endIndex + 1];
+    const hasLowerTime = nextPageRow !== undefined && Date.parse(nextPageRow.recorded_at) < endMs;
+    const candidateIsComplete = candidateRows.length < candidateFetchLimit;
+    const boundaryTimes = new Set<number>();
+    if (!candidateIsComplete && !hasLowerTime) {
+      boundaryTimes.add(endMs);
+    }
+
+    const rowsById = new Map(candidateRows.map((row) => [row.record_id, row]));
+    for (const boundaryMs of boundaryTimes) {
+      if (boundaryMs === cursorMs) continue;
+      for (const row of await this.queryL0Bucket(conditions, boundaryMs)) {
+        rowsById.set(row.record_id, row);
+      }
+    }
+
+    const rows = [...rowsById.values()].sort((a, b) => {
+      const left = Date.parse(a.recorded_at);
+      const right = Date.parse(b.recorded_at);
+      return right - left || (a.record_id < b.record_id ? 1 : a.record_id > b.record_id ? -1 : 0);
+    });
+    return { rows: rows.slice(filter.offset, filter.offset + filter.limit), total };
+  }
+
   async countL0(filter?: L0CountFilter): Promise<number> {
     try {
       await this._ensureInit();
       if (this.degraded) return 0;
-      const conditions: string[] = [];
-      if (filter?.sessionId) {
-        const sid = escapeFilterString(filter.sessionId);
-        conditions.push(`(session_key = "${sid}" or session_id = "${sid}")`);
-      }
-      conditions.push(...buildIsolationConditions({
-        teamId: filter?.teamId,
-        userId: filter?.userId,
-        agentId: filter?.agentId,
-        taskId: filter?.taskId,
-      }));
-      if (filter?.timeStartMs !== undefined) {
-        conditions.push(`recorded_at_ms >= ${filter.timeStartMs}`);
-      }
-      if (filter?.timeEndMs !== undefined) {
-        conditions.push(`recorded_at_ms <= ${filter.timeEndMs}`);
-      }
+      const conditions = this.buildL0FilterConditions(filter);
       return await this.client.count(this.l0Collection, joinFilter(conditions));
     } catch (err) {
       this.logger?.warn(`${TAG} [L0-count] FAILED: ${err instanceof Error ? err.message : String(err)}`);
@@ -1871,24 +1986,12 @@ export class TcvdbMemoryStore implements IMemoryStore {
     await this._ensureInit();
     if (this.degraded) return { rows: [], total: 0 };
 
+    if (filter.timeBasis === "recorded_at") {
+      return await this.queryL0RecordedAtPage(filter);
+    }
+
     try {
-      const conditions: string[] = [];
-      if (filter.sessionId) {
-        const sid = escapeFilterString(filter.sessionId);
-        conditions.push(`(session_key = "${sid}" or session_id = "${sid}")`);
-      }
-      conditions.push(...buildIsolationConditions({
-        teamId: filter.teamId,
-        userId: filter.userId,
-        agentId: filter.agentId,
-        taskId: filter.taskId,
-      }));
-      if (filter.timeStartMs !== undefined) {
-        conditions.push(`recorded_at_ms >= ${filter.timeStartMs}`);
-      }
-      if (filter.timeEndMs !== undefined) {
-        conditions.push(`recorded_at_ms <= ${filter.timeEndMs}`);
-      }
+      const conditions = this.buildL0FilterConditions(filter);
       const filterExpr = joinFilter(conditions);
 
       // Get total count
@@ -1905,19 +2008,7 @@ export class TcvdbMemoryStore implements IMemoryStore {
       });
       const docs = resp.documents ?? [];
 
-      const rows: L0QueryRow[] = docs.map((d: any) => ({
-        record_id: d.id,
-        session_key: d.session_key ?? "",
-        session_id: d.session_id ?? "",
-        team_id: d.team_id ?? "",
-        task_id: d.task_id ?? "",
-        user_id: d.user_id ?? "",
-        agent_id: d.agent_id ?? "",
-        role: d.role ?? "",
-        message_text: d.message_text ?? "",
-        recorded_at: d.recorded_at_ms ? new Date(d.recorded_at_ms).toISOString() : "",
-        timestamp: d.timestamp ?? d.recorded_at_ms ?? 0,
-      }));
+      const rows = this.l0DocsToRows(docs);
 
       return { rows, total };
     } catch (err) {

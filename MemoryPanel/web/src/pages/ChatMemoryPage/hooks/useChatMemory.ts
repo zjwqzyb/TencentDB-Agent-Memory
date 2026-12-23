@@ -317,11 +317,19 @@ export function useChatMemory(props: { activeTeamId?: string | null } = {}) {
   );
 
   // ── L0 加载更多（下拉/滚动到顶部触发） ──
-  // L0 固定消费第 0 页（最新一批），「加载更多」用最后一条消息的时间戳做游标
-  // （before_ts）请求更早的消息，而不是用数组长度做 offset。
-  // 原因：VDB 对大 offset 的 scan+skip 成本高，用时间戳过滤可将查询从 O(offset+limit)
-  // 降为 O(limit)。数组保持后端的新→旧顺序，渲染层再反转为旧→新，追加项出现在顶部。
+  // L0 固定消费第 0 页（最新一批），「加载更多」用最后一条消息的录入时间和 id
+  // （before_ts + before_id）请求更早的消息，而不是用数组长度做 offset。
+  // 数组保持后端的新→旧顺序，渲染层再反转为旧→新，追加项出现在顶部。
   const [l0MoreLoading, setL0MoreLoading] = useState(false);
+  const l0MoreRequestSeqRef = useRef(0);
+  const l0RequestContextKey = `${selected?.id ?? ''}|${layer}|${timeRange.start}|${timeRange.end}|${refreshNonce}`;
+  const l0RequestContextKeyRef = useRef<string | null>(l0RequestContextKey);
+  l0RequestContextKeyRef.current = l0RequestContextKey;
+  const handleTimeRangeChange = useCallback((next: TimeRange) => {
+    // 手动改窗口时立即作废旧续页，避免其响应在新窗口提交前追加或触发自动扩展。
+    l0RequestContextKeyRef.current = null;
+    setTimeRange(next);
+  }, []);
   const handleL0LoadMore = useCallback(async () => {
     if (!selected?.id || layer !== 'L0' || l0MoreLoading) return;
     const items = selected.layers.L0;
@@ -332,29 +340,39 @@ export function useChatMemory(props: { activeTeamId?: string | null } = {}) {
     // 游标：数组按新→旧排列，最后一条是最旧的已加载消息
     const lastItem = items[items.length - 1];
     const beforeTs = lastItem?.created_at;
+    const beforeId = lastItem?.id;
+    const blockId = selected.id;
+    const requestContextKey = l0RequestContextKey;
+    const requestSeq = ++l0MoreRequestSeqRef.current;
+    const isCurrentRequest = () =>
+      requestSeq === l0MoreRequestSeqRef.current &&
+      requestContextKey === l0RequestContextKeyRef.current;
     setL0MoreLoading(true);
     try {
-      // beforeTs 有值时 offset 传 0（后端按 time_end 过滤）；首屏无 beforeTs 时走 offset=0。
-      // 透传 timeStart 时间下界：加载更早消息不能越出用户设定的筛选范围，与首屏保持一致。
+      // 游标模式下 offset 传 0；时间窗口与首屏保持一致，加载更早消息不能越出筛选范围。
       const timeStart = timeRange.start || undefined;
+      const timeEnd = timeRange.end || undefined;
       const res = await chatMemoryApi.layer(
-        selected.id,
+        blockId,
         'L0',
         pageSize,
         0,
         undefined,
         beforeTs,
         timeStart,
+        timeEnd,
+        beforeId,
       );
+      if (!isCurrentRequest()) return;
       const noMore = res.items.length === 0;
       setBlocks((prev) =>
         prev.map((b) => {
-          if (b.id !== selected.id) return b;
+          if (b.id !== blockId) return b;
           // 防御性去重：并发/刷新导致页重叠时不重复渲染同一条消息
           const existing = new Set(b.layers.L0.map((m) => m.id));
           const more = res.items.filter((m) => !existing.has(m.id));
-          // 注意：游标分页下后端返回的 total 是过滤后的剩余条数（time_end < beforeTs），
-          // 不是全量总数。保留首屏拿到的全量 total，避免"加载更多后总数递减"的假象。
+          // 复合游标续页的 total 仍是原筛选窗口内的总条数。
+          // 沿用首屏已记录的窗口总数，续页只追加消息并更新结束状态。
           return {
             ...b,
             layers: { ...b.layers, L0: [...b.layers.L0, ...more] },
@@ -375,11 +393,24 @@ export function useChatMemory(props: { activeTeamId?: string | null } = {}) {
         return;
       }
     } catch (e: unknown) {
-      tea.notify.error((e instanceof Error ? e.message : String(e)) || t('memory.notify.layerFailed'));
+      if (isCurrentRequest()) {
+        tea.notify.error(
+          (e instanceof Error ? e.message : String(e)) || t('memory.notify.layerFailed'),
+        );
+      }
     } finally {
-      setL0MoreLoading(false);
+      if (requestSeq === l0MoreRequestSeqRef.current) setL0MoreLoading(false);
     }
-  }, [selected, layer, l0MoreLoading, pageSize, timeRange.start, t]);
+  }, [
+    selected,
+    layer,
+    l0MoreLoading,
+    pageSize,
+    timeRange.start,
+    timeRange.end,
+    l0RequestContextKey,
+    t,
+  ]);
 
   const handleLayerItemLoad = useCallback(
     async (itemId: string) => {
@@ -623,7 +654,7 @@ export function useChatMemory(props: { activeTeamId?: string | null } = {}) {
     layerItemLoadingId,
     l0MoreLoading,
     timeRange,
-    setTimeRange,
+    setTimeRange: handleTimeRangeChange,
     rangeTooLarge,
     showImport,
     setShowImport,

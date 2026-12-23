@@ -23,7 +23,6 @@ export {
   paginationSchema,
   conversationItemSchema,
   conversationAddDataSchema,
-  conversationQueryRequestSchema,
   conversationQueryDataSchema,
   conversationDeleteDataSchema,
   atomicDetailSchema,
@@ -55,7 +54,6 @@ export type {
   Pagination,
   ConversationAddRequest,
   ConversationAddData,
-  ConversationQueryRequest,
   ConversationQueryData,
   ConversationDeleteData,
   AtomicUpdateRequest,
@@ -74,6 +72,7 @@ export type {
 import type {
   AtomicDetail as GeneratedAtomicDetail,
   ConversationItem as GeneratedConversationItem,
+  ConversationQueryRequest as GeneratedConversationQueryRequest,
   ScenarioEntry as GeneratedScenarioEntry,
   ScenarioFile as GeneratedScenarioFile,
   ScenarioWriteData as GeneratedScenarioWriteData,
@@ -98,10 +97,34 @@ export interface ConversationItem extends GeneratedConversationItem {
 export type ConversationSearchHit = ConversationItem & { score: number };
 import {
   conversationItemSchema as _conversationItemSchema,
+  conversationQueryRequestSchema as _conversationQueryRequestSchema,
   scenarioReadRequestSchema as _scenarioReadRequestSchema,
   scenarioWriteRequestSchema as _scenarioWriteRequestSchema,
   scenarioRmRequestSchema as _scenarioRmRequestSchema,
 } from "./generated/schemas.js";
+
+const conversationQueryCursorSchema = z.object({
+  time_basis: z.literal("recorded_at").optional(),
+  before_ts: z.iso.datetime().optional(),
+  before_id: z.string().min(1).optional(),
+}).superRefine((value, ctx) => {
+  const hasCursorField = value.before_ts !== undefined || value.before_id !== undefined;
+  if (hasCursorField && value.time_basis !== "recorded_at") {
+    ctx.addIssue({ code: "custom", path: ["time_basis"], message: "before_ts/before_id requires time_basis=recorded_at" });
+  }
+  if ((value.before_ts === undefined) !== (value.before_id === undefined)) {
+    ctx.addIssue({ code: "custom", path: ["before_ts"], message: "before_ts and before_id must be provided together" });
+  }
+});
+
+export interface ConversationQueryRequest extends GeneratedConversationQueryRequest {
+  time_basis?: "recorded_at";
+  before_ts?: string;
+  before_id?: string;
+}
+
+export const conversationQueryRequestSchema =
+  _conversationQueryRequestSchema.and(conversationQueryCursorSchema) as unknown as z.ZodType<ConversationQueryRequest>;
 
 // ============================
 // Override: conversation add default session

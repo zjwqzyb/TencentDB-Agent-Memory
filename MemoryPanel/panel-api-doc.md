@@ -512,9 +512,10 @@ POST /api/v1/skill/list
 | layer | string | 是 | `L0` / `L1` / `L2` / `L3` |
 | limit | number | 否 | 合法值 `(0, 200]`；不传、传 ≤0 或 >200 时回退 50（非 clamp，与 task/search 的 clamp 语义不同） |
 | offset | number | 否 | 默认 0 |
-| before_ts | string | 否 | L0 游标分页（ISO8601，翻页传上页最后一条时间） |
-| time_start | string | 否 | 时间筛选起始（仅 L0/L1） |
-| time_end | string | 否 | 时间筛选结束（仅 L0/L1） |
+| before_ts | string | 否 | L0 游标分页时间（ISO8601，翻页传上页最后一条的 `created_at`）。与 `before_id` 成对且有效时，Panel 归一化为 UTC 后透传给 Core，并保持用户 `time_end` 不变；单独传入时保留旧协议的 `time_end - 1ms` 排他语义 |
+| before_id | string | 否 | L0 复合游标 ID（翻页传上页最后一条 `id`）。与 `before_ts` 成对且有效时 Core 按 `recorded_at DESC, id DESC` 翻页，避免同毫秒漏行或重复 |
+| time_start | string | 否 | 时间筛选起始（仅 L0/L1；L0 使用录入时间 `recorded_at`） |
+| time_end | string | 否 | 时间筛选结束（仅 L0/L1；L0 使用录入时间 `recorded_at`） |
 | path | string | 否 | L2 单条读取时指定文件路径 |
 
 **各层数据源**：L0 → `/v3/conversation/query`；L1 → `/v3/atomic/query`；L2 → `/v3/scenario/ls`（列表）/ `/v3/scenario/read`（带 `path`）；L3 → `/v3/core/read`。
@@ -529,7 +530,7 @@ POST /api/v1/skill/list
 | body | string | 内容 |
 | tags | string[] | 标签 |
 | refs | string[] | 引用（当前恒空） |
-| created_at | string | 时间（ISO） |
+| created_at | string | 时间（ISO）；L0 优先使用录入时间 `recorded_at`，未知时回退兼容字段 |
 
 **读权限**：owner / `visibility=team` / 已被 caller 名下 agent 借入，任一即可；否则 `403 ASSET_NOT_ACCESSIBLE`。
 

@@ -614,7 +614,10 @@ export class MongoMemoryStore implements IMemoryStore {
     const range: Record<string, number> = {};
     if (filter.timeStartMs !== undefined) range.$gte = filter.timeStartMs;
     if (filter.timeEndMs !== undefined) range.$lte = filter.timeEndMs;
-    if (Object.keys(range).length > 0) q.timestamp = range;
+    if (Object.keys(range).length > 0) {
+      if (filter.timeBasis === "recorded_at") q.recorded_at_ms = range;
+      else q.timestamp = range;
+    }
     return q;
   }
 
@@ -679,9 +682,21 @@ export class MongoMemoryStore implements IMemoryStore {
     const coll = await this.coll(COLLECTIONS.L0);
     const q = this.l0CountQuery(filter);
     const total = await coll.countDocuments(q as never);
+    let dataQuery: Record<string, unknown> = q;
+    if (filter.beforeRecordedAtMs !== undefined && filter.beforeRecordId !== undefined) {
+      const cursorQuery = {
+        $or: [
+          { recorded_at_ms: { $lt: filter.beforeRecordedAtMs } },
+          { recorded_at_ms: filter.beforeRecordedAtMs, _id: { $lt: filter.beforeRecordId } },
+        ],
+      };
+      dataQuery = Object.keys(q).length > 0
+        ? { $and: [q, cursorQuery] }
+        : cursorQuery;
+    }
     const docs = await coll
-      .find(q as never)
-      .sort({ recorded_at_ms: -1 })
+      .find(dataQuery as never)
+      .sort(filter.timeBasis === "recorded_at" ? { recorded_at_ms: -1, _id: -1 } : { recorded_at_ms: -1 })
       .skip(filter.offset)
       .limit(filter.limit)
       .toArray();

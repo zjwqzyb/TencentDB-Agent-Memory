@@ -1069,11 +1069,13 @@ export function registerChatMemoryRoutes(api: Hono, deps: PanelDeps): void {
         : 50;
     const offset =
       typeof body?.offset === "number" && body.offset >= 0 ? body.offset : 0;
-    // before_ts: L0 游标分页参数（ISO8601）。第二页起由前端传「最后一条消息的 created_at」，
-    // 后端转换为 time_end（-1ms 排他）传给内核 /v3/conversation/query，offset 归零。
-    // 这样 VDB 只需 filter recorded_at_ms < cursor 即可，不需要 skip 大量记录。
+    // before_ts / before_id: L0 复合游标分页参数（ISO8601 + 上一页最后一条消息 ID）。
+    // 两者同时有效时透传给内核，由 recorded_at DESC, id DESC 保证同毫秒不漏不重。
+    // 单独 before_ts 是旧 Panel 协议，继续转换为 time_end（-1ms 排他）。
     const beforeTs =
       typeof body?.before_ts === "string" ? body.before_ts.trim() : undefined;
+    const beforeId =
+      typeof body?.before_id === "string" ? body.before_id.trim() : undefined;
     // time_start / time_end：详情页时间筛选器（ISO8601），仅作用于按时间存储的 L0 / L1；
     // L2（scenario/ls）与 L3（core/read）是聚合产物，内核无时间维度，忽略该筛选。
     const timeStart = normalizeTimeInput(body?.time_start);
@@ -1173,26 +1175,35 @@ export function registerChatMemoryRoutes(api: Hono, deps: PanelDeps): void {
         const { session_id: _drop, ...noSid } = idFields;
         void _drop;
 
-        // 游标分页：before_ts → time_end（-1ms 排他）。
-        // 内核 /v3/conversation/query 的 time_end 是 recorded_at_ms <= timeEndMs（含等），
-        // 游标语义需要排他（< beforeTs），否则最后一条会被重复返回。
-        // 减 1ms 把含等转为不含等。毫秒精度足够（同一 ms 的重复极少且前端有 id 去重兜底）。
         const l0Query: Record<string, unknown> = { ...noSid };
+        l0Query.time_basis = "recorded_at";
         if (timeStart) l0Query.time_start = timeStart;
-        // 游标上界（before_ts）与筛选上界（time_end）取更早者（交集）：翻页不能越出用户选定的时间范围。
-        let l0TimeEnd = timeEnd;
-        if (beforeTs) {
+        let effectiveTimeEnd = timeEnd;
+
+        const compositeBeforeTs = normalizeTimeInput(beforeTs);
+        const useCompositeCursor =
+          beforeTs !== undefined &&
+          beforeId !== undefined &&
+          beforeId.length > 0 &&
+          compositeBeforeTs !== undefined;
+        if (useCompositeCursor) {
+          l0Query.before_ts = compositeBeforeTs;
+          l0Query.before_id = beforeId;
+          l0Query.offset = 0;
+        } else if (beforeTs) {
+          // 旧协议没有 before_id，只能用 time_end（-1ms 排他）模拟游标。
+          // 游标上界与筛选上界取更早者（交集）：翻页不能越出用户选定的时间范围。
           const d = new Date(beforeTs);
           if (Number.isFinite(d.getTime())) {
             const cursorEnd = new Date(d.getTime() - 1).toISOString();
-            l0TimeEnd =
-              !l0TimeEnd || cursorEnd < l0TimeEnd ? cursorEnd : l0TimeEnd;
+            effectiveTimeEnd =
+              !timeEnd || cursorEnd < timeEnd ? cursorEnd : timeEnd;
             l0Query.offset = 0; // 游标模式下 offset 归零
           }
         } else {
           l0Query.offset = offset;
         }
-        if (l0TimeEnd) l0Query.time_end = l0TimeEnd;
+        if (effectiveTimeEnd) l0Query.time_end = effectiveTimeEnd;
         l0Query.limit = limit;
 
         const env = await deps.kernelHttp.postEnvelope<{
@@ -1204,10 +1215,10 @@ export function registerChatMemoryRoutes(api: Hono, deps: PanelDeps): void {
           messages?: Array<Record<string, unknown>>;
           total?: number;
         } | null) ?? { messages: [] };
-        // 范围过大探测：total > 0 且 offset 仍在总量内，但本页返回为空 —— TCVDB 分页查询在超出
-        // 可支撑窗口时会静默返回空集（见 MemoryCore tcvdb.ts），该组合不可能是"真的没有数据"，
-        // 只能是查询被 VDB 拒绝，提示用户缩短筛选的时间范围。
+        // 兼容旧存储静默返回空集的范围过大探测。Core 的显式 RANGE_TOO_LARGE
+        // 已在上方透传；复合游标的 total 是原筛选窗口，空页可能是正常尾页。
         if (
+          !useCompositeCursor &&
           isRangeTooLarge(data.total ?? 0, (data.messages ?? []).length, offset)
         ) {
           return respondControlError(c, 400, "RANGE_TOO_LARGE");
@@ -1227,12 +1238,12 @@ export function registerChatMemoryRoutes(api: Hono, deps: PanelDeps): void {
               tags: m.role ? [String(m.role)] : [],
               refs: [],
               task_id: typeof m.task_id === "string" ? m.task_id : undefined,
-              // L0 时间来源（v3 内核实际返回）：
-              //   - timestamp（ISO 字符串）—— 内核 conversation/query 的标准字段
-              //   - recorded_at_ms / timestamp 数值 ms —— 部分老数据/内部字段
+              // L0 展示录入时间；timestamp 只作为兼容回退，避免把事件时间
+              // 误用作翻页游标。
               created_at:
-                (typeof m.timestamp === "string" && m.timestamp) ||
+                (typeof m.recorded_at === "string" && m.recorded_at) ||
                 msToIso(m.recorded_at_ms) ||
+                (typeof m.timestamp === "string" && m.timestamp) ||
                 msToIso(m.timestamp) ||
                 undefined,
             })),
