@@ -63,6 +63,7 @@ import {
   type TeambitionIssueView,
   type TeambitionLocalDescription,
   type TeambitionManagementMigrationProjectCheck,
+  type TeambitionManagementMigrationPendingWrite,
   type TeambitionOperationReceipt,
   type TeambitionSessionRecord,
   type TeambitionSummaryTimesState,
@@ -208,6 +209,13 @@ interface ReadinessResult {
     externalId: string | null;
     stage: TeambitionIssueStage | null;
   }>;
+}
+
+export interface TeambitionManagementRollbackProjectCheckState {
+  check: TeambitionManagementMigrationProjectCheck;
+  stateDigest: string;
+  claimDigest: string;
+  pendingDigest: string;
 }
 
 type TeambitionOperationRecord = TeambitionOperationReceipt & {
@@ -596,14 +604,22 @@ export class PanelTeambitionCollaborationService {
   }
 
   /**
-   * Local, fail-closed impact for management rollback. Unlike a project
-   * change, this may inspect a page project that is no longer in the current
-   * deployment scope without borrowing any member's Teambition grant.
+   * Local, fail-closed impact for management rollback. The caller's own grant
+   * is used when available to reconcile pending receipts; unavailable or
+   * unauthorized reconciliation remains explicit in the returned evidence.
    */
   async rollbackImpactPreview(
     caller: TeambitionCaller,
     projectIds: string[],
   ): Promise<TeambitionManagementMigrationProjectCheck[]> {
+    const states = await this.rollbackImpactCheckStates(caller, projectIds);
+    return states.map(({ check }) => check);
+  }
+
+  async rollbackImpactCheckStates(
+    caller: TeambitionCaller,
+    projectIds: string[],
+  ): Promise<TeambitionManagementRollbackProjectCheckState[]> {
     try {
       this.store.refresh();
       const records = this.bindingStore.list().filter((record) =>
@@ -613,51 +629,150 @@ export class PanelTeambitionCollaborationService {
       const operations = this.store
         .listOperationsForTeam(caller.instanceId, caller.teamId)
         .filter((operation) => operation.state === 'pending' || operation.state === 'indeterminate');
-      return projectIds.map((projectId) => {
-        const projectRecords = records.filter((record) => record.projectId === projectId);
-        const projectOperations = operations.filter((operation) => {
-          const explicitProjectId = (operation as { projectId?: string }).projectId;
-          if (explicitProjectId !== undefined) return explicitProjectId === projectId;
-          if (!operation.taskId) return true;
-          const binding = this.bindingStore.get(operation.taskId);
-          return binding ? binding.projectId === projectId : true;
-        });
-        return {
-          project_id: projectId,
-          active_claims: projectRecords.flatMap((record) =>
-            this.effectiveClaims(record)
-              .filter((claim) => claim.teamId === caller.teamId && claim.state === 'claimed')
-              .map((claim) => ({
-                task_id: record.taskId,
-                external_id: record.externalId,
-                agent_id: claim.agentId,
-                user_id: claim.userId,
-                state: 'claimed' as const,
-                claimed_at: claim.claimedAt,
-                updated_at: claim.updatedAt,
-              })),
-          ),
-          pending_writes: projectOperations.map((operation) => ({
-            confirmation_id: operation.requestId,
-            request_id: operation.requestId,
-            operation: operation.operation,
-            task_id: operation.taskId ?? null,
-            agent_id: operation.agentId,
-            user_id: operation.userId,
-            state: operation.state as 'pending' | 'indeterminate',
-            updated_at: operation.updatedAt,
-            reconciliation: { state: 'not_attempted' as const },
-          })),
-          old_session_count: projectRecords.reduce(
-            (total, record) =>
-              total + this.store.listSessionsForTask(record.taskId, record.teamId).length,
-            0,
-          ),
-        };
+      const operationsForProject = (projectId: string) => operations.filter((operation) => {
+        const explicitProjectId = (operation as { projectId?: string }).projectId;
+        if (explicitProjectId !== undefined) return explicitProjectId === projectId;
+        if (!operation.taskId) return true;
+        const binding = this.bindingStore.get(operation.taskId);
+        return binding ? binding.projectId === projectId : true;
       });
+      const access = projectIds.some((projectId) => operationsForProject(projectId).length > 0)
+        ? await this.rollbackReconciliationAccess(caller)
+        : null;
+      return Promise.all(projectIds.map(async (projectId) => {
+        const projectRecords = records.filter((record) => record.projectId === projectId);
+        const projectOperations = operationsForProject(projectId);
+        const operationViews: TeambitionChangePendingOperationView[] = [];
+        for (const operation of projectOperations) {
+          operationViews.push(await this.rollbackOperationView(
+            access,
+            operation,
+            projectId,
+          ));
+        }
+        const pendingWrites: TeambitionManagementMigrationPendingWrite[] = [];
+        for (const operation of operationViews) {
+          if (operation.state !== 'pending' && operation.state !== 'indeterminate') continue;
+          pendingWrites.push({
+            confirmation_id: '',
+            request_id: operation.request_id,
+            operation: operation.operation,
+            task_id: operation.task_id,
+            agent_id: operation.agent_id,
+            user_id: operation.user_id,
+            state: operation.state,
+            updated_at: operation.updated_at,
+            reconciliation: { ...operation.reconciliation },
+          });
+        }
+        const activeClaims = projectRecords.flatMap((record) =>
+          this.effectiveClaims(record)
+            .filter((claim) => claim.teamId === caller.teamId && claim.state === 'claimed')
+            .map((claim) => ({
+              task_id: record.taskId,
+              external_id: record.externalId,
+              agent_id: claim.agentId,
+              user_id: claim.userId,
+              state: 'claimed' as const,
+              claimed_at: claim.claimedAt,
+              updated_at: claim.updatedAt,
+            })),
+        );
+        const oldSessionCount = projectRecords.reduce(
+          (total, record) =>
+            total + this.store.listSessionsForTask(record.taskId, record.teamId).length,
+          0,
+        );
+        const claimDigest = sha256(JSON.stringify([
+          caller.instanceId,
+          caller.teamId,
+          projectId,
+          activeClaims,
+        ]));
+        const pendingDigest = sha256(JSON.stringify([
+          caller.instanceId,
+          caller.teamId,
+          projectId,
+          pendingWrites.map((item) => ({
+            request_id: item.request_id,
+            state: item.state,
+            updated_at: item.updated_at,
+            reconciliation: item.reconciliation,
+          })),
+        ]));
+        const stateDigest = sha256(JSON.stringify([
+          caller.instanceId,
+          caller.teamId,
+          projectId,
+          projectRecords.map((record) => ({
+            task_id: record.taskId,
+            links: record.links,
+            sessions: this.store.listSessionsForTask(record.taskId, record.teamId),
+            claims: activeClaims.filter((claim) => claim.task_id === record.taskId),
+            work_item_revision: this.store.getWorkItem(record.taskId)?.revision ?? null,
+          })),
+          pendingWrites,
+        ]));
+        if (!this.config.secret) throw new PanelTeambitionError('TB_OAUTH_DISABLED', 503);
+        const confirmationId = changeConfirmationToken({
+          instanceId: caller.instanceId,
+          teamId: caller.teamId,
+          projectId,
+          stateDigest,
+          claimDigest,
+          pendingDigest,
+          secret: this.config.secret,
+        });
+        for (const write of pendingWrites) {
+          write.confirmation_id = confirmationId;
+        }
+        return {
+          check: {
+            project_id: projectId,
+            active_claims: activeClaims,
+            pending_writes: pendingWrites,
+            old_session_count: oldSessionCount,
+          },
+          stateDigest,
+          claimDigest,
+          pendingDigest,
+        };
+      }));
     } catch {
       throw new PanelTeambitionError('TB_COLLABORATION_STORE_INVALID', 500);
     }
+  }
+
+  private async rollbackReconciliationAccess(
+    caller: TeambitionCaller,
+  ): Promise<TeambitionAuthorizedAccess | null> {
+    try {
+      const access = await this.access(caller);
+      const management = await access.teamManagement();
+      return management.canManage ? access : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private async rollbackOperationView(
+    access: TeambitionAuthorizedAccess | null,
+    operation: TeambitionOperationReceipt,
+    projectId: string,
+  ): Promise<TeambitionChangePendingOperationView> {
+    if (!access) {
+      return this.changeOperationView(operation, {
+        state: 'not_attempted',
+        reason: 'authorization_required',
+      });
+    }
+    if (!access.scope.projectIds.includes(projectId)) {
+      return this.changeOperationView(operation, {
+        state: 'not_attempted',
+        reason: 'project_not_authorized',
+      });
+    }
+    return this.reconcileChangeOperation(access, operation);
   }
 
   private get changeConfirmations(): FileTeambitionChangeConfirmationStore {
