@@ -50,6 +50,8 @@ class TaskOperationsTests(unittest.TestCase):
 
     def api(self, path, body):
         self.calls.append((path, copy.deepcopy(body)))
+        if path == "teambition/status":
+            return {"configured": False, "connected": False}
         if path == "meta/issue/get":
             return copy.deepcopy({**self.item, "task_id": body["task_id"]})
         if path == "meta/issue/list":
@@ -418,12 +420,13 @@ class PanelErrorTests(unittest.TestCase):
                 self.api.api("meta/issue/update", {})
         self.assertTrue(raised.exception.definite_rejection)
 
-    def test_only_teambition_issue_requests_with_images_wait_60_seconds(self):
+    def test_issue_timeouts_cover_reads_complete_and_images(self):
         image = {"name": "a.png", "data_base64": "iVBORw0KGgo="}
         expectations = [
             ("teambition/issue", {"operation": "comment", "images": [image]}, 60),
             ("teambition/issue", {"operation": "comment", "images": []}, 12),
             ("teambition/issue", {"operation": "update", "description": "x"}, 12),
+            ("teambition/issue", {"operation": "complete"}, 45),
             ("meta/issue/update", {"images": [image]}, 12),
             ("knowledge/code-graph/query", {"query": "x"}, 50),
         ]

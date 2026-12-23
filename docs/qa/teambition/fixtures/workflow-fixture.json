@@ -1,0 +1,101 @@
+{
+  "kind": "memhub-tb64-workflow-fixture",
+  "synthetic": true,
+  "panel": {
+    "instance_id": "instance-a",
+    "team_id": "team-a",
+    "organization_id": "org-a",
+    "project_id": "project-fixture"
+  },
+  "workflow": {
+    "status_map": {
+      "status-backlog": "backlog",
+      "status-ready": "todo",
+      "status-dev": "in_progress",
+      "status-joint": "in_progress",
+      "status-review": "in_review",
+      "status-done": "done",
+      "status-cancelled": "cancelled"
+    },
+    "expected_stage_candidates": {
+      "backlog": ["status-backlog"],
+      "todo": ["status-ready"],
+      "in_progress": ["status-dev", "status-joint"],
+      "in_review": ["status-review"],
+      "done": ["status-done"],
+      "cancelled": ["status-cancelled"]
+    },
+    "default_status": {
+      "stage": "in_progress",
+      "status_id": "status-dev"
+    },
+    "explicit_status": {
+      "stage": "in_progress",
+      "status_id": "status-joint"
+    },
+    "invalid_status": "status-invalid"
+  },
+  "permission_matrix": [
+    {
+      "name": "dual-management",
+      "user": "a",
+      "team_role": "admin",
+      "tb_manager": true,
+      "expected": {
+        "status": 200
+      }
+    },
+    {
+      "name": "team-management-only",
+      "user": "b",
+      "team_role": "admin",
+      "tb_manager": false,
+      "expected": {
+        "status": 403,
+        "error_codes": ["TB_PROJECT_MANAGEMENT_UNVERIFIED"]
+      }
+    },
+    {
+      "name": "tb-management-only",
+      "user": "b",
+      "team_role": "member",
+      "tb_manager": true,
+      "expected": {
+        "status": 403,
+        "error_codes": ["TB_MANAGEMENT_FORBIDDEN"]
+      }
+    },
+    {
+      "name": "management-unverifiable",
+      "user": "b",
+      "team_role": "admin",
+      "tb_manager": false,
+      "token_scopes": ["user:read", "project:read", "task:read"],
+      "expected": {
+        "status": 403,
+        "error_codes": ["TB_PROJECT_MANAGEMENT_UNVERIFIED"]
+      }
+    },
+    {
+      "name": "authorization-expired",
+      "user": "b",
+      "team_role": "admin",
+      "tb_manager": true,
+      "token_lifetime_seconds": 1,
+      "token_refresh": false,
+      "advance_seconds": 2,
+      "expected": {
+        "status": 403,
+        "error_codes": ["TB_NOT_CONNECTED"]
+      }
+    }
+  ],
+  "migration_sample": {
+    "file": "synthetic-migration-66.json",
+    "row_count": 66,
+    "real_export_required_env": [
+      "TEAMBITION_MIGRATION_REAL_FILE",
+      "TEAMBITION_MIGRATION_REAL_SCOPES"
+    ]
+  }
+}

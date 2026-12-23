@@ -47,6 +47,11 @@ class TeambitionFakeMixin:
         self.addCleanup(self.temp.cleanup)
         rt.DB = str(pathlib.Path(self.temp.name) / "runtime.sqlite3")
         self.tb_calls = []
+        self.status_calls = []
+        self.tb_status = {"configured": True, "connected": False}
+        self.tb_status_teams = {}
+        self.tb_status_responses = []
+        self.tb_status_error = None
         self.tb_configured = True
         self.tb_revoked = False
         self.tb_repeat_token = False
@@ -94,6 +99,7 @@ class TeambitionFakeMixin:
         self.tb_commit_before_error = False
         self.tb_comment_receipts = set()
         self.tb_memory_imports = []
+        self.tb_memory_session_binds = []
         self.tb_memory_searches = []
         self.tb_memory_layers = []
         self.tb_skill_archives = []
@@ -104,6 +110,18 @@ class TeambitionFakeMixin:
     # Fake Panel: local meta routes plus the shared Teambition contract.
     def api(self, path, body):
         if path.startswith("teambition/"):
+            if path == "teambition/status":
+                self.status_calls.append(dict(body))
+                if self.tb_status_error is not None:
+                    raise self.tb_status_error
+                if self.tb_status_responses:
+                    return dict(self.tb_status_responses.pop(0))
+                return dict(
+                    self.tb_status_teams.get(
+                        body.get("team_id"),
+                        self.tb_status,
+                    )
+                )
             self.tb_calls.append((path, dict(body)))
             if path != "teambition/trace" and not self.tb_configured:
                 raise FakePanelError(503)
@@ -139,6 +157,9 @@ class TeambitionFakeMixin:
         if path == "chat-memory/import":
             self.tb_memory_imports.append(dict(body))
             return {"accepted_count": len(body.get("messages", []))}
+        if path == "chat-memory/session/bind":
+            self.tb_memory_session_binds.append(dict(body))
+            return {"bound": True}
         if path == "chat-memory/search":
             self.tb_memory_searches.append(dict(body))
             return {"items": [], "total": 0}
@@ -926,6 +947,100 @@ class TeambitionSelectionTests(TeambitionFakeMixin, unittest.TestCase):
         self.assertIsNone(rt.binding("planning-child")["task_id"])
         self.assertEqual(rt.binding("tb-test")["task_id"], result["task"]["task_id"])
 
+    def test_source_generation_blocks_old_binding_until_explicit_reselection(self):
+        self.tb_status = {
+            "configured": True,
+            "default_project_id": "proj-a",
+            "association_generation": 1,
+            "configuration_revision": 1,
+        }
+        self.select_stage()
+        old = self.bind()["task"]["task_id"]
+        self.assertEqual(rt.binding("tb-test")["association_generation"], 1)
+
+        transitions = (
+            {
+                "configured": True,
+                "default_project_id": "proj-b",
+                "association_generation": 2,
+                "configuration_revision": 2,
+            },
+            {"configured": False},
+            {
+                "configured": True,
+                "default_project_id": "proj-a",
+                "association_generation": 3,
+                "configuration_revision": 3,
+            },
+            {
+                "configured": True,
+                "default_project_id": "proj-b",
+                "association_generation": 4,
+                "configuration_revision": 4,
+            },
+        )
+        for status in transitions:
+            with self.subTest(status=status):
+                self.tb_status = status
+                self.tb_calls.clear()
+                with self.assertRaisesRegex(ValueError, "TB_"):
+                    rt.run(
+                        {
+                            "action": "task",
+                            "operation": "update",
+                            "session_id": "tb-test",
+                            "request_id": "old-write",
+                            "expected_revision": 0,
+                            "title": "must not write",
+                        }
+                    )
+                with self.assertRaisesRegex(ValueError, "TB_"):
+                    rt.run(
+                        {
+                            "action": "save_v2",
+                            "session_id": "tb-test",
+                            "generation": 1,
+                            "request_id": "old-memory",
+                            "messages": [{"role": "user", "content": "new memory"}],
+                        }
+                    )
+                self.assertEqual(self.tb_routes(), [])
+                self.assertEqual(self.tb_memory_imports, [])
+
+        self.tb_status = {
+            "configured": True,
+            "default_project_id": "proj-a",
+            "association_generation": 5,
+            "configuration_revision": 5,
+        }
+        self.call("reset", expected_generation=1)
+        self.call("confirm_assets", confirmed=True, expected_generation=2)
+        self.call("select_team", team_id="team", expected_generation=2)
+        rebound = self.call(
+            "select_agent_task",
+            agent_id="agent",
+            teambition=dict(SELECTION),
+            expected_generation=2,
+        )
+        self.assertEqual(rebound["session"]["generation"], 2)
+        self.assertEqual(rt.binding("tb-test")["association_generation"], 5)
+        self.assertEqual(rt.binding("tb-test")["task_id"], old)
+        rt.run(
+            {
+                "action": "save_v2",
+                "session_id": "tb-test",
+                "generation": 2,
+                "request_id": "new-memory",
+                "messages": [{"role": "user", "content": "new memory"}],
+            }
+        )
+        self.assertEqual(self.tb_memory_imports[-1]["task_id"], old)
+        self.assertEqual(self.tb_memory_imports[-1]["session_id"], "codex-tb-test-g2")
+        self.assertEqual(self.tb_memory_imports[-1]["binding_session_id"], "tb-test")
+        self.assertEqual(
+            self.tb_memory_imports[-1]["association_generation"], 5
+        )
+
     def test_direct_teambition_id_uses_context_once_without_binding(self):
         task_id = internal_id("proj-a", "tb-1")
         self.tb_links[task_id] = {
@@ -1207,6 +1322,72 @@ class TeambitionSelectionTests(TeambitionFakeMixin, unittest.TestCase):
         self.assertEqual(claim_body["request_id"], "claim-1")
         self.assertEqual(claim_body["expected_revision"], 0)
         self.assertEqual(claim_body["task_id"], bound)
+
+    def test_release_forwards_reason_and_rejects_it_on_other_operations(self):
+        self.select_stage()
+        bound = self.bind()["task"]["task_id"]
+        rt.run(
+            {
+                "action": "task",
+                "operation": "prepare",
+                "session_id": "tb-test",
+                "request_id": "prepare-1",
+                "issue": {
+                    "kind": "enhancement",
+                    "triage": "ready-for-agent",
+                    "stage": "todo",
+                    "acceptance": [{"text": "验收通过", "done": False}],
+                },
+            }
+        )
+        rt.run(
+            {
+                "action": "task",
+                "operation": "claim",
+                "session_id": "tb-test",
+                "request_id": "claim-1",
+                "expected_revision": 0,
+            }
+        )
+        with self.assertRaisesRegex(TaskRequestRejected, "TB_INVALID_REASON"):
+            rt.run(
+                {
+                    "action": "task",
+                    "operation": "claim",
+                    "session_id": "tb-test",
+                    "request_id": "claim-2",
+                    "expected_revision": 1,
+                    "reason": "not allowed here",
+                }
+            )
+        with self.assertRaisesRegex(TaskRequestRejected, "TB_INVALID_REASON"):
+            rt.run(
+                {
+                    "action": "task",
+                    "operation": "release",
+                    "session_id": "tb-test",
+                    "request_id": "release-0",
+                    "expected_revision": 1,
+                    "reason": "   ",
+                }
+            )
+        max_length_reason = "  " + ("交接" * 249) + "原因  "
+        released = rt.run(
+            {
+                "action": "task",
+                "operation": "release",
+                "session_id": "tb-test",
+                "request_id": "release-1",
+                "expected_revision": 1,
+                "reason": max_length_reason,
+            }
+        )
+        self.assertIsNone(released["claim"])
+        release_body = [body for op, body in self.tb_operations if op == "release"][-1]
+        self.assertEqual(release_body["reason"], max_length_reason.strip())
+        self.assertEqual(release_body["task_id"], bound)
+        # Both refused requests were rejected before any Panel call.
+        self.assertEqual([op for op, _ in self.tb_operations].count("release"), 1)
 
     def test_create_subtask_then_add_dependency_with_latest_revision(self):
         self.select_stage()

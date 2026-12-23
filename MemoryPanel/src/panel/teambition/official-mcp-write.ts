@@ -448,6 +448,71 @@ function normalizeWrite(raw: unknown): TeambitionWriteResult {
   };
 }
 
+/**
+ * Statuses Teambition currently lets this task move to, as the official
+ * `tfs-available` tool reports them. Only ids leave this function. A status
+ * definition Teambition marks as deleted is not an option, and a current
+ * status marked deleted says the task's status no longer exists.
+ */
+export async function readTeambitionAvailableStatuses(
+  callTool: (tool: string, args: Record<string, unknown>) => Promise<unknown>,
+  taskId: string,
+): Promise<{
+  currentStatusId: string;
+  /** `true` when Teambition marks the task's current status as deleted. */
+  currentStatusDeleted: boolean;
+  statusIds: string[];
+}> {
+  const payload = unwrapTeambitionToolResult(
+    await callTool('teambition.task.tfs-available', { taskId }),
+  );
+  assertToolSuccess(payload);
+  const current = statusDefinition(payload.currentStatus, 'currentStatus');
+  const result = payload.result;
+  if (!Array.isArray(result)) {
+    throw new PanelTeambitionError('TB_MCP_INVALID_RESPONSE', 502, 'request_failed', {
+      reason: 'tfs_available_result_invalid',
+    });
+  }
+  const statusIds: string[] = [];
+  for (const [index, item] of result.entries()) {
+    const definition = statusDefinition(item, `result.${index}`);
+    if (definition.deleted) continue;
+    if (!statusIds.includes(definition.id)) statusIds.push(definition.id);
+  }
+  return {
+    currentStatusId: current.id,
+    currentStatusDeleted: current.deleted,
+    statusIds,
+  };
+}
+
+function statusDefinition(value: unknown, field: string): { id: string; deleted: boolean } {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new PanelTeambitionError('TB_MCP_INVALID_RESPONSE', 502, 'request_failed', {
+      field,
+      reason: 'tfs_available_status_invalid',
+    });
+  }
+  const definition = value as Record<string, unknown>;
+  const id = definition.id;
+  const isDeleted = definition.isDeleted;
+  // A status without an id cannot be selected or compared, and a flag of
+  // another type cannot be trusted; both make the whole response unusable.
+  if (
+    typeof id !== 'string' ||
+    !id ||
+    id.length > 200 ||
+    (isDeleted !== undefined && typeof isDeleted !== 'boolean')
+  ) {
+    throw new PanelTeambitionError('TB_MCP_INVALID_RESPONSE', 502, 'request_failed', {
+      field,
+      reason: 'tfs_available_status_invalid',
+    });
+  }
+  return { id, deleted: isDeleted === true };
+}
+
 /** Map the official error envelope to Panel codes and reject non-200 codes. */
 function assertToolSuccess(payload: Record<string, unknown>): void {
   const error = payload.error;

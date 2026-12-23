@@ -96,7 +96,7 @@ harness 模拟官方 MCP 的附件链路，全部在进程内完成，PUT 不会
 
 | 路径 | 说明 |
 | --- | --- |
-| `POST /api/v1/teambition/status` | `{ team_id }` → `{ configured, connected }` |
+| `POST /api/v1/teambition/status` | `{ team_id }` → `{ configured, connected, default_project_id? }` |
 | `POST /api/v1/teambition/start` | 发起 OAuth，返回 `authorization_url` |
 | `GET /api/v1/teambition/callback` | 模拟 OAuth 回调，写入个人授权 |
 | `POST /api/v1/teambition/disconnect` | 删除本人授权 |

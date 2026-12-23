@@ -130,6 +130,12 @@ export interface PanelTeambitionConfig {
   bindingStorePath: string;
   /** Claims, acceptances, write receipts and Memhub-side descriptions. */
   collaborationStorePath: string;
+  /** Per-team default writeback statuses. Defaults to the binding store's directory. */
+  statusDefaultsStorePath?: string;
+  /** Shared status mappings for page-managed teams, keyed by instance, organization and project. */
+  statusMappingStorePath?: string;
+  /** Page-managed team project associations and activation audit. */
+  configurationStorePath?: string;
   /**
     * Legacy task-* -> Teambition task mapping produced by the migration
     * tool. Empty keeps historical resolution closed; the file is read once
@@ -420,6 +426,18 @@ function buildTeambitionConfig(): PanelTeambitionConfig {
     collaborationStorePath: env(
       'PANEL_TEAMBITION_COLLABORATION_STORE_PATH',
       join(env('KNOWLEDGE_DATA_DIR', './data'), 'teambition-collaboration.json'),
+    ),
+    statusDefaultsStorePath: env(
+      'PANEL_TEAMBITION_STATUS_DEFAULTS_STORE_PATH',
+      join(env('KNOWLEDGE_DATA_DIR', './data'), 'teambition-status-defaults.json'),
+    ),
+    statusMappingStorePath: env(
+      'PANEL_TEAMBITION_STATUS_MAPPING_STORE_PATH',
+      join(env('KNOWLEDGE_DATA_DIR', './data'), 'teambition-status-mapping.json'),
+    ),
+    configurationStorePath: env(
+      'PANEL_TEAMBITION_CONFIGURATION_STORE_PATH',
+      join(env('KNOWLEDGE_DATA_DIR', './data'), 'teambition-team-configuration.json'),
     ),
     migrationPath: env('PANEL_TEAMBITION_MIGRATION_PATH', ''),
     secret: enabled ? resolveTeambitionSecret(identityStorePath) : '',

@@ -105,13 +105,6 @@ harness.app.post('/harness/control', async (c) => {
   }
   if (body.action === 'requests') return c.json({ requests });
   if (body.action === 'issue_calls') return c.json({ issueCalls });
-  if (body.action === 'close_task') {
-    // Simulates a business user closing the task in Teambition. An explicit
-    // statusMap entry wins over the coarse isDone flag, so the close must
-    // also move the taskflow status to the mapped done status.
-    harness.setTaskStatus(body.taskId, { tfsId: body.tfsId, isDone: true });
-    return c.json({ ok: true });
-  }
   if (body.action === 'sessions') {
     const store = (harness.service.collaboration as any).store;
     return c.json({
@@ -586,7 +579,12 @@ def main():
                 "request_id": "probe-update-blocked-1",
                 "task_id": created_id,
                 "expected_revision": revision(claimed["data"] if claimed["ok"] else {}),
-                "teambition": {"updated": created.get("external", {}).get("updated")},
+                "teambition": {
+                    "updated": pick(
+                        comment["data"] if comment["ok"] else {},
+                        ("external", "updated"),
+                    )
+                },
                 "issue": {"blocked_by": [subtask_id]},
             },
         )
@@ -671,18 +669,26 @@ def main():
             reclaimed.get("error"),
         )
 
-        update = call(
+        before_update = call(
             "manage_project_task",
-            {
-                "operation": "update",
-                "request_id": "probe-update-1",
-                "task_id": created_id,
-                "expected_revision": revision(reclaimed["data"] if reclaimed["ok"] else {}),
-                "teambition": {"updated": created.get("external", {}).get("updated")},
-                "title": "Probe updated task",
-                "issue": {"stage": "in_progress"},
-            },
+            {"operation": "get", "task_id": created_id},
         )
+        step("get_before_update", before_update, updated=("external", "updated"))
+        update_request = {
+            "operation": "update",
+            "request_id": "probe-update-1",
+            "task_id": created_id,
+            "expected_revision": revision(reclaimed["data"] if reclaimed["ok"] else {}),
+            "teambition": {
+                "updated": pick(
+                    before_update["data"] if before_update["ok"] else {},
+                    ("external", "updated"),
+                )
+            },
+            "title": "Probe updated task",
+            "issue": {"stage": "in_progress"},
+        }
+        update = call("manage_project_task", dict(update_request))
         step("update", update, title=("title",), revision=("work_item", "revision"))
         check(
             "update applies title and stage and advances the revision",
@@ -692,13 +698,27 @@ def main():
             update.get("error"),
         )
 
+        after_update = call(
+            "manage_project_task",
+            {"operation": "get", "task_id": created_id},
+        )
+        step("get_after_update", after_update, updated=("external", "updated"))
+        before_complete = write_counts()
         completed = call(
             "manage_project_task",
             {
                 "operation": "complete",
                 "request_id": "probe-complete-1",
                 "task_id": created_id,
-                "expected_revision": revision(update["data"] if update["ok"] else {}),
+                "expected_revision": revision(
+                    after_update["data"] if after_update["ok"] else update["data"] if update["ok"] else {}
+                ),
+                "teambition": {
+                    "updated": pick(
+                        after_update["data"] if after_update["ok"] else {},
+                        ("external", "updated"),
+                    )
+                },
                 "issue": {
                     "acceptance": [{"text": "验收通过", "done": True}],
                     "evidence": "sha256:probe",
@@ -711,15 +731,29 @@ def main():
             writeback=("acceptance", "writeback", "state"),
             stage=("work_item", "stage"),
             revision=("work_item", "revision"),
+            transition=("acceptance", "transition", "state"),
+            remote_done=("external", "is_done"),
+            accomplish_time=("external", "accomplish_time"),
         )
+        after_complete = write_counts()
         check(
-            "complete applies the summary and closes only the local stage",
+            "complete applies the summary and makes one mapped business transition",
             completed["ok"]
             and completed["data"]["acceptance"]["writeback"]["state"] == "applied"
+            and completed["data"]["acceptance"]["transition"]["state"] == "applied"
+            and completed["data"]["acceptance"]["transition"]["status_id"] == "status-done"
             and completed["data"]["work_item"]["stage"] == "done"
             and completed["data"]["work_item"]["revision"] == 5
-            and completed["data"]["external"]["is_done"] is False,
-            completed.get("error"),
+            and completed["data"]["external"]["tfs_id"] == "status-done"
+            and completed["data"]["external"]["is_done"] is True
+            and completed["data"]["external"]["mapped_stage"] == "done"
+            and bool(completed["data"]["external"]["accomplish_time"])
+            and completed["data"]["execution"]["teambition"]["actual_end"]["state"] == "observed"
+            and completed["data"]["execution"]["teambition"]["actual_end"]["value"]
+            == completed["data"]["external"]["accomplish_time"]
+            and after_complete.count("teambition.task.update-status")
+            == before_complete.count("teambition.task.update-status") + 1,
+            {"error": completed.get("error"), "before": before_complete, "after": after_complete},
         )
         subtask_after = call(
             "manage_project_task",
@@ -731,10 +765,10 @@ def main():
             unresolved=("unresolved_blockers",),
         )
         check(
-            "acceptance keeps the Teambition predecessor open, so the blocker stays",
+            "the mapped business close resolves the predecessor without deleting its edge",
             subtask_after["ok"]
-            and subtask_after["data"]["unresolved_blockers"] == [created_id]
-            and "blocker_open" in subtask_after["data"]["readiness"]["reasons"],
+            and subtask_after["data"]["unresolved_blockers"] == []
+            and "blocker_open" not in subtask_after["data"]["readiness"]["reasons"],
             subtask_after.get("error"),
         )
         parent_after_acceptance = call(
@@ -746,63 +780,26 @@ def main():
             parent_after_acceptance,
             stage=("work_item", "stage"),
             remote_done=("external", "is_done"),
+            tfs_id=("external", "tfs_id"),
+            accomplish_time=("external", "accomplish_time"),
+            actual_end=("execution", "teambition", "actual_end", "state"),
         )
         check(
-            "acceptance does not change the Teambition business status",
+            "an independent get confirms business completion and native accomplishTime",
             parent_after_acceptance["ok"]
             and parent_after_acceptance["data"]["work_item"]["stage"] == "done"
-            and parent_after_acceptance["data"]["external"]["is_done"] is False,
+            and parent_after_acceptance["data"]["external"]["is_done"] is True
+            and parent_after_acceptance["data"]["external"]["tfs_id"] == "status-done"
+            and bool(parent_after_acceptance["data"]["external"]["accomplish_time"])
+            and parent_after_acceptance["data"]["execution"]["teambition"]["actual_end"]["state"]
+            == "observed",
             parent_after_acceptance.get("error"),
-        )
-        control(
-            {
-                "action": "close_task",
-                "taskId": created.get("external", {}).get("external_id"),
-                "tfsId": "status-done",
-            }
-        )
-        subtask_after_close = call(
-            "manage_project_task",
-            {"operation": "get", "task_id": subtask_id},
-        )
-        step(
-            "get_subtask_after_business_close",
-            subtask_after_close,
-            unresolved=("unresolved_blockers",),
-        )
-        parent_after_close = call(
-            "manage_project_task",
-            {"operation": "get", "task_id": created_id},
-        )
-        step(
-            "get_parent_after_business_close",
-            parent_after_close,
-            remote_done=("external", "is_done"),
-        )
-        check(
-            "only a Teambition business close clears the subtask blocker",
-            subtask_after_close["ok"]
-            and subtask_after_close["data"]["unresolved_blockers"] == []
-            and parent_after_close["ok"]
-            and parent_after_close["data"]["external"]["is_done"] is True,
-            {
-                "subtask": subtask_after_close.get("error"),
-                "parent": parent_after_close.get("error"),
-            },
         )
 
         before = write_counts()
         retry = call(
             "manage_project_task",
-            {
-                "operation": "update",
-                "request_id": "probe-update-1",
-                "task_id": created_id,
-                "expected_revision": revision(reclaimed["data"] if reclaimed["ok"] else {}),
-                "teambition": {"updated": created.get("external", {}).get("updated")},
-                "title": "Probe updated task",
-                "issue": {"stage": "in_progress"},
-            },
+            dict(update_request),
         )
         after = write_counts()
         step("retry_same_request", retry, title=("title",))
@@ -817,13 +814,8 @@ def main():
         reuse = call(
             "manage_project_task",
             {
-                "operation": "update",
-                "request_id": "probe-update-1",
-                "task_id": created_id,
-                "expected_revision": revision(reclaimed["data"] if reclaimed["ok"] else {}),
-                "teambition": {"updated": created.get("external", {}).get("updated")},
+                **update_request,
                 "title": "Different intent",
-                "issue": {"stage": "in_progress"},
             },
         )
         step("request_id_reuse", reuse)
@@ -842,6 +834,12 @@ def main():
             "request_id": "probe-comment-lost",
             "task_id": created_id,
             "expected_revision": revision(completed["data"] if completed["ok"] else {}),
+            "teambition": {
+                "updated": pick(
+                    completed["data"] if completed["ok"] else {},
+                    ("external", "updated"),
+                )
+            },
             "body": "lost comment",
         }
         lost = call("manage_project_task", dict(lost_request))

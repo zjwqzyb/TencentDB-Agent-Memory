@@ -22,6 +22,7 @@ import { PanelAuthService } from './auth/service.js';
 import { PanelUserIdResolver } from './infra/user-id-resolver.js';
 import { PanelTeambitionService } from './teambition/service.js';
 import type { CreateUserTbQueryService } from './teambition/contracts.js';
+import { FileMemorySessionBindingStore } from './teambition/memory-session-binding-store.js';
 
 export interface PanelDeps {
   config: PanelConfig;
@@ -48,6 +49,8 @@ export interface PanelDeps {
   userIdResolver: PanelUserIdResolver;
   /** 每用户 Teambition OAuth 与只读查询。未配置时所有业务入口关闭。 */
   teambition?: PanelTeambitionService;
+  /** 服务端持久化的 Codex 会话任务来源绑定，用于记忆导入防旧绑定误写。 */
+  memorySessionBindings: FileMemorySessionBindingStore;
 }
 
 export interface PanelBuildOptions {
@@ -103,6 +106,9 @@ export function buildPanelDeps(config: PanelConfig, options?: PanelBuildOptions)
     queryFactory: options?.teambitionQueryFactory,
     attachmentRoot: config.taskAttachmentDir,
   });
+  const memorySessionBindings = new FileMemorySessionBindingStore(
+    `${config.teambition.bindingStorePath.replace(/\.json$/, '')}.memory-session-bindings.json`,
+  );
   return {
     config,
     logger,
@@ -119,6 +125,7 @@ export function buildPanelDeps(config: PanelConfig, options?: PanelBuildOptions)
     auth,
     userIdResolver,
     teambition,
+    memorySessionBindings,
   };
 }
 

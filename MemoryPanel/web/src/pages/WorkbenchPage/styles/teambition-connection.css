@@ -85,6 +85,101 @@
   font-size: 12px;
 }
 
+._memory-workbench-teambition-scope {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  flex-basis: 100%;
+  gap: 12px;
+  margin: 0;
+  padding-top: 12px;
+  border-top: 1px solid var(--tea-color-border-secondary-default);
+}
+
+._memory-workbench-teambition-scope dt {
+  color: var(--tea-color-text-tertiary);
+  font-size: 12px;
+}
+
+._memory-workbench-teambition-scope dd {
+  margin: 4px 0 0;
+  color: var(--tea-color-text-primary);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+._memory-workbench-teambition-scope dd[data-connected='true'] {
+  color: #087443;
+}
+
+._memory-workbench-teambition-scope code,
+.tb-disconnect-project code {
+  font-family: var(--font-mono);
+  overflow-wrap: anywhere;
+}
+
+._memory-workbench-teambition-scope-note {
+  flex-basis: 100%;
+  margin: -4px 0 0;
+  color: var(--tea-color-text-secondary);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.tb-disconnect-dialog {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  color: var(--tea-color-text-primary);
+  text-align: left;
+  white-space: normal;
+}
+
+.tb-disconnect-dialog p {
+  margin: 0;
+  color: var(--tea-color-text-secondary);
+  font-size: 13px;
+  line-height: 20px;
+}
+
+.tb-disconnect-project {
+  overflow-wrap: anywhere;
+}
+
+.tb-disconnect-modal .tea-dialog__inner {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  max-width: 100%;
+  max-height: calc(100vh - 32px);
+}
+
+.tb-disconnect-modal .tea-dialog__header,
+.tb-disconnect-modal .tea-dialog__footer {
+  flex-shrink: 0;
+}
+
+.tb-disconnect-modal .tea-dialog__body {
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.tb-disconnect-modal .tea-dialog__footer,
+.tb-disconnect-modal .tea-dialog__btnwrap {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  max-width: 100%;
+}
+
+.tb-disconnect-modal .tea-dialog__btnwrap .tea-btn {
+  max-width: 100%;
+  height: auto;
+  min-height: 32px;
+  padding-top: 6px;
+  padding-bottom: 6px;
+  white-space: normal;
+}
+
 ._memory-workbench-teambition-browser {
   display: flex;
   flex-direction: column;
@@ -279,6 +374,21 @@
 }
 
 @media (max-width: 640px) {
+  ._memory-workbench-teambition-summary,
+  ._memory-workbench-teambition-actions {
+    width: 100%;
+  }
+
+  ._memory-workbench-teambition-actions {
+    flex-wrap: wrap;
+    margin-left: 0;
+    justify-content: flex-end;
+  }
+
+  ._memory-workbench-teambition-scope {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
   ._memory-workbench-teambition-task-actions {
     width: 100%;
     margin-left: 0;

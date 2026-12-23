@@ -105,6 +105,80 @@
   overflow-wrap: anywhere;
 }
 
+.tb-execution-claim-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
+.tb-execution-claim-line > button {
+  margin-left: auto;
+}
+
+.tb-execution-event-detail,
+.tb-execution-release-reason {
+  display: block;
+  margin-top: 4px;
+  color: var(--tea-color-text-secondary);
+  font-size: 12px;
+  line-height: 18px;
+  overflow-wrap: anywhere;
+}
+
+.tb-execution-release-reason {
+  color: var(--tea-color-text-primary);
+}
+
+.tb-release-dialog {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.tb-release-modal {
+  max-width: calc(100vw - 32px);
+}
+
+.tb-release-modal .tea-dialog__inner {
+  max-width: 100%;
+  min-width: 0;
+}
+
+.tb-release-dialog .tea-alert--warning .tea-alert__decoration,
+.tb-release-dialog .tea-alert--warning .tea-alert__info {
+  color: #a43c0b;
+}
+
+.tb-release-dialog .tea-form .tea-form__controls {
+  padding-right: 0;
+}
+
+.tb-release-context {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  margin: 0;
+}
+
+.tb-release-context dt {
+  color: var(--tea-color-text-secondary);
+  font-size: 12px;
+}
+
+.tb-release-context dd {
+  margin: 4px 0 0;
+  color: var(--tea-color-text-primary);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.tb-release-disabled-reason {
+  margin-right: auto;
+  color: #a43c0b;
+  font-size: 12px;
+}
+
 .tb-writeback--applied {
   color: var(--tea-color-text-success-default);
 }
@@ -380,6 +454,15 @@
 }
 
 @media (max-width: 640px) {
+  .tb-execution-claim-line > button {
+    width: 100%;
+    margin-left: 0;
+  }
+
+  .tb-release-context {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
   .tb-execution-summary {
     grid-template-columns: minmax(0, 1fr);
     gap: 14px;

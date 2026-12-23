@@ -301,6 +301,28 @@ spec:
                                          └──────────────┘
 ```
 
+### Teambition 任务来源升级
+
+Memhub 团队可以由团队所有者或管理员在 Web 的「团队管理 → 任务来源」中验证并接入已有 Teambition 项目。部署方仍负责全局 OAuth 客户端、回调地址、写入开关和持久化目录；`PANEL_TEAMBITION_TEAM_SCOPES` 只用于继续管理尚未迁移的部署配置团队，不再是首次自助接入的前置条件。
+
+推荐的升级顺序如下：
+
+1. 升级 Panel、Web 和 MCP/Hooks 适配器到同一版本。只升级服务端时，旧客户端会因本地 `teambition_project_id` 与 Panel `default_project_id` 不一致收到 `TB_CLIENT_CONFIG_CONFLICT`；继续使用原生任务写入会收到 `TB_NATIVE_WRITE_REJECTED`。
+2. 配置全局 OAuth 和持久化文件目录。`PANEL_TEAMBITION_CONFIGURATION_STORE_PATH` 保存页面管理的团队关联和审计，`PANEL_TEAMBITION_GRANT_STORE_PATH` 保存成员个人授权，均应放在仅服务进程可写的持久卷中。
+3. 从页面发起候选项目验证。候选授权是只读 OAuth，只属于发起配置的团队所有者或管理员，不写入普通成员授权。候选验证成功后先查看影响，确认无本团队有效原生任务领取，再按返回的 `expected_revision` 激活。
+4. 激活后不重启服务。Web 立即只显示该 TB 项目，成员各自授权；MCP/Hooks 每次任务选择、读取、召回、归档和任务命令都会先调用 `POST /api/v1/teambition/status`，再按 `default_project_id` 路由。
+5. 部署配置团队可逐队执行一次性迁移。多项目配置必须由管理员明确选择保留项目，未选择、取消或保存失败都保持部署管理。迁移后页面配置优先；主动解除会保留迁移后的未接入状态，避免重启后被旧环境变量恢复。
+
+故障处理边界：
+
+- 配置文件读取失败不是“未接入”。Panel 会拒绝相关写入，保留 `*.last-good.json`、事务和失败审计供核对，修复存储后再操作。
+- 个人授权失效、TB 暂时不可用或状态接口失败时，MCP/Hooks 不回退原生任务，也不开放原生写入。成员应在页面重新授权。
+- 历史会话和绑定保留为追溯上下文。切换或解除后，用户必须重新选择当前任务或明确暂不绑定，才能继续写入或归档。
+
+页面配置使用本地文件和文件锁。已验证单个 Panel 进程和同一主机上共享持久文件的多个进程。跨主机部署时，先核对各副本挂载的共享存储，再从不同副本提交、读取和并发领取。详见[隔离验收报告](docs/qa/teambition/tb64-acceptance.md)和[多进程验证记录](docs/qa/teambition/tb64-replicas.md)。
+
+回滚分两层：页面管理的团队可在页面执行解除关联或明确回滚迁移；迁移回滚仅恢复部署管理，不恢复已清除的个人授权，旧会话仍需重新选择任务。完整操作和验收清单见 [Teambition 接入迁移说明](docs/qa/teambition/migration.md)。
+
 ---
 
 ## Hermes 插件配置

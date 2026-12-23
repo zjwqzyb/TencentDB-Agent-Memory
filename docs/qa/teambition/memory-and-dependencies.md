@@ -7,6 +7,8 @@
 
 ## 1. 共享契约
 
+> 本文保留 2026-12-18 的测试结果，包含当时由业务人员关闭前置任务的步骤。2026-12-22 起，`complete` 在权限和工作流允许时尝试完成当前 TB 任务。依赖关系保留，是否阻塞仍以 TB 实际状态为准。详见[当前验收契约](local-contract.md#7-并发领取与验收)。
+
 以 [local-contract.md](local-contract.md) 为准：统一入口 `POST /api/v1/teambition/issue`，请求体为 `manage_project_task` 参数扁平化加 `team_id`、`agent_id`、`teambition:{project_id,external_id?,updated?}`。本次没有修改 Panel 的 TB 服务文件。
 
 依赖相关约定：

@@ -21,10 +21,17 @@ import { Hono } from 'hono';
 import { serve } from '@hono/node-server';
 import { createUserTbQueryService } from '../../../MemoryCore/src/task-source/teambition/query-service.js';
 import { InstanceRegistry } from '../../src/panel/config/instance-registry.js';
+import { FileMemorySessionBindingStore } from '../../src/panel/teambition/memory-session-binding-store.js';
+import { FetchSkillKernelAdapter } from '../../src/panel/kernel/adapters/fetch-skill-kernel-adapter.js';
+import type { KernelHttpPort } from '../../src/panel/kernel/ports/kernel-http-port.js';
+import { PanelUserIdResolver } from '../../src/panel/infra/user-id-resolver.js';
 import type { PanelTeambitionConfig, PanelTeambitionTeamScope } from '../../src/panel/config/panel-config.js';
 import { respondEnvelope } from '../../src/panel/http/envelope.js';
+import { registerChatMemoryRoutes } from '../../src/panel/http/routes/chat-memory.js';
+import { registerSkillProxyRoutes } from '../../src/panel/http/routes/skill/proxy.js';
 import { registerTaskRoutes } from '../../src/panel/http/routes/task.js';
 import { registerTaskAttachmentRoutes } from '../../src/panel/http/routes/task-attachments.js';
+import { registerMetaProxyRoutes } from '../../src/panel/http/routes/meta/proxy.js';
 import { registerTeambitionRoutes } from '../../src/panel/http/routes/teambition.js';
 import { validatePanelMetaHeaders } from '../../src/panel/http/middleware/validate-panel-headers.js';
 import type { PanelDeps } from '../../src/panel/panel-deps.js';
@@ -60,6 +67,11 @@ export interface TbTaskFixture {
   note: string | null;
   startDate: string | null;
   dueDate: string | null;
+  /**
+   * Teambition system completion time. The live API returns "" until the
+   * task is accomplished. Panel only reads it; no write may carry it.
+   */
+  accomplishTime?: string | null;
   updated: string;
   executorId: string | null;
   isArchived: boolean;
@@ -74,6 +86,15 @@ export interface TbProjectFixture {
   name: string;
   isArchived: boolean;
   isSuspended: boolean;
+  organizationId?: string;
+  /** Teambition user ids that can see this project. Undefined means everyone. */
+  accessibleTo?: string[];
+}
+
+export interface TbTaskflowStatusFixture {
+  id: string;
+  kind: 'start' | 'normal' | 'end';
+  name: string;
 }
 
 export interface TbAgentFixture {
@@ -82,6 +103,30 @@ export interface TbAgentFixture {
   owner_user_id: string;
   status: string;
   name: string;
+}
+
+export interface NativeIssueFixture {
+  task_id: string;
+  team_id: string;
+  title: string;
+  status: string;
+  updated_at: string;
+  issue: {
+    stage: string;
+    assignee_agent_id: string | null;
+  };
+}
+
+export interface ParticipationFixture {
+  id: string;
+  team_id: string;
+  task_id: string;
+  agent_id: string;
+  user_id: string;
+  source: string;
+  metadata_json: string;
+  created_at: string;
+  updated_at: string;
 }
 
 export interface TbCommentFixture {
@@ -144,6 +189,11 @@ export interface HarnessLog {
   fields?: Record<string, unknown>;
 }
 
+export interface KernelCall {
+  path: string;
+  body: Record<string, unknown>;
+}
+
 export interface HarnessServer {
   baseUrl: string;
   port: number;
@@ -152,7 +202,20 @@ export interface HarnessServer {
 
 export interface HarnessOptions {
   enabled?: boolean;
+  /** Service instance used by this harness. Defaults to instance-a. */
+  instanceId?: string;
+  /** Memhub team used by this harness. Defaults to team-a. */
+  teamId?: string;
   scopes?: PanelTeambitionTeamScope[];
+  /**
+   * Share only the Teambition binding and collaboration stores. Grants,
+   * attachments and other Panel state stay in the harness's own directory.
+   */
+  sharedStoreDirectory?: string;
+  /** Share the page-managed team configuration store across Panel processes. */
+  configurationStorePath?: string;
+  /** Share the personal grant store across Panel processes. */
+  grantStorePath?: string;
   /** Tasks visible to both simulated TB accounts, e.g. one task bound by two members. */
   sharedTasks?: TbTaskFixture[];
   /** Enable the simulated write path. Production defaults to false. */
@@ -165,6 +228,11 @@ export interface HarnessOptions {
   migrationPath?: string;
   /** Replaces the official write adapter around the same simulated MCP. */
   writeFactory?: TeambitionWriteServiceFactory;
+  /**
+   * Simulated TB project-management role data. The verifier is server-side
+   * and keyed by the authenticated TB user id; callers never self-report it.
+   */
+  projectManagers?: Record<string, string[]>;
 }
 
 export function taskFixture(overrides: Partial<TbTaskFixture> = {}): TbTaskFixture {
@@ -175,6 +243,7 @@ export function taskFixture(overrides: Partial<TbTaskFixture> = {}): TbTaskFixtu
     note: null,
     startDate: null,
     dueDate: null,
+    accomplishTime: '',
     updated: DEFAULT_UPDATED,
     executorId: null,
     isArchived: false,
@@ -206,6 +275,9 @@ export function teambitionConfig(
     grantStorePath: join(directory, 'grants.json'),
     bindingStorePath: join(directory, 'bindings.json'),
     collaborationStorePath: join(directory, 'collaboration.json'),
+    statusDefaultsStorePath: join(directory, 'status-defaults.json'),
+    statusMappingStorePath: join(directory, 'status-mapping.json'),
+    configurationStorePath: join(directory, 'team-configuration.json'),
     secret: 'test-only-teambition-secret',
     stateTtlSeconds: 300,
     timeoutMs: 1000,
@@ -243,6 +315,11 @@ export interface PendingAuthorization {
   teamId: string;
 }
 
+export interface PendingCandidateAuthorization extends PendingAuthorization {
+  candidateId: string;
+  version: number;
+}
+
 export interface TeambitionHarness {
   readonly app: Hono;
   readonly service: PanelTeambitionService;
@@ -258,11 +335,17 @@ export interface TeambitionHarness {
   readonly tokenBodies: URLSearchParams[];
   readonly revokedBodies: URLSearchParams[];
   readonly mcpCalls: McpCall[];
+  readonly kernelCalls: KernelCall[];
   readonly logs: HarnessLog[];
   readonly members: Set<string>;
   readonly memberStatus: Map<string, string>;
+  readonly memberRoles: Map<string, string>;
+  teamOwnerUserId: string;
+  teamStatus: string;
   /** Access token -> Teambition user that the simulated MCP reports for it. */
   readonly tokenUsers: Map<string, string>;
+  /** Access token -> organization reported by user.me. Unset uses ORG. */
+  readonly tokenOrganizations: Map<string, string>;
   readonly unauthorizedTokens: Set<string>;
   readonly disabledTbUsers: Set<string>;
   /** Tool names whose next call answers 401 and revokes that token, e.g. during a bind read-back. */
@@ -274,6 +357,8 @@ export interface TeambitionHarness {
   readonly projects: Map<string, TbProjectFixture>;
   readonly agents: Map<string, TbAgentFixture>;
   readonly localTasks: Record<string, unknown>[];
+  readonly localIssues: NativeIssueFixture[];
+  readonly participationLogs: ParticipationFixture[];
   readonly comments: Map<string, TbCommentFixture[]>;
   /** Official task.activity rows, including non-comment activities. */
   readonly activities: Map<string, TbActivityFixture[]>;
@@ -302,11 +387,15 @@ export interface TeambitionHarness {
     commentQuery: boolean;
     dependencyQuery: boolean;
     attachmentUpload: boolean;
+    /** `teambition.task.tfs-available`, which lists statuses the task may enter. */
+    statusQuery: boolean;
     /** `teambition.task.file-query`, which resolves comment file metadata. */
     fileQuery: boolean;
   };
   /** Simulates incomplete project paging for graph-completeness tests. */
   taskQueryMode: 'normal' | 'repeat-token' | 'empty-with-token';
+  /** Controls the simulated project.query result for candidate verification tests. */
+  projectQueryMode: 'normal' | 'empty' | 'multiple' | 'wrong-organization' | 'wrong-id';
   /** Simulates official activity/dependency paging and malformed rows. */
   activityQueryMode: 'normal' | 'repeat-token' | 'empty-with-token';
   dependencyQueryMode: 'normal' | 'repeat-token' | 'empty-with-token' | 'malformed';
@@ -316,7 +405,27 @@ export interface TeambitionHarness {
   dependencyPageSize: number;
   upsertTask(task: TbTaskFixture): void;
   removeTask(taskId: string): void;
-  setTaskStatus(taskId: string, status: { tfsId?: string | null; isDone?: boolean; isArchived?: boolean }): void;
+  setTaskStatus(taskId: string, status: {
+    tfsId?: string | null;
+    isDone?: boolean;
+    isArchived?: boolean;
+    accomplishTime?: string | null;
+  }): void;
+  /**
+   * Statuses `teambition.task.tfs-available` offers the operator for one task.
+   * Plain ids are accepted for status-target tests; rich fixtures are accepted
+   * for completion-transition tests. `null` answers with a shape the Panel
+   * cannot recognise.
+   */
+  setAvailableStatuses(
+    taskId: string,
+    statuses: ReadonlyArray<TbTaskflowStatusFixture | string | Record<string, unknown>> | null,
+  ): void;
+  /** Per-task rich fixtures for the statuses returned by `tfs-available`. */
+  readonly availableTaskStatuses: Map<
+    string,
+    Array<TbTaskflowStatusFixture | Record<string, unknown>>
+  >;
   /** OAuth code -> Teambition user. Change it to simulate another TB account. */
   oauthAccount(code: HarnessUser, tbUserId: string): void;
   advance(milliseconds: number): void;
@@ -331,10 +440,30 @@ export interface TeambitionHarness {
   setRevocationStatus(status: number): void;
   restart(options?: HarnessOptions): void;
   start(user: HarnessUser, teamId?: string): Promise<PendingAuthorization>;
-  callback(pending: PendingAuthorization, overrides?: { cookie?: string; state?: string; returnTo?: string }): Promise<Response>;
-  post(path: string, user: HarnessUser, body?: Record<string, unknown>): Promise<{
+  startCandidate(
+    user: HarnessUser,
+    project: string,
+    options?: { teamId?: string; organizationId?: string },
+  ): Promise<PendingCandidateAuthorization>;
+  callback(pending: PendingAuthorization, overrides?: {
+    cookie?: string;
+    state?: string;
+    returnTo?: string;
+    error?: string;
+  }): Promise<Response>;
+  post(
+    path: string,
+    user: HarnessUser,
+    body?: Record<string, unknown>,
+    instanceId?: string,
+  ): Promise<{
     response: Response;
-    body: { data?: Record<string, unknown>; code?: number; message?: string };
+    body: {
+      data?: Record<string, unknown>;
+      code?: number;
+      message?: string;
+      request_id?: string;
+    };
   }>;
   startServer(options?: { connectionFile?: string; authorize?: HarnessUser[] }): Promise<HarnessServer>;
   closeServer(): Promise<void>;
@@ -343,6 +472,8 @@ export interface TeambitionHarness {
 
 export function createTeambitionHarness(options: HarnessOptions = {}): TeambitionHarness {
   const directory = mkdtempSync(join(tmpdir(), 'panel-teambition-'));
+  const instanceId = options.instanceId ?? INSTANCE;
+  const teamId = options.teamId ?? TEAM;
   const clock = { now: 1_700_000_000_000 };
   const tokenState = {
     expiresIn: 3600,
@@ -362,7 +493,12 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
   const users = new Map<string, string>([['key-a', 'usr-a'], ['key-b', 'usr-b']]);
   const members = new Set(['usr-a', 'usr-b']);
   const memberStatus = new Map<string, string>([['usr-a', 'active'], ['usr-b', 'active']]);
+  const memberRoles = new Map<string, string>([['usr-a', 'admin'], ['usr-b', 'admin']]);
+  const unrecognisedAvailableStatuses = new Set<string>();
+  let teamOwnerUserId = 'usr-a';
+  let teamStatus = 'active';
   const tokenUsers = new Map<string, string>();
+  const tokenOrganizations = new Map<string, string>();
   const unauthorizedTokens = new Set<string>();
   const disabledTbUsers = new Set<string>();
   const revokeBeforeTool = new Set<string>();
@@ -377,10 +513,12 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
   }
   const projects = new Map<string, TbProjectFixture>();
   const agents = new Map<string, TbAgentFixture>([
-    ['agent-a', { agent_id: 'agent-a', team_id: TEAM, owner_user_id: 'usr-a', status: 'active', name: 'Agent A' }],
-    ['agent-b', { agent_id: 'agent-b', team_id: TEAM, owner_user_id: 'usr-b', status: 'active', name: 'Agent B' }],
+    ['agent-a', { agent_id: 'agent-a', team_id: teamId, owner_user_id: 'usr-a', status: 'active', name: 'Agent A' }],
+    ['agent-b', { agent_id: 'agent-b', team_id: teamId, owner_user_id: 'usr-b', status: 'active', name: 'Agent B' }],
   ]);
   const localTasks: Record<string, unknown>[] = [];
+  const localIssues: NativeIssueFixture[] = [];
+  const participationLogs: ParticipationFixture[] = [];
   const metaCalls: MetaCall[] = [];
   const tokenBodies: URLSearchParams[] = [];
   const revokedBodies: URLSearchParams[] = [];
@@ -388,9 +526,21 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
   const comments = new Map<string, TbCommentFixture[]>();
   const activities = new Map<string, TbActivityFixture[]>();
   const dependencies = new Map<string, Set<string>>();
+  const availableTaskStatuses = new Map<
+    string,
+    Array<TbTaskflowStatusFixture | Record<string, unknown>>
+  >();
   const failNext = new Map<string, 'timeout' | 'lost' | 'error'>();
-  const capabilities = { commentQuery: true, dependencyQuery: true, attachmentUpload: true, fileQuery: true };
+  const capabilities = {
+    commentQuery: true,
+    dependencyQuery: true,
+    attachmentUpload: true,
+    statusQuery: true,
+    fileQuery: true,
+  };
   const taskQuery = { mode: 'normal' as 'normal' | 'repeat-token' | 'empty-with-token' };
+  let projectQueryMode: 'normal' | 'empty' | 'multiple' | 'wrong-organization' | 'wrong-id' =
+    'normal';
   const activityQuery = {
     mode: 'normal' as 'normal' | 'repeat-token' | 'empty-with-token',
     filterBroken: false,
@@ -405,6 +555,7 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
   let dependencyRequestCount = 0;
   let writeVersion = 0;
   let nextTaskNumber = 1;
+  let nextNativeIssueNumber = 1;
   let nextCommentNumber = 1;
   let nextActivityNumber = 1;
   let nextUploadNumber = 1;
@@ -429,6 +580,21 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
       if (found) return found;
     }
     return undefined;
+  }
+
+  function statusMapFor(task: TbTaskFixture): Record<string, string> {
+    const scope = config.teamScopes.find(
+      (item) => item.organizationId === ORG && item.projectIds.includes(task.projectId),
+    );
+    return scope?.statusMap ?? {};
+  }
+
+  function defaultTaskStatuses(task: TbTaskFixture): TbTaskflowStatusFixture[] {
+    return Object.entries(statusMapFor(task)).map(([id, stage]) => ({
+      id,
+      kind: stage === 'todo' ? 'start' : stage === 'done' || stage === 'cancelled' ? 'end' : 'normal',
+      name: id,
+    }));
   }
 
   function upsertTask(task: TbTaskFixture): void {
@@ -474,8 +640,13 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
   }
 
   const instanceRegistry = new InstanceRegistry([{
-    instance_id: INSTANCE,
+    instance_id: instanceId,
     name: 'Test',
+    gateway_endpoint: 'https://kernel.example',
+    api_key: 'test-kernel-key',
+  }, {
+    instance_id: 'instance-b',
+    name: 'Test B',
     gateway_endpoint: 'https://kernel.example',
     api_key: 'test-kernel-key',
   }]);
@@ -498,11 +669,23 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
       if (action === 'auth/verify') {
         return ok({ valid: true, user: { user_id: userId, status: 'active' } });
       }
-      if (action === 'team/get') return ok({ team_id: body.team_id, name: 'Team A', status: 'active' });
+      if (action === 'team/get') {
+        return ok({
+          team_id: body.team_id,
+          name: 'Team A',
+          owner_user_id: teamOwnerUserId,
+          status: teamStatus,
+        });
+      }
       if (action === 'team-member/get') {
         const memberId = String(body.user_id);
         if (!members.has(memberId)) return missing('member_not_found');
-        return ok({ team_id: body.team_id, user_id: memberId, status: memberStatus.get(memberId) });
+        return ok({
+          team_id: body.team_id,
+          user_id: memberId,
+          role: memberRoles.get(memberId) ?? 'member',
+          status: memberStatus.get(memberId),
+        });
       }
       if (action === 'agent/get') {
         const agent = agents.get(String(body.agent_id));
@@ -520,8 +703,53 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
       if (action === 'task/list') {
         return ok({ items: localTasks, total: localTasks.length, limit: body.limit ?? 20, offset: body.offset ?? 0 });
       }
+      if (action === 'issue/create') {
+        const issueInput = body.issue && typeof body.issue === 'object'
+          ? body.issue as { stage?: unknown; assignee_agent_id?: unknown }
+          : {};
+        const stage = typeof issueInput.stage === 'string' ? issueInput.stage : 'todo';
+        const assigneeAgentId = issueInput.assignee_agent_id;
+        const nativeIssue: NativeIssueFixture = {
+          task_id: `task-native-created-${nextNativeIssueNumber}`,
+          team_id: String(body.team_id),
+          title: typeof body.title === 'string' ? body.title : '',
+          status: ['done', 'cancelled'].includes(stage) ? 'completed' : 'running',
+          updated_at: new Date(clock.now).toISOString(),
+          issue: {
+            stage,
+            assignee_agent_id: typeof assigneeAgentId === 'string' ? assigneeAgentId : null,
+          },
+        };
+        nextNativeIssueNumber += 1;
+        localIssues.push(nativeIssue);
+        return ok({ task_id: nativeIssue.task_id, team_id: nativeIssue.team_id });
+      }
       if (action === 'task-agent/list') return ok({ items: [] });
-      if (action === 'task/get' || action === 'issue/get' || action === 'issue/list') {
+      if (action === 'issue/list') {
+        const offset = Number(body.offset ?? 0);
+        const limit = Number(body.limit ?? 20);
+        const items = localIssues
+          .filter((issue) => issue.team_id === body.team_id)
+          .slice(offset, offset + limit);
+        return ok({ items, total: localIssues.length, limit, offset });
+      }
+      if (action === 'participation-log/list') {
+        const offset = Number(body.offset ?? 0);
+        const limit = Number(body.limit ?? 20);
+        const filtered = participationLogs.filter((log) => (
+          log.team_id === body.team_id &&
+          (body.task_id === undefined || log.task_id === body.task_id) &&
+          (body.agent_id === undefined || log.agent_id === body.agent_id) &&
+          (body.user_id === undefined || log.user_id === body.user_id)
+        ));
+        return ok({
+          items: filtered.slice(offset, offset + limit),
+          total: filtered.length,
+          limit,
+          offset,
+        });
+      }
+      if (action === 'task/get' || action === 'issue/get') {
         return ok({ items: [], total: 0 });
       }
       throw new Error(`unexpected kernel action: ${action}`);
@@ -612,7 +840,7 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
         let structuredContent: Record<string, unknown>;
         if (tool === 'teambition.user.me') {
           structuredContent = {
-            orgId: ORG,
+            orgId: tokenOrganizations.get(token) ?? ORG,
             userId: tbUserId,
             name: 'Test User',
             email: '',
@@ -625,16 +853,48 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
           };
         } else if (tool === 'teambition.project.query') {
           const project = projects.get(String(args.projectId));
-          structuredContent = {
-            result: [{
-              id: args.projectId,
-              organizationId: ORG,
-              name: project?.name ?? `Project ${args.projectId}`,
-              uniqueIdPrefix: 'P',
-              isArchived: project?.isArchived ?? false,
-              isSuspended: project?.isSuspended ?? false,
-            }],
-          };
+          if (projectQueryMode === 'empty') {
+            structuredContent = { result: [] };
+          } else if (projectQueryMode === 'multiple') {
+            structuredContent = {
+              result: [
+                {
+                  id: args.projectId,
+                  organizationId: project?.organizationId ?? ORG,
+                  name: project?.name ?? `Project ${args.projectId}`,
+                  uniqueIdPrefix: 'P',
+                  isArchived: project?.isArchived ?? false,
+                  isSuspended: project?.isSuspended ?? false,
+                },
+                {
+                  id: args.projectId,
+                  organizationId: project?.organizationId ?? ORG,
+                  name: project?.name ?? `Project ${args.projectId}`,
+                  uniqueIdPrefix: 'P',
+                  isArchived: project?.isArchived ?? false,
+                  isSuspended: project?.isSuspended ?? false,
+                },
+              ],
+            };
+          } else if (
+            project?.accessibleTo &&
+            !project.accessibleTo.includes(tbUserId)
+          ) {
+            structuredContent = { result: [] };
+          } else {
+            structuredContent = {
+              result: [{
+                id: projectQueryMode === 'wrong-id' ? `${args.projectId}-other` : args.projectId,
+                organizationId: projectQueryMode === 'wrong-organization'
+                  ? 'org-other'
+                  : project?.organizationId ?? ORG,
+                name: project?.name ?? `Project ${args.projectId}`,
+                uniqueIdPrefix: 'P',
+                isArchived: project?.isArchived ?? false,
+                isSuspended: project?.isSuspended ?? false,
+              }],
+            };
+          }
         } else if (tool === 'teambition.project.task-query') {
           const pageSize = Number(args.pageSize);
           if (!Number.isInteger(pageSize) || pageSize < 1) {
@@ -674,6 +934,7 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
             note: typeof args.note === 'string' ? args.note : null,
             startDate: null,
             dueDate: null,
+            accomplishTime: '',
             updated: nextVersion(),
             executorId: null,
             isArchived: false,
@@ -726,6 +987,22 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
             task.updated = nextVersion();
             structuredContent = { taskId: task.id, parentTaskId: parent.id };
           }
+        } else if (tool === 'teambition.task.tfs-available') {
+          assertOfficialWriteArgs(tool, args);
+          const task = visible.find((item) => item.id === args.taskId);
+          if (!capabilities.statusQuery) structuredContent = { error: 'unsupported' };
+          else if (!task) structuredContent = { error: 'not_found' };
+          else if (unrecognisedAvailableStatuses.has(task.id)) {
+            structuredContent = { result: { currentStatus: task.tfsId } };
+          }
+          else {
+            const result = availableTaskStatuses.get(task.id) ?? defaultTaskStatuses(task);
+            const current = result.find((status) => status.id === task.tfsId);
+            structuredContent = {
+              currentStatus: current ?? { id: task.tfsId, kind: 'normal', name: task.tfsId ?? '' },
+              result,
+            };
+          }
         } else if (tool === 'teambition.task.update-status') {
           assertOfficialWriteArgs(tool, args);
           const task = findTask(String(args.taskId));
@@ -733,6 +1010,9 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
           else {
             task.tfsId = String(args.taskflowstatusId);
             task.updated = nextVersion();
+            const accomplished = statusMapFor(task)[task.tfsId] === 'done';
+            task.isDone = accomplished;
+            task.accomplishTime = accomplished ? new Date(clock.now).toISOString() : '';
             structuredContent = {
               taskId: task.id,
               updatedFields: ['status'],
@@ -814,6 +1094,11 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
               }),
               message: '',
             });
+            // An acceptance summary advances the task's remote version. The
+            // later status transition must read that value for itself.
+            if (String(args.content ?? '').startsWith('Memhub Agent 验收通过')) {
+              task.updated = nextVersion();
+            }
             structuredContent = {
               id: comment.id,
               creatorId: comment.authorId,
@@ -971,9 +1256,19 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
     throw new Error(`unexpected outbound request: ${url}`);
   };
 
-  /** The Teambition schedule is read-only for Panel; any write attempt fails the test. */
+  /**
+   * The Teambition schedule and system completion time are read-only for
+   * Panel; any write attempt fails the test.
+   */
   function assertNoScheduleWrite(tool: string, args: Record<string, unknown>): void {
-    for (const key of ['startDate', 'dueDate', 'start_date', 'due_date']) {
+    for (const key of [
+      'startDate',
+      'dueDate',
+      'start_date',
+      'due_date',
+      'accomplishTime',
+      'accomplish_time',
+    ]) {
       if (args[key] !== undefined) throw new Error(`${tool} must not write the schedule: ${key}`);
     }
   }
@@ -1058,9 +1353,12 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
     }
     if (
       tool === 'teambition.task.update-status' &&
-      typeof args.taskflowstatusId !== 'string'
+      (typeof args.taskflowstatusId !== 'string' ||
+        Object.keys(args).some(
+          (key) => !['taskId', 'taskflowstatusId', 'tfsName', 'tfsUpdateNote'].includes(key),
+        ))
     ) {
-      throw new Error(`${tool} requires taskflowstatusId`);
+      throw new Error(`${tool} accepts only the official status arguments`);
     }
   }
 
@@ -1199,6 +1497,18 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
     taskUrlTemplate: options.taskUrlTemplate ?? '',
     publicBaseUrl: options.publicBaseUrl ?? '',
     migrationPath: options.migrationPath ?? '',
+    ...(options.configurationStorePath
+      ? { configurationStorePath: options.configurationStorePath }
+      : {}),
+    ...(options.grantStorePath ? { grantStorePath: options.grantStorePath } : {}),
+    ...(options.sharedStoreDirectory
+      ? {
+          bindingStorePath: join(options.sharedStoreDirectory, 'bindings.json'),
+          collaborationStorePath: join(options.sharedStoreDirectory, 'collaboration.json'),
+          statusDefaultsStorePath: join(options.sharedStoreDirectory, 'status-defaults.json'),
+          statusMappingStorePath: join(options.sharedStoreDirectory, 'status-mapping.json'),
+        }
+      : {}),
   };
   let config = teambitionConfig(
     directory,
@@ -1216,9 +1526,51 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
     now: () => clock.now,
     attachmentRoot: join(directory, 'attachments'),
     writeFactory: options.writeFactory,
+    projectManagementVerifier: options.projectManagers === undefined
+      ? undefined
+      : async ({ tbUserId, projectId }) =>
+          options.projectManagers?.[tbUserId]?.includes(projectId) ?? false,
   });
   let server: HarnessServer | undefined;
   let httpServer: ReturnType<typeof serve> | undefined;
+  const memorySessionBindings = new FileMemorySessionBindingStore(
+    join(directory, 'memory-session-bindings.json'),
+  );
+  const kernelCalls: KernelCall[] = [];
+  const kernelApp = new Hono();
+  kernelApp.post('/v3/conversation/add', async (c) => {
+    const body = await c.req.json() as Record<string, unknown>;
+    kernelCalls.push({ path: '/v3/conversation/add', body });
+    const messages = Array.isArray(body.messages) ? body.messages : [];
+    return c.json({
+      code: 0,
+      message: 'ok',
+      request_id: c.req.header('x-request-id') ?? '',
+      data: { accepted_ids: messages.map((_, index) => `memory-${index + 1}`) },
+    });
+  });
+  kernelApp.post('/v3/skill/conversation/add', async (c) => {
+    const body = await c.req.json() as Record<string, unknown>;
+    kernelCalls.push({ path: '/v3/skill/conversation/add', body });
+    return c.json({
+      code: 0,
+      message: 'ok',
+      request_id: c.req.header('x-request-id') ?? '',
+      data: { accepted: true },
+    });
+  });
+  const kernelHttp = {
+    postEnvelope: async (path: string, body: unknown) => {
+      const response = await kernelApp.request(path, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      return response.json();
+    },
+  } as unknown as KernelHttpPort;
+  const skillKernel = new FetchSkillKernelAdapter(kernelHttp, 15_000);
+  const userIdResolver = new PanelUserIdResolver(metaKernel, logger);
   let app = buildApp();
 
   function deps(): PanelDeps {
@@ -1230,6 +1582,10 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
       },
       instanceRegistry,
       metaKernel,
+      memorySessionBindings,
+      kernelHttp,
+      skillKernel,
+      userIdResolver,
       teambition,
       logger,
     } as unknown as PanelDeps;
@@ -1240,20 +1596,7 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
     root.get('/health', (c) => c.json({ status: 'ok' }));
     const api = new Hono();
     const panelDeps = deps();
-    // Harness-only pass-through so the Python adapter's session flow can run
-    // its meta calls against the same simulated kernel.
-    api.post('/meta/:action{.+}', validatePanelMetaHeaders(panelDeps), async (c) => {
-      const meta = c.get('panelMeta');
-      const body = await c.req.json<Record<string, unknown>>().catch(() => ({}) as Record<string, unknown>);
-      const envelope = await metaKernel.invoke(c.req.param('action'), body, {
-        instanceId: meta.instanceId,
-        gatewayEndpoint: meta.gatewayEndpoint,
-        gatewayApiKey: meta.gatewayApiKey,
-        userKey: meta.userKey,
-        reqId: c.get('reqId'),
-      });
-      return respondEnvelope(c, envelope);
-    });
+    registerMetaProxyRoutes(api, panelDeps);
     registerTaskRoutes(api, panelDeps);
     registerTaskAttachmentRoutes(api, panelDeps);
     registerTeambitionRoutes(api, panelDeps);
@@ -1264,6 +1607,8 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
     for (const path of ['/knowledge/agent-fixed', '/chat-memory/agent-fixed', '/skill/list']) {
       api.post(path, validatePanelMetaHeaders(panelDeps), emptyAssetPage);
     }
+    registerSkillProxyRoutes(api, panelDeps);
+    registerChatMemoryRoutes(api, panelDeps);
     root.route(API_PREFIX, api);
     root.onError((err, c) =>
       c.json({ code: 500, message: 'INTERNAL', request_id: c.get('reqId') ?? '', data: null }, 500));
@@ -1273,7 +1618,7 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
   function headers(user: HarnessUser) {
     return {
       'Content-Type': 'application/json',
-      'X-Tdai-Service-Id': INSTANCE,
+      'X-Tdai-Service-Id': instanceId,
       'X-Tdai-User-Key': profiles[user].user_key,
     };
   }
@@ -1292,10 +1637,25 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
     tokenBodies,
     revokedBodies,
     mcpCalls,
+    kernelCalls,
     logs,
     members,
     memberStatus,
+    memberRoles,
+    get teamOwnerUserId() {
+      return teamOwnerUserId;
+    },
+    set teamOwnerUserId(value: string) {
+      teamOwnerUserId = value;
+    },
+    get teamStatus() {
+      return teamStatus;
+    },
+    set teamStatus(value: string) {
+      teamStatus = value;
+    },
     tokenUsers,
+    tokenOrganizations,
     unauthorizedTokens,
     disabledTbUsers,
     revokeBeforeTool,
@@ -1304,9 +1664,12 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
     projects,
     agents,
     localTasks,
+    localIssues,
+    participationLogs,
     comments,
     activities,
     dependencies,
+    availableTaskStatuses,
     failNext,
     uploads,
     putCalls,
@@ -1314,6 +1677,14 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
     capabilities,
     get taskQueryMode() {
       return taskQuery.mode;
+    },
+    get projectQueryMode() {
+      return projectQueryMode;
+    },
+    set projectQueryMode(
+      value: 'normal' | 'empty' | 'multiple' | 'wrong-organization' | 'wrong-id',
+    ) {
+      projectQueryMode = value;
     },
     set taskQueryMode(value: 'normal' | 'repeat-token' | 'empty-with-token') {
       taskQuery.mode = value;
@@ -1361,6 +1732,23 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
       if (status.tfsId !== undefined) task.tfsId = status.tfsId;
       if (status.isDone !== undefined) task.isDone = status.isDone;
       if (status.isArchived !== undefined) task.isArchived = status.isArchived;
+      if (status.accomplishTime !== undefined) task.accomplishTime = status.accomplishTime;
+    },
+    setAvailableStatuses(taskId, statuses) {
+      unrecognisedAvailableStatuses.delete(taskId);
+      if (statuses === null) {
+        unrecognisedAvailableStatuses.add(taskId);
+        availableTaskStatuses.delete(taskId);
+        return;
+      }
+      availableTaskStatuses.set(
+        taskId,
+        statuses.map((status) =>
+          typeof status === 'string'
+            ? { id: status, kind: 'normal' as const, name: status }
+            : status,
+        ),
+      );
     },
     oauthAccount(code, tbUserId) { oauthAccounts.set(code, tbUserId); },
     advance(milliseconds) { clock.now += milliseconds; },
@@ -1396,13 +1784,17 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
         now: () => clock.now,
         attachmentRoot: join(directory, 'attachments'),
         writeFactory: options.writeFactory,
+        projectManagementVerifier: options.projectManagers === undefined
+          ? undefined
+          : async ({ tbUserId, projectId }) =>
+              options.projectManagers?.[tbUserId]?.includes(projectId) ?? false,
       });
       config = nextConfig;
       teambition = nextService;
       if (server) void closeServer();
       app = buildApp();
     },
-    async start(user, teamId = TEAM) {
+    async start(user, teamId = options.teamId ?? TEAM) {
       const response = await app.request(`${API_PREFIX}/teambition/start`, {
         method: 'POST',
         headers: headers(user),
@@ -1422,21 +1814,64 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
         teamId,
       };
     },
+    async startCandidate(user, project, options = {}) {
+      const teamId = options.teamId ?? TEAM;
+      const response = await app.request(`${API_PREFIX}/teambition/admin/candidates`, {
+        method: 'POST',
+        headers: headers(user),
+        body: JSON.stringify({
+          team_id: teamId,
+          project,
+          ...(options.organizationId === undefined ? {} : { organization_id: options.organizationId }),
+        }),
+      });
+      if (response.status !== 200) throw new Error(`candidate start failed with ${response.status}`);
+      const data = (await response.json()).data as {
+        authorization_url?: string;
+        candidate_id?: string;
+        version?: number;
+      };
+      if (!data.authorization_url || !data.candidate_id || data.version === undefined) {
+        throw new Error('candidate start returned an incomplete response');
+      }
+      const setCookie = response.headers.get('set-cookie') ?? '';
+    const candidateCode = `candidate-${user}`;
+    oauthAccounts.set(candidateCode, profiles[user].tb_user_id);
+      return {
+        url: new URL(data.authorization_url),
+        cookie: setCookie.split(';')[0] ?? '',
+        setCookie,
+        state: new URL(data.authorization_url).searchParams.get('state') ?? '',
+      code: candidateCode,
+        teamId,
+        candidateId: data.candidate_id,
+        version: data.version,
+      };
+    },
     async callback(pending, overrides = {}) {
       const query = new URLSearchParams({ code: pending.code, state: overrides.state ?? pending.state });
+      if (overrides.error) query.set('error', overrides.error);
       if (overrides.returnTo) query.set('return_to', overrides.returnTo);
       const cookie = overrides.cookie === '' ? undefined : (overrides.cookie ?? pending.cookie);
       return app.request(`${API_PREFIX}/teambition/callback?${query}`, {
         headers: cookie ? { cookie } : {},
       });
     },
-    async post(path, user, body = {}) {
+    async post(path, user, body = {}, requestInstanceId = instanceId) {
       const response = await app.request(`${API_PREFIX}/teambition/${path}`, {
         method: 'POST',
-        headers: headers(user),
-        body: JSON.stringify({ team_id: TEAM, ...body }),
+        body: JSON.stringify({ team_id: teamId, ...body }),
+        headers: { ...headers(user), 'X-Tdai-Service-Id': requestInstanceId },
       });
-      return { response, body: await response.json() as { data?: Record<string, unknown>; code?: number; message?: string } };
+      return {
+        response,
+        body: await response.json() as {
+          data?: Record<string, unknown>;
+          code?: number;
+          message?: string;
+          request_id?: string;
+        },
+      };
     },
     async startServer(serverOptions = {}) {
       if (server) throw new Error('harness server already running');
@@ -1488,10 +1923,10 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
         name: 'Teambition harness',
         team_name: 'Team A',
         base_url: server!.baseUrl,
-        service_id: INSTANCE,
+        service_id: instanceId,
         user_id: profile.user_id,
         user_key: profile.user_key,
-        team_id: TEAM,
+        team_id: teamId,
         agent_id: profile.agent_id,
       }, null, 2));
     }
@@ -1499,8 +1934,8 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
       version: 1,
       base_url: server!.baseUrl,
       config_dir: configDir,
-      instance_id: INSTANCE,
-      team_id: TEAM,
+      instance_id: instanceId,
+      team_id: teamId,
       organization_id: ORG,
       project_id: PROJECT,
       api_prefix: API_PREFIX,

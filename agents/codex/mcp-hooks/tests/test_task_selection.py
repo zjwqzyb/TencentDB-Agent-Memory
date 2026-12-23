@@ -38,6 +38,8 @@ class TaskSelectionTests(unittest.TestCase):
         self.addCleanup(self.api_patch.stop)
 
     def api(self, path, body):
+        if path == "teambition/status":
+            return {"configured": False, "connected": False}
         if path == "meta/team/get":
             return {"status": "active"}
         if path == "meta/team-member/get":
@@ -69,6 +71,8 @@ class TaskSelectionTests(unittest.TestCase):
             }
         if path in ("knowledge/agent-fixed", "skill/list", "chat-memory/agent-fixed"):
             return {"items": []}
+        if path == "chat-memory/session/bind":
+            return {"bound": True}
         raise AssertionError(path)
 
     def call(self, op, **kwargs):

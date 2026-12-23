@@ -13,6 +13,7 @@ import { registerTaskAttachmentRoutes } from './routes/task-attachments.js';
 import { registerTaskRoutes } from './routes/task.js';
 import { registerTaskSourceRoutes } from './routes/task-source.js';
 import { registerTeambitionRoutes } from './routes/teambition.js';
+import { registerTeambitionChangePreviewRoutes } from './routes/teambition-change-preview.js';
 import { registerAgentOverviewRoutes } from './routes/agent-overview.js';
 import { registerAgentLifecycleRoutes } from './routes/agent-lifecycle.js';
 import { registerKnowledgeRoutes } from './routes/knowledge/index.js';
@@ -46,6 +47,7 @@ export function buildPanelApp(deps: PanelDeps): Hono {
   // Task 外部来源：/api/v1/task/source/* → 内核 /v3/task-source/*（令牌随请求体下发，不留存）
   registerTaskSourceRoutes(api, deps);
   registerTeambitionRoutes(api, deps);
+  registerTeambitionChangePreviewRoutes(api, deps);
   registerAgentOverviewRoutes(api, deps);
   // Agent 生命周期业务路由：/agent/delete-cascade 在 control 层级联清 skill 再 archive
   registerAgentLifecycleRoutes(api, deps);

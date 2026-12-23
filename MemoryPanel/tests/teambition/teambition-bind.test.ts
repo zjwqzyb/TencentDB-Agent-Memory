@@ -471,7 +471,7 @@ describe('Teambition bind and context', () => {
     expect(statusForTeambitionCode('TB_BINDING_IDENTITY_CHANGED')).toBe(403);
   });
 
-  it('fails closed on a corrupt or tampered mapping store, never evicts links, and validates before persisting', () => {
+  it('fails closed on a corrupt or tampered mapping store, never evicts links, and validates before persisting', async () => {
     const h = harness();
     writeFileSync(h.bindingPath, '{not json');
     expect(() => h.restart()).toThrow(/invalid Teambition binding store/);
@@ -491,9 +491,9 @@ describe('Teambition bind and context', () => {
     const clean = harness();
     const store = new FileTeambitionBindingStore(clean.bindingPath);
     const identity = { instanceId: INSTANCE, teamId: TEAM, organizationId: ORG, projectId: PROJECT, externalId: 'task-1' };
-    const first = store.upsert({ ...identity, userId: 'usr-a', agentId: 'agent-a', tbUserId: 'tb-a', updated: 'U1', now: DEFAULT_UPDATED });
-    const second = store.upsert({ ...identity, userId: 'usr-a', agentId: 'agent-a', tbUserId: 'tb-a', updated: 'U2', now: '2026-12-18T00:00:00.000Z' });
-    const third = store.upsert({ ...identity, userId: 'usr-b', agentId: 'agent-b', tbUserId: 'tb-b', updated: 'U2', now: '2026-12-18T00:00:01.000Z' });
+    const first = await store.upsert({ ...identity, userId: 'usr-a', agentId: 'agent-a', tbUserId: 'tb-a', updated: 'U1', now: DEFAULT_UPDATED });
+    const second = await store.upsert({ ...identity, userId: 'usr-a', agentId: 'agent-a', tbUserId: 'tb-a', updated: 'U2', now: '2026-12-18T00:00:00.000Z' });
+    const third = await store.upsert({ ...identity, userId: 'usr-b', agentId: 'agent-b', tbUserId: 'tb-b', updated: 'U2', now: '2026-12-18T00:00:01.000Z' });
     expect(first.taskId).toBe(teambitionTaskId(identity));
     expect(second.links).toHaveLength(1);
     expect(second.links[0]).toMatchObject({ updated: 'U2', boundAt: '2026-12-18T00:00:00.000Z' });
@@ -502,7 +502,7 @@ describe('Teambition bind and context', () => {
     // More than the former 1000-link cap: every link must survive the upsert and a reload.
     let latest = third;
     for (let index = 0; index < 1002; index += 1) {
-      latest = store.upsert({
+      latest = await store.upsert({
         ...identity,
         userId: `usr-${index}`,
         agentId: `agent-${index}`,
@@ -516,7 +516,7 @@ describe('Teambition bind and context', () => {
     expect(new FileTeambitionBindingStore(clean.bindingPath).get(first.taskId)!.links).toHaveLength(1004);
 
     const before = readFileSync(clean.bindingPath, 'utf8');
-    expect(() => store.upsert({ ...identity, userId: 'usr-x', agentId: 'agent-x', tbUserId: 'tb-x', updated: 'has whitespace', now: DEFAULT_UPDATED })).toThrow();
+    await expect(store.upsert({ ...identity, userId: 'usr-x', agentId: 'agent-x', tbUserId: 'tb-x', updated: 'has whitespace', now: DEFAULT_UPDATED })).rejects.toThrow();
     expect(readFileSync(clean.bindingPath, 'utf8')).toBe(before);
   });
 

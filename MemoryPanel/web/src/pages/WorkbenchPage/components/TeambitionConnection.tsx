@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Alert, Button } from 'tea-component';
+import { Alert, Button, Modal } from 'tea-component';
 import { ExternalLink, Link2, RefreshCw, Unlink } from 'lucide-react';
 import { teambitionConnectionApi, type TeambitionStatus } from './teambition-connection-api';
 import TeambitionTaskBrowser, { type TeambitionAgentOption } from './TeambitionTaskBrowser';
@@ -128,6 +128,7 @@ export default function TeambitionConnection({
   const [error, setError] = useState('');
   const [callbackResult, setCallbackResult] = useState<TeambitionCallbackResult | null>(null);
   const [remoteRevokeUnconfirmed, setRemoteRevokeUnconfirmed] = useState(false);
+  const [disconnectOpen, setDisconnectOpen] = useState(false);
   const requestSequence = useRef(0);
   const activeRequest = useRef<AbortController | null>(null);
   const callbackConsumed = useRef(false);
@@ -221,6 +222,7 @@ export default function TeambitionConnection({
             : {}),
         }));
         setRemoteRevokeUnconfirmed(result.remote_revoked === false);
+        setDisconnectOpen(false);
       }
     } catch (requestError) {
       if (sequence === requestSequence.current && !controller.signal.aborted) {
@@ -232,9 +234,20 @@ export default function TeambitionConnection({
   }
 
   const defaultProjectId = status?.default_project_id?.trim() || '';
+  const legacyNativeTaskSource =
+    status?.configured === true && status.default_project_id === undefined;
+  const invalidTaskSource =
+    status !== null &&
+    ((status.default_project_id !== undefined && !defaultProjectId) ||
+      (!status.configured && status.default_project_id !== undefined));
   const writeReauthorizationRequired =
     status?.connected === true && status.write_reauthorization_required === true;
-  if (!status?.configured && !defaultProjectId && status !== null && !error && !callbackResult) {
+  if (
+    status?.configured === false &&
+    status.default_project_id === undefined &&
+    !error &&
+    !callbackResult
+  ) {
     return null;
   }
 
@@ -246,18 +259,20 @@ export default function TeambitionConnection({
           <h2>Teambition</h2>
           <p>{w('个人连接', 'Personal connection')}</p>
         </div>
-        <span
-          role="status"
-          className={`_memory-workbench-teambition-status${
-            status?.connected ? ' is-connected' : ''
-          }`}
-        >
-          {status === null
-            ? w('状态未知', 'Status unknown')
-            : status.connected
-              ? w('已连接', 'Connected')
-              : w('未连接', 'Not connected')}
-        </span>
+        {(!status?.configured || !defaultProjectId) && (
+          <span
+            role="status"
+            className={`_memory-workbench-teambition-status${
+              status?.connected ? ' is-connected' : ''
+            }`}
+          >
+            {status === null
+              ? w('状态未知', 'Status unknown')
+              : status.connected
+                ? w('本人已授权', 'Personally authorized')
+                : w('本人未授权', 'Not personally authorized')}
+          </span>
+        )}
       </div>
       <div className="_memory-workbench-teambition-actions">
         <Button
@@ -266,7 +281,7 @@ export default function TeambitionConnection({
           disabled={pending !== null}
           onClick={() => {
             setCallbackResult(null);
-            void loadStatus(true);
+            void loadStatus(false);
           }}
           title={w('刷新状态', 'Refresh status')}
           aria-label={w('刷新 Teambition 连接状态', 'Refresh Teambition connection status')}
@@ -288,10 +303,14 @@ export default function TeambitionConnection({
             <Button
               type="error"
               disabled={pending !== null}
-              loading={pending === 'disconnect'}
-              onClick={() => void disconnect()}
+              onClick={() => {
+                setError('');
+                setCallbackResult(null);
+                setRemoteRevokeUnconfirmed(false);
+                setDisconnectOpen(true);
+              }}
             >
-              <Unlink size={16} /> {w('解除连接', 'Disconnect')}
+              <Unlink size={16} /> {w('断开本人授权', 'Disconnect my authorization')}
             </Button>
           </>
         ) : status !== null ? (
@@ -309,6 +328,32 @@ export default function TeambitionConnection({
         <p className="_memory-workbench-teambition-loading" role="status">
           {w('正在确认团队任务入口…', 'Checking the team task source…')}
         </p>
+      )}
+      {status?.configured && defaultProjectId && (
+        <>
+          <dl className="_memory-workbench-teambition-scope">
+            <div>
+              <dt>{w('团队接入状态', 'Team connection')}</dt>
+              <dd>{w('已接入 Teambition', 'Connected to Teambition')}</dd>
+            </div>
+            <div>
+              <dt>{w('团队项目', 'Team project')}</dt>
+              <dd><code>{defaultProjectId}</code></dd>
+            </div>
+            <div>
+              <dt>{w('本人授权状态', 'My authorization')}</dt>
+              <dd data-connected={status.connected}>
+                {status.connected ? w('已授权', 'Authorized') : w('未授权', 'Not authorized')}
+              </dd>
+            </div>
+          </dl>
+          <p className="_memory-workbench-teambition-scope-note">
+            {w(
+              '连接或断开只影响你在当前团队的授权，团队项目和原生任务入口保持不变。',
+              'Connecting or disconnecting changes only your authorization in this team. The team project and native task entry remain unchanged.',
+            )}
+          </p>
+        </>
       )}
       {(error || callbackResult || remoteRevokeUnconfirmed || writeReauthorizationRequired) && (
         <div className="_memory-workbench-teambition-error">
@@ -347,13 +392,96 @@ export default function TeambitionConnection({
           )}
         </div>
       )}
-      {status?.connected && pending !== 'disconnect' && showTaskBrowser && (
-        <TeambitionTaskBrowser
-          teamId={teamId}
-          agents={agents}
-          defaultProjectId={defaultProjectId || undefined}
-        />
+      {legacyNativeTaskSource && !error && (
+        <div className="_memory-workbench-teambition-error">
+          <Alert type="info">
+            {w(
+              '当前旧部署仍使用原生任务。你也可以连接 Teambition，并显式选择有权访问的项目。',
+              'This legacy deployment still uses native tasks. You can also connect to Teambition and explicitly select a project you can access.',
+            )}
+          </Alert>
+        </div>
       )}
+      {invalidTaskSource && !error && (
+        <div className="_memory-workbench-teambition-error">
+          <Alert type="error">
+            {w(
+              '团队任务来源配置无效。本页面已暂停原生任务和 TB 任务操作，请联系管理员修复配置后刷新。',
+              'The team task source is invalid. Native and Teambition task actions are paused on this page. Ask an administrator to fix the configuration, then refresh.',
+            )}
+          </Alert>
+        </div>
+      )}
+      {status?.configured &&
+        status.connected &&
+        (defaultProjectId || legacyNativeTaskSource) &&
+        pending !== 'disconnect' &&
+        showTaskBrowser && (
+          <TeambitionTaskBrowser
+            teamId={teamId}
+            agents={agents}
+            defaultProjectId={defaultProjectId || undefined}
+          />
+        )}
+      <Modal
+        visible={disconnectOpen}
+        caption={w('断开本人授权', 'Disconnect my authorization')}
+        className="tb-disconnect-modal"
+        style={{
+          position: 'fixed',
+          left: '50%',
+          top: '50%',
+          transform: 'translate(-50%, -50%)',
+          width: 'min(480px, calc(100vw - 32px))',
+          height: 'fit-content',
+          maxHeight: 'calc(100vh - 32px)',
+          overflowY: 'auto',
+        }}
+        size="100%"
+        onClose={() => {
+          if (pending !== 'disconnect') setDisconnectOpen(false);
+        }}
+        disableEscape={pending === 'disconnect'}
+      >
+        <Modal.Body>
+          <div className="tb-disconnect-dialog">
+            <Alert type="warning">
+              {w(
+                '仅断开你在当前团队的 Teambition 授权，团队项目和其他成员授权保持不变。',
+                'This disconnects only your Teambition authorization in the current team. The team project and other members’ authorizations remain unchanged.',
+              )}
+            </Alert>
+            <p>
+              {w(
+                '断开后，你不能读取或写入本团队的 TB 任务，需重新授权。原生任务入口仍隐藏。',
+                'After disconnecting, you cannot read or write Teambition tasks in this team until you authorize again. The native task entry remains hidden.',
+              )}
+            </p>
+            {defaultProjectId && (
+              <p className="tb-disconnect-project">
+                {w('团队项目', 'Team project')} <code>{defaultProjectId}</code>
+              </p>
+            )}
+            {error && <Alert type="error">{error}</Alert>}
+          </div>
+        </Modal.Body>
+        <Modal.Footer>
+          <Button
+            disabled={pending === 'disconnect'}
+            onClick={() => setDisconnectOpen(false)}
+          >
+            {w('取消', 'Cancel')}
+          </Button>
+          <Button
+            type="error"
+            loading={pending === 'disconnect'}
+            onClick={() => void disconnect()}
+          >
+            <Unlink size={15} />
+            {w('确认断开本人授权', 'Confirm personal disconnection')}
+          </Button>
+        </Modal.Footer>
+      </Modal>
     </section>
   );
 }

@@ -31,6 +31,14 @@ export default defineConfig({
         target: TMC_BACKEND_TARGET,
         changeOrigin: true,
       },
+      ...(process.env.VITE_ENABLE_QA_PROXY === '1'
+        ? {
+            '/__qa': {
+              target: TMC_BACKEND_TARGET,
+              changeOrigin: true,
+            },
+          }
+        : {}),
       '/v3': {
         target: SKILL_GATEWAY_TARGET,
         changeOrigin: true,

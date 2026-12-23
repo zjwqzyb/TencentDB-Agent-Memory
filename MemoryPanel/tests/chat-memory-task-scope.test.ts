@@ -1,7 +1,10 @@
 import { Hono } from "hono";
 import { beforeEach, expect, it, vi } from "vitest";
 import { registerChatMemoryRoutes } from "../src/panel/http/routes/chat-memory.js";
-import { PanelTeambitionError } from "../src/panel/teambition/contracts.js";
+import {
+  PanelTeambitionError,
+  type TeambitionTaskSourceSnapshot,
+} from "../src/panel/teambition/contracts.js";
 import type { PanelDeps } from "../src/panel/panel-deps.js";
 
 const teamId = "team-a";
@@ -58,6 +61,37 @@ let tbLinks: Set<string> = new Set();
 let tbTraceEnabled = false;
 let agentOwners: Record<string, string> = {};
 let users: Record<string, string> = {};
+let teambitionStatus: Record<string, unknown> = {
+  configured: false,
+  connected: false,
+};
+let teambitionTaskSource: TeambitionTaskSourceSnapshot = {
+  taskSource: "native",
+  projectId: null,
+  allowedProjectIds: [],
+};
+let teambitionProjectId = "tb-project";
+
+function buildMemorySessionBindings() {
+  const records = new Map<string, Record<string, unknown>>();
+  const key = (input: Record<string, unknown>) =>
+    JSON.stringify([
+      input.instance_id ?? input.instanceId,
+      input.team_id ?? input.teamId,
+      input.user_id ?? input.userId,
+      input.agent_id ?? input.agentId,
+      input.session_id ?? input.sessionId,
+    ]);
+  return {
+    get: (input: Record<string, unknown>) =>
+      records.get(key(input)) ? { ...records.get(key(input))! } : null,
+    save: async (input: Record<string, unknown>) => {
+      const record = { ...input, version: 1 };
+      records.set(key(input), record);
+      return record;
+    },
+  };
+}
 
 beforeEach(() => {
   kernelCalls = [];
@@ -65,6 +99,13 @@ beforeEach(() => {
   taskAgents = { "task-local-1": [agentId], "task-local-2": ["agt-b"] };
   tbLinks = new Set([`${tbTaskId}|${agentId}`]);
   tbTraceEnabled = false;
+  teambitionStatus = { configured: false, connected: false };
+  teambitionTaskSource = {
+    taskSource: "native",
+    projectId: null,
+    allowedProjectIds: [],
+  };
+  teambitionProjectId = "tb-project";
   agentOwners = { "agt-a": "usr-a", "agt-b": "usr-b" };
   users = { "key-a": "usr-a", "key-b": "usr-b" };
 });
@@ -190,23 +231,29 @@ function buildPanel() {
       return {
         task_id: input.taskId,
         team_id: caller.teamId,
+        external: { project_id: teambitionProjectId },
         trace_source: "local",
         teambition_enabled: tbTraceEnabled,
       };
     },
   );
 
+  const status = vi.fn(async () => ({ ...teambitionStatus }));
+  const currentTaskSource = vi.fn(async () => ({ ...teambitionTaskSource }));
+  const memorySessionBindings = buildMemorySessionBindings();
+
   const deps = {
     instanceRegistry: { resolve: (id: string) => ({ instance_id: id }) },
     metaKernel: { invoke },
     kernelHttp: { postEnvelope },
     userIdResolver: { warm: vi.fn() },
-    teambition: { collaboration: { trace } },
+    teambition: { collaboration: { trace }, status, currentTaskSource },
+    memorySessionBindings,
     config: { auth: { sessionSecure: true } },
   } as unknown as PanelDeps;
   const app = new Hono();
   registerChatMemoryRoutes(app, deps);
-  return { app, invoke, postEnvelope, trace };
+  return { app, invoke, postEnvelope, trace, status, currentTaskSource, memorySessionBindings };
 }
 
 function post(
@@ -281,12 +328,31 @@ it("rejects importing into another user's Agent", async () => {
 });
 
 it("authorizes a Teambition task through the local binding trace", async () => {
-  const { app, trace } = buildPanel();
+  const { app, trace, status, currentTaskSource } = buildPanel();
   tbTraceEnabled = false;
+  teambitionTaskSource = {
+    taskSource: "teambition",
+    projectId: teambitionProjectId,
+    allowedProjectIds: [teambitionProjectId],
+    associationGeneration: 1,
+    configurationRevision: 1,
+  };
+  const bound = await post(app, "/chat-memory/session/bind", {
+    team_id: teamId,
+    agent_id: agentId,
+    task_id: tbTaskId,
+    session_id: "binding-s1",
+  });
+  expect(bound.status).toBe(200);
+  expect(await bound.json()).toMatchObject({
+    data: { bound: true, task_source: "teambition", project_id: teambitionProjectId },
+  });
   const response = await post(app, "/chat-memory/import", {
     team_id: teamId,
     agent_id: agentId,
     task_id: tbTaskId,
+    association_generation: 999,
+    binding_session_id: "binding-s1",
     session_id: "s1",
     messages: [{ role: "user", content: "hello" }],
   });
@@ -295,13 +361,280 @@ it("authorizes a Teambition task through the local binding trace", async () => {
     { instanceId: "instance-a", userKey: "key-a", teamId },
     { agentId, taskId: tbTaskId },
   );
+  expect(status).not.toHaveBeenCalled();
+  expect(currentTaskSource).toHaveBeenCalledWith({
+    instanceId: "instance-a",
+    userKey: "key-a",
+    teamId,
+  });
   expect(
     kernelCalls.find((item) => item.path === "/v3/conversation/add")?.body,
   ).toMatchObject({ task_id: tbTaskId });
 });
 
+it("allows a deployment-configured team when no default project is exposed", async () => {
+  const { app } = buildPanel();
+  teambitionTaskSource = {
+    taskSource: "teambition",
+    projectId: null,
+    allowedProjectIds: [teambitionProjectId],
+  };
+  const bound = await post(app, "/chat-memory/session/bind", {
+    team_id: teamId,
+    agent_id: agentId,
+    task_id: tbTaskId,
+    session_id: "binding-s1",
+  });
+  expect(bound.status).toBe(200);
+  expect(await bound.json()).toMatchObject({
+    data: { bound: true, task_source: "teambition", project_id: teambitionProjectId },
+  });
+
+  const response = await post(app, "/chat-memory/import", {
+    team_id: teamId,
+    agent_id: agentId,
+    task_id: tbTaskId,
+    session_id: "s1",
+    messages: [{ role: "user", content: "hello" }],
+  });
+  expect(response.status).toBe(200);
+  expect(
+    kernelCalls.find((item) => item.path === "/v3/conversation/add")?.body,
+  ).toMatchObject({ task_id: tbTaskId });
+});
+
+it("allows a selected allowed project and rejects it after removal", async () => {
+  const { app } = buildPanel();
+  teambitionProjectId = "tb-project-b";
+  teambitionTaskSource = {
+    taskSource: "teambition",
+    projectId: "tb-project-a",
+    allowedProjectIds: ["tb-project-a", "tb-project-b"],
+    associationGeneration: 1,
+    configurationRevision: 1,
+  };
+  const bound = await post(app, "/chat-memory/session/bind", {
+    team_id: teamId,
+    agent_id: agentId,
+    task_id: tbTaskId,
+    session_id: "binding-s1",
+  });
+  expect(bound.status).toBe(200);
+  expect(await bound.json()).toMatchObject({
+    data: { project_id: "tb-project-b" },
+  });
+
+  const response = await post(app, "/chat-memory/import", {
+    team_id: teamId,
+    agent_id: agentId,
+    task_id: tbTaskId,
+    binding_session_id: "binding-s1",
+    session_id: "s1",
+    messages: [{ role: "user", content: "hello" }],
+  });
+  expect(response.status).toBe(200);
+
+  teambitionTaskSource = {
+    ...teambitionTaskSource,
+    allowedProjectIds: ["tb-project-a"],
+  };
+  const drifted = await post(app, "/chat-memory/import", {
+    team_id: teamId,
+    agent_id: agentId,
+    task_id: tbTaskId,
+    binding_session_id: "binding-s1",
+    session_id: "s2",
+    messages: [{ role: "user", content: "hello again" }],
+  });
+  expect(drifted.status).toBe(403);
+  expect((await drifted.json()).message).toBe("TB_CROSS_PROJECT");
+  expect(
+    kernelCalls.filter((item) => item.path === "/v3/conversation/add"),
+  ).toHaveLength(1);
+});
+
+it("keeps legacy Teambition imports working when no generation is exposed", async () => {
+  const { app } = buildPanel();
+  teambitionTaskSource = {
+    taskSource: "teambition",
+    projectId: teambitionProjectId,
+    allowedProjectIds: [teambitionProjectId],
+  };
+  const response = await post(app, "/chat-memory/import", {
+    team_id: teamId,
+    agent_id: agentId,
+    task_id: tbTaskId,
+    session_id: "s1",
+    messages: [{ role: "user", content: "hello" }],
+  });
+  expect(response.status).toBe(200);
+  expect(
+    kernelCalls.find((item) => item.path === "/v3/conversation/add")?.body,
+  ).toMatchObject({ task_id: tbTaskId });
+});
+
+it("rejects an old client without a server binding when a generation is exposed", async () => {
+  const { app } = buildPanel();
+  teambitionTaskSource = {
+    taskSource: "teambition",
+    projectId: teambitionProjectId,
+    allowedProjectIds: [teambitionProjectId],
+    associationGeneration: 1,
+    configurationRevision: 1,
+  };
+  const response = await post(app, "/chat-memory/import", {
+    team_id: teamId,
+    agent_id: agentId,
+    task_id: tbTaskId,
+    association_generation: 1,
+    session_id: "s1",
+    messages: [{ role: "user", content: "hello" }],
+  });
+  expect(response.status).toBe(409);
+  expect((await response.json()).message).toBe("TB_ASSOCIATION_GENERATION_CHANGED");
+  expect(kernelCalls).toHaveLength(0);
+});
+
+it("rejects an old Teambition generation before writing memory", async () => {
+  const { app } = buildPanel();
+  teambitionTaskSource = {
+    taskSource: "teambition",
+    projectId: teambitionProjectId,
+    allowedProjectIds: [teambitionProjectId],
+    associationGeneration: 1,
+    configurationRevision: 1,
+  };
+  const bound = await post(app, "/chat-memory/session/bind", {
+    team_id: teamId,
+    agent_id: agentId,
+    task_id: tbTaskId,
+    session_id: "binding-s1",
+  });
+  expect(bound.status).toBe(200);
+  teambitionTaskSource = {
+    taskSource: "teambition",
+    projectId: teambitionProjectId,
+    allowedProjectIds: [teambitionProjectId],
+    associationGeneration: 3,
+    configurationRevision: 3,
+  };
+  const response = await post(app, "/chat-memory/import", {
+    team_id: teamId,
+    agent_id: agentId,
+    task_id: tbTaskId,
+    association_generation: 3,
+    binding_session_id: "binding-s1",
+    session_id: "s1",
+    messages: [{ role: "user", content: "hello" }],
+  });
+  expect(response.status).toBe(409);
+  expect((await response.json()).message).toBe("TB_ASSOCIATION_GENERATION_CHANGED");
+  expect(kernelCalls).toHaveLength(0);
+});
+
+it("rejects a local task after the team switches to Teambition", async () => {
+  const { app } = buildPanel();
+  teambitionTaskSource = {
+    taskSource: "native",
+    projectId: null,
+    allowedProjectIds: [],
+    associationGeneration: 1,
+    configurationRevision: 1,
+  };
+  const bound = await post(app, "/chat-memory/session/bind", {
+    team_id: teamId,
+    agent_id: agentId,
+    task_id: "task-local-1",
+    session_id: "binding-s1",
+  });
+  expect(bound.status).toBe(200);
+  teambitionTaskSource = {
+    taskSource: "teambition",
+    projectId: teambitionProjectId,
+    allowedProjectIds: [teambitionProjectId],
+    associationGeneration: 1,
+    configurationRevision: 1,
+  };
+  const response = await post(app, "/chat-memory/import", {
+    team_id: teamId,
+    agent_id: agentId,
+    task_id: "task-local-1",
+    association_generation: 1,
+    binding_session_id: "binding-s1",
+    session_id: "s1",
+    messages: [{ role: "user", content: "hello" }],
+  });
+  expect(response.status).toBe(409);
+  expect((await response.json()).message).toBe("TB_TASK_SOURCE_CHANGED");
+  expect(kernelCalls).toHaveLength(0);
+});
+
+it("rejects an old native binding after disconnect exposes a generation", async () => {
+  const { app } = buildPanel();
+  teambitionTaskSource = {
+    taskSource: "native",
+    projectId: null,
+    allowedProjectIds: [],
+    associationGeneration: 1,
+    configurationRevision: 1,
+  };
+  const bound = await post(app, "/chat-memory/session/bind", {
+    team_id: teamId,
+    agent_id: agentId,
+    task_id: "task-local-1",
+    session_id: "binding-s1",
+  });
+  expect(bound.status).toBe(200);
+  teambitionTaskSource = {
+    taskSource: "native",
+    projectId: null,
+    allowedProjectIds: [],
+    associationGeneration: 4,
+    configurationRevision: 4,
+  };
+  const response = await post(app, "/chat-memory/import", {
+    team_id: teamId,
+    agent_id: agentId,
+    task_id: "task-local-1",
+    association_generation: 4,
+    binding_session_id: "binding-s1",
+    session_id: "s1",
+    messages: [{ role: "user", content: "hello" }],
+  });
+  expect(response.status).toBe(409);
+  expect((await response.json()).message).toBe("TB_ASSOCIATION_GENERATION_CHANGED");
+  expect(kernelCalls).toHaveLength(0);
+});
+
+it("rejects a Teambition task from another project", async () => {
+  const { app } = buildPanel();
+  teambitionTaskSource = {
+    taskSource: "teambition",
+    projectId: "tb-project-b",
+    allowedProjectIds: ["tb-project-b"],
+    associationGeneration: 1,
+    configurationRevision: 1,
+  };
+  const response = await post(app, "/chat-memory/import", {
+    team_id: teamId,
+    agent_id: agentId,
+    task_id: tbTaskId,
+    association_generation: 1,
+    session_id: "s1",
+    messages: [{ role: "user", content: "hello" }],
+  });
+  expect(response.status).toBe(403);
+  expect((await response.json()).message).toBe("TB_CROSS_PROJECT");
+  expect(kernelCalls).toHaveLength(0);
+});
+
 it("rejects a Teambition task not linked to the caller's Agent", async () => {
   const { app } = buildPanel();
+  teambitionTaskSource = {
+    taskSource: "teambition",
+    projectId: teambitionProjectId,
+    allowedProjectIds: [teambitionProjectId],
+  };
   tbLinks = new Set();
   const response = await post(app, "/chat-memory/import", {
     team_id: teamId,

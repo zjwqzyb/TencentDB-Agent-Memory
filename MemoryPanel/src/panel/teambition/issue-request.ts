@@ -21,6 +21,7 @@ const MAX_IMAGES = 8;
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 const MAX_TOTAL_IMAGE_BYTES = 20 * 1024 * 1024;
 const MAX_TEXT = 100_000;
+const MAX_RELEASE_REASON = 500;
 const CLOSED_STAGES = new Set(['done', 'cancelled']);
 const LIST_FILTERS = ['query', 'state', 'stage', 'triage', 'label', 'parent_id', 'ready'];
 
@@ -53,6 +54,8 @@ export interface TeambitionIssueRequest {
   updated?: string;
   requestId?: string;
   expectedRevision?: number;
+  /** Required when an owner or administrator ends another agent's claim. */
+  reason?: string;
   title?: string;
   description?: string;
   body?: string;
@@ -60,6 +63,8 @@ export interface TeambitionIssueRequest {
     kind?: 'spec' | 'enhancement' | 'bug';
     triage?: string;
     stage?: TeambitionIssueStage;
+    /** A TB taskflow status named for this one write. Checked against the mapping and the operator's options. */
+    status_id?: string;
     labels?: string[];
     assignee_agent_id?: string | null;
     milestone?: string;
@@ -85,6 +90,9 @@ export function parseTeambitionIssueRequest(raw: unknown): TeambitionIssueReques
   }
   const body = raw as Body;
   const operation = readOperation(body);
+  if (operation !== 'release' && body.reason !== undefined) {
+    throw new PanelTeambitionError('INVALID_REASON', 400);
+  }
   const teambition = readTeambition(body);
   const agentId = requiredId(body, 'agent_id');
   const taskId = optionalId(body, 'task_id');
@@ -150,9 +158,11 @@ export function parseTeambitionIssueRequest(raw: unknown): TeambitionIssueReques
       'images',
       'description_parts',
     ]);
+    if (operation === 'release' && body.reason !== undefined) {
+      request.reason = readReleaseReason(body.reason);
+    }
     return request;
   }
-
   if (operation === 'comment') {
     const text = body.body;
     if (typeof text !== 'string' || !text.trim()) {
@@ -240,6 +250,18 @@ function readExpectedRevision(body: Body): number | undefined {
     throw new PanelTeambitionError('INVALID_EXPECTED_REVISION', 400);
   }
   return raw;
+}
+
+/** A release reason is an audit note. It is kept verbatim apart from surrounding whitespace. */
+function readReleaseReason(value: unknown): string {
+  if (typeof value !== 'string') {
+    throw new PanelTeambitionError('INVALID_REASON', 400);
+  }
+  const reason = value.trim();
+  if (!reason || reason.length > MAX_RELEASE_REASON) {
+    throw new PanelTeambitionError('INVALID_REASON', 400);
+  }
+  return reason;
 }
 
 function parseCreateUpdate(body: Body, request: TeambitionIssueRequest): TeambitionIssueRequest {
@@ -375,13 +397,13 @@ function readIssue(
       'acceptance',
       'blocked_by',
     ],
-    create: ['stage', 'parent_id'],
-    update: ['stage', 'parent_id'],
+    create: ['stage', 'status_id', 'parent_id'],
+    update: ['stage', 'status_id', 'parent_id'],
     comment: [],
     dependency: ['blocked_by'],
     claim: [],
     release: [],
-    complete: ['acceptance', 'evidence'],
+    complete: ['acceptance', 'evidence', 'status_id'],
   };
   for (const key of Object.keys(issue)) {
     if (!allowed[operation].includes(key)) {
@@ -418,6 +440,7 @@ function readIssue(
     }
     result.stage = issue.stage as TeambitionIssueStage;
   }
+  if (issue.status_id !== undefined) result.status_id = requiredId(issue, 'status_id');
   if (issue.labels !== undefined) {
     if (
       !Array.isArray(issue.labels) ||

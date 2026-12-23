@@ -1,0 +1,271 @@
+.tea-dialog.tb-management-migration-modal::before {
+  display: none;
+}
+
+.tb-management-migration-modal .tea-dialog__inner {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  max-width: 100%;
+  max-height: calc(100vh - 32px);
+}
+
+.tb-management-migration-modal .tea-dialog__header,
+.tb-management-migration-modal .tea-dialog__footer {
+  flex-shrink: 0;
+}
+
+.tb-management-migration-modal .tea-dialog__body {
+  min-height: 0;
+  padding-bottom: 16px;
+  overflow-y: auto;
+  scroll-padding-bottom: 16px;
+}
+
+.tb-management-migration-modal .tea-dialog__footer {
+  margin-top: 0;
+  padding-top: 16px;
+  border-top: 1px solid var(--tea-color-border-secondary-default);
+}
+
+.tb-management-migration-modal .tea-dialog__btnwrap {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.tb-management-migration-content {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+  color: var(--tea-color-text-primary);
+  text-align: left;
+  white-space: normal;
+}
+
+.tb-management-migration-section {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.tb-management-migration-section h3 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: 0;
+}
+
+.tb-management-migration-section > p,
+.tb-management-migration-check > p {
+  margin: 0;
+  color: var(--tea-color-text-secondary);
+  font-size: 12px;
+  line-height: 20px;
+}
+
+.tb-management-migration-projects {
+  border-top: 1px solid var(--tea-color-border-secondary-default);
+}
+
+.tb-management-migration-project {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+  padding: 12px 4px;
+  border-bottom: 1px solid var(--tea-color-border-secondary-default);
+  cursor: pointer;
+}
+
+.tb-management-migration-project[data-selected='true'] {
+  background: var(--tea-color-bg-brand-light-default);
+}
+
+.tb-management-migration-project input {
+  flex: 0 0 auto;
+  margin: 4px 0 0;
+}
+
+.tb-management-migration-project-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.tb-management-migration-project-copy code,
+.tb-management-migration-target code,
+.tb-management-migration-check code,
+.tb-management-migration-mapping code {
+  color: var(--tea-color-text-primary);
+  font-family: var(--font-mono);
+  overflow-wrap: anywhere;
+  word-break: normal;
+}
+
+.tb-management-migration-project-copy > span {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.tb-management-migration-project-copy strong,
+.tb-management-migration-check-heading strong {
+  color: var(--tea-color-text-brand-default);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.tb-management-migration-target dl {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px 20px;
+  margin: 0;
+  padding: 12px 0;
+  border-top: 1px solid var(--tea-color-border-secondary-default);
+  border-bottom: 1px solid var(--tea-color-border-secondary-default);
+}
+
+.tb-management-migration-target dt,
+.tb-management-migration-check dt {
+  color: var(--tea-color-text-tertiary);
+  font-size: 12px;
+}
+
+.tb-management-migration-target dd,
+.tb-management-migration-check dd {
+  margin: 4px 0 0;
+  color: var(--tea-color-text-primary);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.tb-management-migration-target-project {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  min-width: 0;
+}
+
+.tb-management-migration-target-project code {
+  max-width: 100%;
+}
+
+.tb-management-migration-checks {
+  border-top: 1px solid var(--tea-color-border-secondary-default);
+}
+
+.tb-management-migration-check {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  padding: 12px 0 16px;
+  border-bottom: 1px solid var(--tea-color-border-secondary-default);
+}
+
+.tb-management-migration-check-heading {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
+.tb-management-migration-check > dl {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  margin: 0;
+}
+
+.tb-management-migration-check dd[data-state='blocked'] {
+  color: #a43c0b;
+  font-weight: 600;
+}
+
+.tb-management-migration-check .tea-alert strong,
+.tb-management-migration-check .tea-alert span {
+  display: block;
+  line-height: 20px;
+}
+
+.tb-management-migration-confirmations {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  color: var(--tea-color-text-secondary);
+  font-size: 12px;
+}
+
+.tb-management-migration-mapping-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
+.tb-management-migration-mapping-title > span {
+  color: var(--tea-color-text-secondary);
+  font-size: 12px;
+}
+
+.tb-management-migration-mapping-title > span[data-state='draft'],
+.tb-management-migration-mapping-title > span[data-state='unpublished'] {
+  color: #a43c0b;
+}
+
+._memory-status-mapping-list-header.tb-management-migration-mapping-row,
+._memory-status-mapping-row.tb-management-migration-mapping-row {
+  grid-template-columns: minmax(0, 1fr) minmax(110px, 0.4fr) minmax(130px, 0.45fr);
+}
+
+.tb-management-migration-mapping-row > strong {
+  color: var(--tea-color-text-brand-default);
+  font-size: 13px;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+.tb-management-migration-reason {
+  padding-top: 4px;
+}
+
+.tb-management-migration-disabled-reason {
+  margin-right: auto;
+  color: #a43c0b;
+  font-size: 12px;
+  line-height: 18px;
+}
+
+@media (max-width: 760px) {
+  .tb-management-migration-target dl,
+  .tb-management-migration-check > dl {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  ._memory-status-mapping-list-header.tb-management-migration-mapping-row,
+  ._memory-status-mapping-row.tb-management-migration-mapping-row {
+    grid-template-columns: minmax(0, 1fr) minmax(72px, 0.5fr) minmax(86px, 0.6fr);
+    gap: 8px;
+    align-items: start;
+  }
+
+  .tb-management-migration-disabled-reason {
+    flex-basis: 100%;
+    width: 100%;
+  }
+
+  .tb-management-migration-modal .tea-dialog__btnwrap > button {
+    flex: 1 1 auto;
+    justify-content: center;
+  }
+
+  .tb-management-migration-modal .tb-management-migration-confirm {
+    flex-basis: 100%;
+  }
+}

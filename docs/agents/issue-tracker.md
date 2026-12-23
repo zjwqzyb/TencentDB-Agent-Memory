@@ -88,3 +88,11 @@ unchecked criteria and unresolved dependencies still prevent completion.
 Data compatibility does not imply old write-API compatibility: once upgraded by an edit or
 comment, a task must be updated through the revision-aware `issue/update` endpoint or CLI.
 The legacy `task/update` endpoint deliberately rejects managed tasks to protect their workflow.
+
+## Teambition-integrated teams
+
+This CLI is the native MemoryPanel issue interface. If the team's effective Panel status returns `configured=true` with a non-empty `default_project_id`, task data lives in Teambition and this CLI must not be used for task writes. `issue/create`, `issue/update`, `issue/comment` and the legacy task write actions return `TB_NATIVE_WRITE_REJECTED`; this protects the team from creating a second copy in Memhub.
+
+Use the MCP/Hooks `manage_project_task` contract for those teams, including `list/get/create/update/comment`, `prepare/claim/release/dependency/complete`, stable `request_id`, and the latest revision. Historical `task-*` IDs are resolved through Panel before use. Reads of old native history remain available where permissions allow, but do not treat them as the current task source.
+
+When a team changes its task source, operators should stop native-write scripts before the change, rerun a read-only status check after the change, and only then exercise Teambition task commands. An old script that continues posting native writes after the source switch is expected to fail closed, with no partial native write.

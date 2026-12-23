@@ -1,6 +1,6 @@
 """Project-scoped native Panel adapter. No model proxy or login changes."""
 
-import concurrent.futures, hashlib, json, os, pathlib, re, sqlite3, time, uuid
+import concurrent.futures, contextvars, hashlib, json, os, pathlib, re, sqlite3, time, uuid
 from project_api import C, api
 
 DB = str(
@@ -13,6 +13,7 @@ TEAMBITION_PREFIX = "task-tb-"
 TEAMBITION_TASK_ID = re.compile(r"task-tb-[0-9a-f]{32}")
 TEAMBITION_SELECT_FIELDS = {"project_id", "external_id", "updated"}
 TEAMBITION_LIST_FIELDS = {"project_id", "page_token", "page_size"}
+TASK_SOURCE_CACHE = contextvars.ContextVar("teambition_task_source", default=None)
 
 
 def ident(v):
@@ -25,16 +26,158 @@ def is_teambition_task(task_id):
     return isinstance(task_id, str) and TEAMBITION_TASK_ID.fullmatch(task_id) is not None
 
 
+def team_task_source(team_id):
+    """Read the team's live Teambition source identity from Panel."""
+    cache = TASK_SOURCE_CACHE.get()
+    if cache is not None and team_id in cache:
+        return dict(cache[team_id])
+    try:
+        status = api("teambition/status", {"team_id": team_id})
+    except Exception:
+        raise RuntimeError(
+            "Teambition task source is unavailable: Panel status could not be "
+            "verified. No task was read or written and nothing fell back to the "
+            "native task source."
+        ) from None
+    if not isinstance(status, dict) or type(status.get("configured")) is not bool:
+        raise RuntimeError(
+            "Teambition task source is invalid: Panel status did not return the "
+            "configured contract. No task was read or written."
+        )
+    configured = status["configured"]
+    raw_project = status.get("default_project_id")
+    project = None
+    if configured:
+        if raw_project is None:
+            # A legacy deployment may keep Teambition as an explicit entry while
+            # native tasks remain the team default.
+            project = None
+        else:
+            try:
+                project = ident(raw_project)
+            except ValueError:
+                raise RuntimeError(
+                    "Teambition task source is invalid: Panel returned no valid "
+                    "default_project_id. No task was read or written."
+                ) from None
+    elif raw_project is not None:
+        raise RuntimeError(
+            "Teambition task source is invalid: an unconfigured team returned "
+            "default_project_id. No task was read or written."
+        )
+    raw_generation = status.get("association_generation")
+    if raw_generation is None:
+        generation = None
+    elif type(raw_generation) is not int or raw_generation < 1:
+        raise RuntimeError(
+            "Teambition task source is invalid: association_generation must be a "
+            "positive integer. No task was read or written."
+        )
+    else:
+        generation = raw_generation
+    raw_revision = status.get("configuration_revision")
+    if raw_revision is None:
+        revision = None
+    elif type(raw_revision) is not int or raw_revision < 1:
+        raise RuntimeError(
+            "Teambition task source is invalid: configuration_revision must be a "
+            "positive integer. No task was read or written."
+        )
+    else:
+        revision = raw_revision
+    local_project = C.get("teambition_project_id") if team_id == C["team_id"] else None
+    if local_project is not None and local_project != project:
+        raise TeambitionRejected(
+            "TB_CLIENT_CONFIG_CONFLICT: this client's teambition_project_id "
+            + str(local_project)
+            + " does not match the team's effective Panel task source "
+            + (project or "native tasks")
+            + ". Refresh or upgrade the client configuration; nothing was read or written."
+        )
+    source = {
+        "configured": configured,
+        "project": project,
+        "association_generation": generation,
+        "configuration_revision": revision,
+    }
+    if cache is not None:
+        cache[team_id] = dict(source)
+    return source
+
+
 def team_teambition_project(team_id):
-    """The configured default project belongs to the configured team only."""
-    if team_id != C["team_id"]:
-        return None
-    return C.get("teambition_project_id")
+    """The team's unique default project, or None for native tasks / explicit TB entry."""
+    return team_task_source(team_id)["project"]
 
 
 def teambition_team(binding):
     """True for a team whose project configuration routes every task command to Teambition."""
     return isinstance(binding, dict) and team_teambition_project(binding.get("team_id")) is not None
+
+
+def binding_source_fields(task=None, team_id=None):
+    """Persist the source identity that authorized a binding.
+
+    Panel task responses carry the fields when the server supports association
+    generations. The status snapshot is the fallback for older deployments.
+    """
+    task = task if isinstance(task, dict) else {}
+    external = task.get("external") if isinstance(task.get("external"), dict) else {}
+    source = team_task_source(team_id)
+    generation = task.get("association_generation", external.get("association_generation"))
+    revision = task.get("configuration_revision", external.get("configuration_revision"))
+    if generation is None:
+        generation = source["association_generation"]
+    if revision is None:
+        revision = source["configuration_revision"]
+    fields = {
+        "task_source": "teambition" if source["project"] is not None else "native",
+        "source_project_id": (
+            external.get("project_id") or source["project"]
+            if external or source["project"] is not None
+            else None
+        ),
+    }
+    if type(generation) is int and generation >= 1:
+        fields["association_generation"] = generation
+    if type(revision) is int and revision >= 1:
+        fields["configuration_revision"] = revision
+    return fields
+
+
+def binding_association_generation(binding):
+    external = (
+        binding.get("external")
+        if isinstance(binding.get("external"), dict)
+        else {}
+    )
+    value = binding.get(
+        "association_generation", external.get("association_generation")
+    )
+    return value if type(value) is int and value >= 1 else None
+
+
+def binding_source_is_current(binding):
+    """True when the persisted binding belongs to the current task source."""
+    source = team_task_source(binding["team_id"])
+    if external_task(binding):
+        if not source["configured"]:
+            return False
+        external = (
+            binding.get("external")
+            if isinstance(binding.get("external"), dict)
+            else {}
+        )
+        if source["project"] is not None and external.get("project_id") != source["project"]:
+            return False
+        current_generation = source["association_generation"]
+        if current_generation is None:
+            return binding_association_generation(binding) is None
+        return binding_association_generation(binding) == current_generation
+    if source["project"] is not None:
+        return False
+    current_generation = source["association_generation"]
+    return binding_association_generation(binding) == current_generation
 
 
 class TeambitionRejected(ValueError):
@@ -47,6 +190,106 @@ class TeambitionIndeterminate(RuntimeError):
     """An unknown write outcome; reconcile before any retry."""
 
     definite_rejection = False
+
+
+def assert_external_binding_source(binding):
+    """Refuse to continue an external binding after the team's source changed."""
+    if not external_task(binding):
+        return
+    source = team_task_source(binding["team_id"])
+    if not source["configured"]:
+        raise TeambitionRejected(
+            "TB_TASK_SOURCE_CHANGED: this team now uses native tasks. The old "
+            "Teambition binding is history only; reset or select a task from the "
+            "current source, or explicitly defer task selection. Nothing was read "
+            "or written."
+        )
+    project = source["project"]
+    external = binding.get("external") if isinstance(binding.get("external"), dict) else {}
+    if project is not None and external.get("project_id") != project:
+        raise TeambitionRejected(
+            "TB_CROSS_PROJECT: the bound task belongs to Teambition project "
+            + str(external.get("project_id"))
+            + ", but this team is now bound to project "
+            + project
+            + ". The old binding was not read. Reset or select a task from the "
+            "current source."
+        )
+    generation = binding_association_generation(binding)
+    current_generation = source["association_generation"]
+    if current_generation != generation:
+        raise TeambitionRejected(
+            "TB_ASSOCIATION_GENERATION_CHANGED: the binding belongs to association "
+            "generation "
+            + str(generation if generation is not None else "unknown")
+            + ", but this team is now on generation "
+            + str(current_generation)
+            + ". Reset or select a task from the current source before writing or "
+            "saving new memory. The old binding remains history only."
+        )
+
+
+def assert_external_binding_read_source(binding):
+    """Allow history after disassociation, but reject stale or cross-project reads."""
+    if not external_task(binding):
+        return
+    source = team_task_source(binding["team_id"])
+    if not source["configured"]:
+        return
+    project = source["project"]
+    external = binding.get("external") if isinstance(binding.get("external"), dict) else {}
+    if project is not None and external.get("project_id") != project:
+        raise TeambitionRejected(
+            "TB_CROSS_PROJECT: the bound task belongs to Teambition project "
+            + str(external.get("project_id"))
+            + ", but this team is now bound to project "
+            + project
+            + ". The old binding was not read. Reset or select a task from the "
+            "current source."
+        )
+    generation = binding_association_generation(binding)
+    current_generation = source["association_generation"]
+    if current_generation != generation:
+        raise TeambitionRejected(
+            "TB_ASSOCIATION_GENERATION_CHANGED: the binding belongs to association "
+            "generation "
+            + str(generation if generation is not None else "unknown")
+            + ", but this team is now on generation "
+            + str(current_generation)
+            + ". Reset and select a task from the current source, or explicitly defer "
+            "task selection. The old binding remains history only."
+        )
+
+
+def assert_binding_source_current(binding):
+    """Block writes and new memory attribution from a historical binding."""
+    source = team_task_source(binding["team_id"])
+    if external_task(binding):
+        assert_external_binding_source(binding)
+    elif source["project"] is not None:
+        raise TeambitionRejected(
+            "TB_BINDING_SOURCE_CHANGED: the native task binding is history only "
+            "because this team now uses Teambition. Reset or select a task from "
+            "the current source before writing or saving new memory."
+        )
+    generation = binding_association_generation(binding)
+    current_generation = source["association_generation"]
+    if generation != current_generation:
+        raise TeambitionRejected(
+            "TB_BINDING_SOURCE_CHANGED: the native task binding belongs to association "
+            + "generation "
+            + str(generation if generation is not None else "unknown")
+            + ", but this team is now on generation "
+            + str(current_generation)
+            + ". Reset or select a task from the current source before writing or "
+            + "saving new memory. The old binding remains history only."
+        )
+
+
+def assert_task_write_source(binding):
+    """Guard every path that can create a new task attribution."""
+    if binding.get("task_id"):
+        assert_binding_source_current(binding)
 
 
 def require_team_project(team_id, project_id, subject="task"):
@@ -438,7 +681,7 @@ def teambition_route_request(request, binding, bound_task, team_project):
         require_team_project(
             binding["team_id"], scope["project_id"], "teambition.project_id"
         )
-    else:
+    elif team_project is not None:
         scope["project_id"] = team_project
     r["teambition"] = scope
 
@@ -563,10 +806,11 @@ def validate(b, task=None, session_id=None, verify_task=True):
             raise RuntimeError("Resolved task does not match the binding; nothing was saved")
     elif b.get("task_id") and verify_task:
         if external_task(b):
+            assert_external_binding_read_source(b)
             task = teambition_context(
                 b["team_id"], b["agent_id"], b["task_id"], session_id=session_id
             )
-        elif teambition_team(b):
+        elif team_teambition_project(b["team_id"]) is not None:
             # A historical identity inside a Teambition team is resolved through
             # Panel; the native issue API is never consulted for it.
             mapping = teambition_resolve(b["team_id"], b["task_id"], b["agent_id"])
@@ -626,11 +870,17 @@ def resolve(sid, generation=None, verify_task=True):
 
 
 def ids(b):
+    association_generation = binding_association_generation(b)
     return dict(
         user_id=C["user_id"],
         team_id=b["team_id"],
         agent_id=b["agent_id"],
-        **({"task_id": b["task_id"]} if b.get("task_id") else {})
+        **({"task_id": b["task_id"]} if b.get("task_id") else {}),
+        **(
+            {"association_generation": association_generation}
+            if association_generation is not None
+            else {}
+        ),
     )
 
 
@@ -902,7 +1152,10 @@ def session(r):
                     raise ValueError("A task is already selected; reset before deferring")
                 if teambition is not None:
                     # Compare with the persisted mapping only; a bound session never binds again.
-                    if not same_teambition_task(raw_binding(sid), teambition):
+                    if not (
+                        same_teambition_task(raw_binding(sid), teambition)
+                        and binding_source_is_current(raw_binding(sid))
+                    ):
                         raise ValueError(
                             "A different task is already selected; reset/reinitialize to change it. "
                             "No Teambition bind was sent."
@@ -923,7 +1176,7 @@ def session(r):
                         ]
                         == s["task_id"]
                     )
-                if same:
+                if same and binding_source_is_current(raw_binding(sid)):
                     return context(sid)
                 raise ValueError(
                     "A task is already selected; reset/reinitialize to change it"
@@ -978,6 +1231,8 @@ def session(r):
         else:
             ns.pop("source_type", None)
             ns.pop("external", None)
+        if ns.get("task_id"):
+            ns.update(binding_source_fields(resolved, ns["team_id"]))
         # The bind/context response is the live task; do not query Teambition again for it.
         checked = (
             validate(ns, task=resolved, session_id=sid)
@@ -988,6 +1243,8 @@ def session(r):
         trail = ["initialized"]
     else:
         raise ValueError("Unsupported session operation")
+    if ns["state"] == "initialized" and ns.get("task_id"):
+        record_memory_session_binding(sid, ns)
     stored = None
     if ns["state"] == "initialized":
         stored = {k: ns[k] for k in ["team_id", "agent_id", "task_id"]}
@@ -995,6 +1252,14 @@ def session(r):
             stored["task_selection_deferred"] = True
         if ns.get("source_type") == "external":
             stored.update(source_type="external", external=ns["external"])
+        for key in (
+            "task_source",
+            "source_project_id",
+            "association_generation",
+            "configuration_revision",
+        ):
+            if key in ns:
+                stored[key] = ns[key]
     with db() as d:
         cur = d.execute(
             "UPDATE sessions SET generation=?,state=?,team_id=?,agent_id=?,task_id=?,updated=? WHERE sid=? AND generation=? AND state=?",
@@ -1027,6 +1292,23 @@ def session(r):
     return {"session": state(sid)}
 
 
+def record_memory_session_binding(session_id, binding):
+    """Persist the server-side source identity immediately after task selection."""
+    result = api(
+        "chat-memory/session/bind",
+        {
+            "team_id": binding["team_id"],
+            "agent_id": binding["agent_id"],
+            "session_id": session_id,
+            "task_id": binding["task_id"],
+        },
+    )
+    if not isinstance(result, dict) or result.get("bound") is not True:
+        raise RuntimeError(
+            "Panel did not confirm the session task binding; nothing was saved locally"
+        )
+
+
 def parallel(jobs):
     out = {}
     errors = {}
@@ -1043,7 +1325,29 @@ def parallel(jobs):
 
 
 def context(sid, verified=None):
-    b, t, a, task = verified if verified is not None else resolve(sid)
+    historical = False
+    if verified is not None:
+        b, t, a, task = verified
+    else:
+        try:
+            b, t, a, task = resolve(sid)
+        except TeambitionRejected as exc:
+            if "TB_NOT_CONFIGURED" not in str(exc):
+                raise
+            raw = raw_binding(sid)
+            if not external_task(raw):
+                raise
+            historical = True
+            b = raw
+            t = member(b["team_id"])
+            a = api("meta/agent/get", {"agent_id": b["agent_id"]})
+            task = {
+                "task_id": b["task_id"],
+                "team_id": b["team_id"],
+                "agent_id": b["agent_id"],
+                "source_type": "external",
+                "external": b.get("external", {}),
+            }
     assets = parallel(
         {
             "knowledge": lambda: api(
@@ -1063,6 +1367,7 @@ def context(sid, verified=None):
         "asset_status is metadata lifecycle, not Wiki ingestion status; use documents/pages for available content. Memory counts in agent-fixed are placeholders, not actual layer totals."
     )
     project = team_teambition_project(b["team_id"])
+    historical = historical or (external_task(b) and project is None)
     return {
         "session": state(sid),
         "user_id": C["user_id"],
@@ -1073,6 +1378,20 @@ def context(sid, verified=None):
         "assets": assets,
         "own_memory_block_id": own_block(b),
         "source": "live native Panel APIs",
+        **(
+            {
+                "handoff": {
+                    "required": True,
+                    "task_id": b["task_id"],
+                    "historical_context_available": True,
+                    "selection_required": True,
+                    "write_blocked": True,
+                    "message": "The old Teambition binding is history only. Reset and select a task from the current source, or explicitly defer task selection before writing or saving new memory.",
+                }
+            }
+            if historical
+            else {}
+        ),
         **({"teambition_project_id": project} if project else {}),
     }
 
@@ -1228,6 +1547,8 @@ def once(rid, payload, fn):
 def save(r):
     sid = ident(r["session_id"])
     generation = int(r["generation"])
+    source = raw_binding(sid, generation)
+    assert_task_write_source(source)
     b = binding(sid, generation)
     msgs = r["messages"]
     rid = ident(r["request_id"])
@@ -1245,11 +1566,12 @@ def save(r):
     if r.get("_child_id"):
         native_sid += "-sub-" + ident(r["_child_id"])
     data = {**ids(b), "session_id": native_sid, "messages": msgs}
+    memory_data = {**data, "binding_session_id": sid}
 
     def capture():
         x = api(
             "chat-memory/import",
-            {k: v for k, v in data.items() if k != "user_id"},
+            {k: v for k, v in memory_data.items() if k != "user_id"},
         )
         if x.get("accepted_count") != len(msgs):
             raise RuntimeError("Unexpected accepted count")
@@ -1371,7 +1693,7 @@ def save_child(r):
     )
 
 
-def run(r):
+def _run(r):
     action = r.get("action")
     sid = r.get("session_id")
     if action == "subagent_start":
@@ -1408,6 +1730,10 @@ def run(r):
 
         operation = r.get("operation")
         raw = raw_binding(sid)
+        if operation not in ("list", "get", "trace"):
+            assert_task_write_source(raw)
+        elif external_task(raw) and operation in ("get", "trace"):
+            assert_external_binding_read_source(raw)
         team_project = team_teambition_project(raw["team_id"])
         routed = teambition_target(r, raw, team_project)
         if operation != "get":
@@ -1418,8 +1744,13 @@ def run(r):
         # commands never depend on the bound task's live state.
         verify_task = routed and operation not in ("list", "get", "trace")
     else:
-        verify_task = True
+        # Asset reads and Skill operations do not use the task source. They keep
+        # the persisted binding for team/Agent scope without making Panel's
+        # Teambition status an availability dependency.
+        verify_task = False
     b, _team, _agent, task = resolve(sid, verify_task=verify_task)
+    if action in ("create_skill", "extract_skill"):
+        assert_task_write_source(b)
     if action == "task":
         bound_task = (
             task
@@ -1542,3 +1873,12 @@ def run(r):
         }
         return once(r["request_id"], payload, lambda: api("skill/extract", payload))
     raise ValueError("Unsupported action")
+
+
+def run(r):
+    """Keep one Panel task-source snapshot for the whole command, then discard it."""
+    token = TASK_SOURCE_CACHE.set({})
+    try:
+        return _run(r)
+    finally:
+        TASK_SOURCE_CACHE.reset(token)

@@ -170,6 +170,10 @@ function assertToolArgs(tool: TbReadOnlyTool, args: Record<string, unknown>): vo
       assertExactKeys(args, ["taskId"]);
       assertId(args.taskId);
       return;
+    case "teambition.task.tfs-available":
+      assertExactKeys(args, ["taskId"]);
+      assertId(args.taskId);
+      return;
   }
 }
 

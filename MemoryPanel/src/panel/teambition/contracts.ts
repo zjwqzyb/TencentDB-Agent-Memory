@@ -97,9 +97,14 @@ export const TEAMBITION_READ_ONLY_TOOLS = new Set([
   'teambition.project.query',
   'teambition.project.task-query',
   'teambition.task.query',
+  /** Statuses the caller may move a task to; verified read-only in the pilot. */
+  'teambition.task.tfs-available',
   'teambition.task.activity',
   'teambition.task.dependency-query',
   'teambition.task.file-query',
+  // Statuses Teambition currently allows a task to move to. A read, but it
+  // serves the completion transition and is called under the write grant.
+  'teambition.task.tfs-available',
 ]);
 
 /**
@@ -158,6 +163,13 @@ export interface TeambitionTaskDetail {
   /** Read-only Teambition schedule, passed through as returned. Never written. */
   startDate?: string | null;
   dueDate?: string | null;
+  /**
+   * Teambition system completion time. It is set only by Teambition's own
+   * completion flow and is empty until then. `undefined` means the detail
+   * did not carry the field (list rows, older Core); `null` means Teambition
+   * returned no value. Never written by Memhub.
+   */
+  accomplishTime?: string | null;
   updated?: string;
   /** Teambition executor (a TB person), never the Memhub Agent assignee. */
   executorId?: string | null;
@@ -209,6 +221,10 @@ export interface TeambitionConnectionView {
   connected: boolean;
   /** The team's default Teambition project, when the team is integrated. */
   default_project_id?: string;
+  /** Current page-managed configuration version, including disconnected records. */
+  configuration_revision?: number;
+  /** Stable association generation used by clients to invalidate old bindings. */
+  association_generation?: number;
   /**
    * Panel task writes are enabled and the member is connected, but the
    * personal grant lacks `task:write` (authorized before writes were enabled,
@@ -216,6 +232,344 @@ export interface TeambitionConnectionView {
    * write; reads keep working.
    */
   write_reauthorization_required?: true;
+}
+
+/**
+ * In-process task-source contract. Unlike the connection view, it deliberately
+ * carries the full project scope for server-side authorization.
+ */
+export interface TeambitionTaskSourceSnapshot {
+  taskSource: 'native' | 'teambition';
+  projectId: string | null;
+  allowedProjectIds: string[];
+  associationGeneration?: number;
+  configurationRevision?: number;
+}
+
+export type TeambitionManagementSource = 'deployment' | 'page' | 'none';
+
+export type TeambitionCandidateStatus =
+  | 'authorization_pending'
+  | 'validated'
+  | 'confirmed'
+  | 'failed'
+  | 'cancelled';
+
+export interface TeambitionCandidateFailure {
+  code: string;
+  message: string;
+}
+
+export interface TeambitionCandidateProject {
+  id: string;
+  organization_id: string;
+  name: string;
+  unique_id_prefix: string;
+}
+
+export interface TeambitionCandidateView {
+  candidate_id: string;
+  version: number;
+  status: TeambitionCandidateStatus;
+  project: TeambitionCandidateProject | null;
+  requested_organization_id: string | null;
+  created_at: string;
+  expires_at: string;
+  validated_at: string | null;
+  failure: TeambitionCandidateFailure | null;
+}
+
+export interface TeambitionManagementStatus
+  extends Omit<TeambitionConnectionView, 'default_project_id'> {
+  oauth_available: boolean;
+  can_manage: boolean;
+  management_source: TeambitionManagementSource;
+  default_project_id: string | null;
+  candidate: TeambitionCandidateView | null;
+  configuration_revision?: number;
+  association_generation?: number;
+  project?: TeambitionCandidateProject | null;
+  /** Original deployment project list. Read-only and exposed only to team managers. */
+  project_ids?: string[];
+}
+
+export interface TeambitionNativeActivationTask {
+  task_id: string;
+  title: string;
+  stage: string;
+  assignee_agent_id: string | null;
+  session_ids: string[];
+}
+
+export interface TeambitionActivationPreview {
+  configuration_revision: number;
+  management_source: TeambitionManagementSource;
+  project: TeambitionCandidateProject;
+  default_project_id: string;
+  status_map: Record<string, string>;
+  native_tasks: {
+    total: number;
+    claimed: TeambitionNativeActivationTask[];
+    unclaimed_bound: TeambitionNativeActivationTask[];
+    participation_associations: number;
+  };
+  sessions: {
+    total: number;
+    items: Array<{
+      task_id: string;
+      agent_id: string;
+      user_id: string;
+      session_id: string;
+    }>;
+  };
+  impact: {
+    native_task_entry: 'hidden';
+    native_task_writes: 'rejected';
+    default_project_id: string;
+    allowed_project_ids: string[];
+    history: 'preserved';
+    member_authorization: 'each_member_separately';
+  };
+}
+
+export interface TeambitionActivationResult {
+  configuration_revision: number;
+  management_source: 'page';
+  previous_revision: number;
+  association_generation: number;
+  invalidated_association_generation: number;
+  project: Pick<TeambitionCandidateProject, 'id' | 'organization_id'>;
+  default_project_id: string;
+  allowed_project_ids: string[];
+  audit: TeambitionConfigurationAuditView;
+}
+
+export interface TeambitionAssociationSessionHandoff {
+  required: true;
+  selection_required: true;
+  historical_context_available: true;
+  write_binding_policy: 'current_generation_only' | 'rebind_required';
+}
+
+export interface TeambitionChangeTargetPreview {
+  current_project: Pick<TeambitionCandidateProject, 'id' | 'organization_id'>;
+  target_project: TeambitionCandidateProject;
+  authorization_mode: 'reused_personal_grant' | 'candidate';
+  target_verified_at: string;
+  task_source_unchanged: true;
+}
+
+export interface TeambitionChangeProjectResult {
+  configuration_revision: number;
+  previous_revision: number;
+  management_source: 'page';
+  project: TeambitionCandidateProject;
+  default_project_id: string;
+  allowed_project_ids: string[];
+  task_source: 'teambition';
+  authorization_mode: 'reused_personal_grant' | 'candidate';
+  association_generation: number;
+  invalidated_association_generation: number;
+  session_handoff: TeambitionAssociationSessionHandoff;
+  audit: TeambitionConfigurationAuditView;
+}
+
+export interface TeambitionDisconnectResult {
+  configuration_revision: number;
+  previous_revision: number;
+  management_source: 'page';
+  task_source: 'native';
+  project: Pick<TeambitionCandidateProject, 'id' | 'organization_id'>;
+  association_generation: number;
+  invalidated_association_generation: number;
+  grants_removed: number;
+  session_handoff: TeambitionAssociationSessionHandoff;
+  audit: TeambitionConfigurationAuditView;
+}
+
+export interface TeambitionManagementMigrationMarkerView {
+  source: 'deployment';
+  from_project_ids: string[];
+  request_id: string;
+}
+
+export interface TeambitionManagementMigrationPendingWrite {
+  confirmation_id: string;
+  request_id: string;
+  operation: TeambitionIssueOperation;
+  task_id: string | null;
+  agent_id: string;
+  user_id: string;
+  state: 'pending' | 'indeterminate';
+  updated_at: string;
+  reconciliation: {
+    state: 'verified' | 'unknown' | 'not_attempted';
+    reason?: string;
+  };
+}
+
+export interface TeambitionManagementMigrationPendingWriteAudit {
+  project_id: string;
+  confirmation_id: string;
+  confirmation_request_id: string;
+  reason: string | null;
+  state_digest: string;
+  claim_digest: string;
+  pending_digest: string;
+  confirmed_at: string;
+  pending_writes: TeambitionManagementMigrationPendingWrite[];
+}
+
+export interface TeambitionManagementMigrationProjectCheck {
+  project_id: string;
+  active_claims: Array<{
+    task_id: string;
+    external_id: string;
+    agent_id: string;
+    user_id: string;
+    state: 'claimed';
+    claimed_at: string;
+    updated_at: string;
+  }>;
+  pending_writes: TeambitionManagementMigrationPendingWrite[];
+  old_session_count: number;
+}
+
+export interface TeambitionManagementMigrationStatusMappingView {
+  state: 'published' | 'draft' | 'unpublished';
+  revision: number;
+  status_map: Record<string, string>;
+  deployment_status_map: Record<string, string>;
+  draft_status_map: Record<string, string> | null;
+  differences: Array<{
+    status_id: string;
+    deployment_stage: string | null;
+    shared_stage: string | null;
+  }>;
+  invalid_defaults: Array<{
+    stage: string;
+    status_id: string;
+    reason: 'status_not_in_shared_mapping' | 'stage_changed';
+  }>;
+}
+
+export interface TeambitionManagementMigrationPreview {
+  management_source: 'deployment';
+  organization_id: string;
+  project_ids: string[];
+  default_project_id: string | null;
+  project: TeambitionCandidateProject;
+  target_project_id: string;
+  removed_project_ids: string[];
+  project_checks: TeambitionManagementMigrationProjectCheck[];
+  status_mapping: TeambitionManagementMigrationStatusMappingView;
+}
+
+export interface TeambitionManagementMigrationResult {
+  management_source: 'page';
+  configuration_revision: number;
+  previous_revision: number;
+  organization_id: string;
+  project_id: string;
+  project_name: string;
+  default_project_id: string;
+  allowed_project_ids: string[];
+  removed_project_ids: string[];
+  migration_marker: TeambitionManagementMigrationMarkerView;
+  status_mapping: {
+    state: 'published' | 'draft' | 'unpublished';
+    revision: number;
+    status_map: Record<string, string>;
+  };
+  audit: TeambitionConfigurationAuditView;
+}
+
+export interface TeambitionManagementRollbackDefaultStatusChange {
+  stage: string;
+  previous_status_id: string | null;
+  next_status_id: string | null;
+  reason: 'deployment_default_changed' | 'shared_mapping_changed' | 'target_changed';
+}
+
+export interface TeambitionManagementRollbackNativeTaskCheck {
+  claimed: Array<{
+    task_id: string;
+    title: string;
+    stage: string;
+    assignee_agent_id: string;
+  }>;
+  unclaimed_bound_count: number;
+  session_count: number;
+}
+
+export interface TeambitionManagementRollbackPreview {
+  management_source: 'page';
+  page_state: 'active' | 'disconnected';
+  configuration_revision: number;
+  association_generation: number;
+  page_project_id: string;
+  page_project_in_deployment_scope: boolean;
+  leaving_project_ids: string[];
+  migration_marker: TeambitionManagementMigrationMarkerView;
+  deployment: {
+    organization_id: string;
+    project_ids: string[];
+    default_project_id: string | null;
+    status_mapping_revision: number;
+    status_map: Record<string, string>;
+  };
+  project_checks: TeambitionManagementMigrationProjectCheck[];
+  native_task_checks: TeambitionManagementRollbackNativeTaskCheck;
+  default_status_changes: TeambitionManagementRollbackDefaultStatusChange[];
+  history: {
+    configuration_audit_count: number;
+    old_sessions_preserved: true;
+  };
+  rollback_available: boolean;
+  blocking: {
+    active_claims: boolean;
+    unconfirmed_pending_writes: boolean;
+    configuration_changed: boolean;
+    deployment_scope_changed: boolean;
+    status_mapping_changed: boolean;
+  };
+}
+
+export interface TeambitionManagementRollbackResult {
+  management_source: 'deployment';
+  task_source: 'teambition';
+  configuration_revision: number;
+  previous_revision: number;
+  association_generation: number;
+  invalidated_association_generation: number;
+  organization_id: string;
+  project_ids: string[];
+  default_project_id: string | null;
+  grants_removed: number;
+  session_handoff: TeambitionAssociationSessionHandoff;
+  audit: TeambitionConfigurationAuditView;
+}
+
+export interface TeambitionConfigurationAuditView {
+  request_id: string;
+  instance_id: string;
+  team_id: string;
+  memhub_user_id: string;
+  action:
+    | 'activate'
+    | 'change_project'
+    | 'disconnect'
+    | 'migrate_management'
+    | 'rollback_management';
+  organization_id: string;
+  project_id: string;
+  before_revision: number;
+  after_revision: number;
+  result: 'applied' | 'failed';
+  error_code?: string;
+  pending_write_confirmations?: TeambitionManagementMigrationPendingWriteAudit[];
+  pending_write_reason?: string;
+  created_at: string;
 }
 
 export interface TeambitionBindInput {
@@ -339,6 +693,12 @@ export interface TeambitionIssueView {
     start_date: string | null;
     due_date: string | null;
     /**
+     * Teambition system completion time (`accomplishTime`) as last read.
+     * `null` when Teambition has not completed the task or the detail did
+     * not carry the field; `execution.teambition.actual_end` tells which.
+     */
+    accomplish_time: string | null;
+    /**
      * The Teambition stage this server can actually recognise from the live
      * task (status map, else the isDone/isArchived flags). `null` when the
      * status is unmapped or the view was built from local records only. It is
@@ -405,6 +765,12 @@ export interface TeambitionIssueView {
   } | null;
   acceptance: {
     state: 'accepted';
+    /**
+      * Agent's first valid claim time of this execution, kept after
+      * completion. `null` for a record written before it was kept when no
+      * claim of the same Agent matches.
+      */
+    started_at: string | null;
     submitted_at: string;
     items: TeambitionAcceptanceItem[];
     writeback: {
@@ -413,17 +779,43 @@ export interface TeambitionIssueView {
       comment_id?: string;
       detail?: string;
     };
+    /** Teambition business completion, reported apart from the summary. */
+    transition: TeambitionTransitionView;
   } | null;
+  /**
+   * Agent execution times kept by Memhub and what Teambition can hold for
+   * them. The Agent times are Memhub records in UTC; Teambition has no
+   * actual start field and only exposes a system completion time.
+   */
+  execution: TeambitionExecutionView;
   trace: {
     bound_at: string[];
     sessions: Array<{ session_id: string; bound_at: string; last_seen_at: string }>;
-    claims: Array<{ agent_id: string; state: string; at: string }>;
+    claims: Array<{
+      agent_id: string;
+      state: string;
+      /** First valid claim time of this execution. */
+      claimed_at: string;
+      /** Time of the latest claim state change. */
+      at: string;
+      release?: {
+        user_id: string;
+        agent_id: string;
+        role: TeambitionClaimRelease['role'];
+        reason?: string;
+        request_id: string;
+      };
+    }>;
     acceptances: Array<{
       agent_id: string;
+      started_at?: string;
       at: string;
       writeback: string;
       evidence?: string;
       items?: TeambitionAcceptanceItem[];
+      accomplish_time?: TeambitionAccomplishObservation;
+      summary_times?: TeambitionSummaryTimesState;
+      transition?: TeambitionTransitionView;
     }>;
     operations: Array<{ operation: string; state: string; at: string }>;
   };
@@ -455,14 +847,105 @@ export interface TeambitionIssueList {
   total: null;
 }
 
+/** One independent live read of Teambition's `accomplishTime`. */
+export interface TeambitionAccomplishObservation {
+  /**
+   * `observed`: a parseable value. `not_set`: Teambition returned no value.
+   * `invalid`: a value that is not an ISO 8601 timestamp with offset.
+   * `unknown`: the detail did not carry the field. `unavailable`: the
+   * read-back itself failed, so nothing is known about the remote value.
+   */
+  state: 'observed' | 'not_set' | 'invalid' | 'unknown' | 'unavailable';
+  /** Raw Teambition value, only when `state` is `observed`. */
+  value: string | null;
+  reason?: string;
+  checkedAt: string | null;
+}
+
+/**
+ * Whether the Agent start/end times embedded in the acceptance summary were
+ * read back from the Teambition comment. `applied` requires the comment's
+ * two time lines to match the local records exactly; a comment id or marker
+ * alone only proves the comment exists, never that the times were verified.
+ */
+export interface TeambitionSummaryTimesState {
+  state: 'applied' | 'disabled' | 'indeterminate' | 'unverified' | 'not_written';
+  detail?: string;
+  commentId?: string;
+}
+
+export type TeambitionTransitionState =
+  | 'applied'
+  | 'skipped'
+  | 'unavailable'
+  | 'failed'
+  | 'indeterminate';
+
+/**
+ * Outcome of moving the Teambition task to its completion status after the
+ * acceptance summary was confirmed. `applied` requires an independent
+ * read-back of the target status. `skipped` means no transition was sent;
+ * `unavailable` and `failed` are definite outcomes where nothing was
+ * applied; `indeterminate` means the call went out and must be reconciled.
+ */
+export interface TeambitionTransitionView {
+  state: TeambitionTransitionState;
+  at: string;
+  /** The completion taskflow status that was selected, or `null`. */
+  status_id: string | null;
+  /** Error code when a Teambition or transport error decided the outcome. */
+  code?: string;
+  /** Fixed snake_case cause, e.g. `status_changed` or `summary_indeterminate`. */
+  detail?: string;
+}
+
+export interface TeambitionExecutionView {
+  /** First valid claim time of the current execution, UTC ISO 8601. */
+  agent_started_at: string | null;
+  /** Acceptance time, UTC ISO 8601. `null` until the task is completed. */
+  agent_completed_at: string | null;
+  timezone: 'UTC';
+  teambition: {
+    /** No official tool exposes or accepts an actual start time. */
+    actual_start: { state: 'unsupported'; reason: 'teambition_no_actual_start_field' };
+    actual_end: {
+      state: TeambitionAccomplishObservation['state'];
+      value: string | null;
+      reason?: string;
+      checked_at: string | null;
+    };
+    summary_times: {
+      state: TeambitionSummaryTimesState['state'];
+      detail?: string;
+      comment_id?: string;
+    };
+  };
+}
+
 export interface TeambitionClaimRecord {
   taskId: string;
   teamId: string;
   agentId: string;
   userId: string;
+  /**
+   * Identity shared by every team that points at the same Teambition task.
+   * Absent on records written before cross-team claims were introduced.
+   */
+  scopeKey?: string;
   state: 'claimed' | 'released' | 'accepted';
   claimedAt: string;
   updatedAt: string;
+  /** Who ended the claim and why. Present once the claim is no longer claimed. */
+  release?: TeambitionClaimRelease;
+}
+
+export interface TeambitionClaimRelease {
+  /** The claimant for a self release, else an owner or administrator of the claiming team. */
+  userId: string;
+  agentId: string;
+  role: 'claimant' | 'owner' | 'admin';
+  reason?: string;
+  requestId: string;
 }
 
 export interface TeambitionAcceptanceRecord {
@@ -472,6 +955,8 @@ export interface TeambitionAcceptanceRecord {
   agentId: string;
   userId: string;
   state: 'accepted';
+  /** Claim time embedded in the summary. Absent on records written before it was kept. */
+  startedAt?: string;
   submittedAt: string;
   items: TeambitionAcceptanceItem[];
   /** Raw evidence stays in Memhub and is never written to Teambition. */
@@ -486,6 +971,12 @@ export interface TeambitionAcceptanceRecord {
     commentId?: string;
     detail?: string;
   };
+  /** Last independent live read of Teambition's completion time. */
+  accomplishTime?: TeambitionAccomplishObservation;
+  /** Read-back result of the summary time lines. */
+  summaryTimes?: TeambitionSummaryTimesState;
+  /** Business completion transition of this acceptance, absent on records written before it existed. */
+  transition?: TeambitionTransitionView;
 }
 
 export interface TeambitionWorkItemRecord {
@@ -576,7 +1067,7 @@ export interface TeambitionOperationReceipt {
     | 'unsupported'
     | 'verified'
     | 'partial';
-  /** Create reconciliation marker, also embedded in the remote note. */
+  /** Reconciliation marker embedded in remote content. */
   marker?: string;
   /** Hashes and target identifiers only; never field content. */
   intent?: {
@@ -584,6 +1075,8 @@ export interface TeambitionOperationReceipt {
     noteSha256?: string;
     parentExternalId?: string | null;
     statusId?: string;
+    /** The stage the status resolved to when the request was first accepted. */
+    stage?: TeambitionIssueStage;
     /** External ids only, used to reconcile a dependency write. */
     dependsOn?: string[];
     /** Names, content hashes and positions of the images this operation must get confirmed. */
@@ -642,7 +1135,10 @@ export interface TeambitionTraceView extends TeambitionIssueView {
 export interface TeambitionAuthorizedAccess {
   caller: TeambitionCaller;
   memhubUserId: string;
-  scope: TeambitionQueryScope & { instanceId: string };
+  scope: TeambitionQueryScope & {
+    instanceId: string;
+    statusMap?: Record<string, string>;
+  };
   query: TeambitionQueryService;
   authorization: TeambitionAuthorizationIdentity;
   /** False when Panel writes are disabled or the personal grant lacks `task:write`. */
@@ -653,14 +1149,26 @@ export interface TeambitionAuthorizedAccess {
   assertAgentOwned(agentId: string): Promise<void>;
   readTask(taskId: string, expected?: TeambitionTaskSnapshot): Promise<TeambitionTaskDetail>;
   binding(taskId: string): import('./binding-store.js').TeambitionBindingRecord | null;
-  upsertBinding(input: import('./binding-store.js').TeambitionBindingUpsert): import('./binding-store.js').TeambitionBindingRecord;
+  upsertBinding(input: import('./binding-store.js').TeambitionBindingUpsert): Promise<import('./binding-store.js').TeambitionBindingRecord>;
   projectAllowed(projectId: string): void;
   grantIdentity(): TeambitionAuthorizationIdentity;
+  /** Live team and membership role of the caller, read again on every call. */
+  teamManagement(): Promise<TeambitionTeamManagement>;
   /**
     * Fails when the personal grant was removed or replaced after this access
     * was created, e.g. during a lock wait or a remote read-back.
     */
   assertGrantUnchanged(): void;
+  /**
+   * Fails when the effective team project changed after this access was
+   * created, e.g. while a write waited for the team source lock.
+   */
+  assertSourceUnchanged(): void;
+}
+
+export interface TeambitionTeamManagement {
+  canManage: boolean;
+  role: 'owner' | 'admin' | 'member';
 }
 
 export interface TeambitionWriteResult {
