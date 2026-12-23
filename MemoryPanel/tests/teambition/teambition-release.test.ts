@@ -113,6 +113,7 @@ describe('Teambition claim release', () => {
       {
         agent_id: 'agent-a',
         state: 'released',
+        claimed_at: expect.any(String),
         at: expect.any(String),
         release: {
           user_id: 'usr-b',

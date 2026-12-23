@@ -403,7 +403,7 @@ function readIssue(
     dependency: ['blocked_by'],
     claim: [],
     release: [],
-    complete: ['acceptance', 'evidence'],
+    complete: ['acceptance', 'evidence', 'status_id'],
   };
   for (const key of Object.keys(issue)) {
     if (!allowed[operation].includes(key)) {

@@ -391,6 +391,9 @@ function parseTaskDetail(
   if (row.note !== undefined) detail.note = optionalNullableText(row, "note", 20000) ?? null;
   if (row.startDate !== undefined) detail.startDate = optionalNullableDate(row, "startDate") ?? null;
   if (row.dueDate !== undefined) detail.dueDate = optionalNullableDate(row, "dueDate") ?? null;
+  if (row.accomplishTime !== undefined) {
+    detail.accomplishTime = optionalNullableDate(row, "accomplishTime") ?? null;
+  }
   if (row.updated !== undefined) detail.updated = requireNonEmptyString(row, "updated");
   if (row.executorId !== undefined) detail.executorId = optionalNullableId(row, "executorId") ?? null;
   if (row.isArchived !== undefined) detail.isArchived = requireBoolean(row, "isArchived");

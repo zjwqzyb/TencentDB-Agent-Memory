@@ -319,6 +319,91 @@ describe('Teambition writeback status targets', () => {
     });
   });
 
+  it('uses an explicit completion status ahead of the team default', async () => {
+    const h = await connected([
+      {
+        ...SHARED_MAPPING,
+        statusMap: {
+          start: 'todo',
+          dev: 'in_progress',
+          joint: 'in_progress',
+          first: 'done',
+          second: 'done',
+          cancelled: 'cancelled',
+        },
+      },
+    ]);
+    const created = await createTask(h, 'Explicit completion');
+    const taskId = created.task_id as string;
+    expect((await setDefault(h, 'done', 'first')).response.status).toBe(200);
+    const claimed = await h.post('issue', 'a', {
+      operation: 'claim',
+      agent_id: 'agent-a',
+      task_id: taskId,
+      expected_revision: created.work_item.revision,
+      request_id: requestId('claim'),
+    });
+    expect(claimed.response.status).toBe(200);
+
+    const completed = await h.post('issue', 'a', {
+      operation: 'complete',
+      agent_id: 'agent-a',
+      task_id: taskId,
+      expected_revision: claimed.body.data!.work_item.revision,
+      issue: {
+        acceptance: [{ text: 'A', done: true }],
+        evidence: 'verified',
+        status_id: 'second',
+      },
+      request_id: requestId('complete'),
+    });
+
+    expect(completed.response.status).toBe(200);
+    expect(completed.body.data!.acceptance!.transition).toMatchObject({
+      state: 'applied',
+      status_id: 'second',
+    });
+    expect((await get(h, taskId)).external.tfs_id).toBe('second');
+  });
+
+  it('rejects an invalid explicit completion status before the summary write', async () => {
+    const h = await connected();
+    const created = await createTask(h, 'Invalid completion target');
+    const taskId = created.task_id as string;
+    expect((await setDefault(h, 'in_progress', 'dev')).response.status).toBe(200);
+    const claimed = await h.post('issue', 'a', {
+      operation: 'claim',
+      agent_id: 'agent-a',
+      task_id: taskId,
+      expected_revision: created.work_item.revision,
+      request_id: requestId('claim'),
+    });
+    expect(claimed.response.status).toBe(200);
+    const comments = h.mcpCalls.filter((call) => call.tool === 'teambition.task.comment').length;
+    const statusWriteCount = statusWrites(h);
+
+    const refused = await h.post('issue', 'a', {
+      operation: 'complete',
+      agent_id: 'agent-a',
+      task_id: taskId,
+      expected_revision: claimed.body.data!.work_item.revision,
+      issue: {
+        acceptance: [{ text: 'A', done: true }],
+        evidence: 'verified',
+        status_id: 'bogus',
+      },
+      request_id: requestId('complete'),
+    });
+
+    expect(refused.response.status).toBe(409);
+    expect(refused.body.message).toBe('TB_STATUS_TARGET_INVALID');
+    expect(h.mcpCalls.filter((call) => call.tool === 'teambition.task.comment')).toHaveLength(comments);
+    expect(statusWrites(h)).toBe(statusWriteCount);
+    const after = await get(h, taskId);
+    expect(after.acceptance).toBeNull();
+    expect(after.claim!.state).toBe('claimed');
+  });
+
   it('lets members read defaults but only managers change them', async () => {
     const h = await connected();
     h.memberRoles.set('usr-b', 'member');

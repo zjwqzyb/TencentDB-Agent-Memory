@@ -496,6 +496,32 @@ describe("TbQueryService task detail", () => {
     });
   });
 
+  it("passes accomplishTime through on the detail, reads an empty string as null and never validates the format", async () => {
+    const accomplished = standardHarness({ detail: { accomplishTime: "2026-12-20T10:00:00.000Z" } });
+    const detail = await new TbQueryService(accomplished.caller, auth).getTask("task-1");
+    expect(detail.accomplishTime).toBe("2026-12-20T10:00:00.000Z");
+
+    // Teambition returns "" until the task is accomplished; that is no value.
+    const pending = standardHarness({ detail: { accomplishTime: "" } });
+    expect((await new TbQueryService(pending.caller, auth).getTask("task-1")).accomplishTime).toBeNull();
+    const nullValue = standardHarness({ detail: { accomplishTime: null } });
+    expect((await new TbQueryService(nullValue.caller, auth).getTask("task-1")).accomplishTime).toBeNull();
+
+    // Like the other optional detail fields, an absent value stays absent.
+    const absent = standardHarness({ detail: {} });
+    expect((await new TbQueryService(absent.caller, auth).getTask("task-1")).accomplishTime).toBeUndefined();
+
+    // The format is not verified; the caller decides whether it is a timestamp.
+    const odd = standardHarness({ detail: { accomplishTime: "later that day" } });
+    expect((await new TbQueryService(odd.caller, auth).getTask("task-1")).accomplishTime).toBe("later that day");
+
+    // Only a non-string is refused instead of guessed.
+    const numeric = standardHarness({ detail: { accomplishTime: 1764547200000 } });
+    await expect(new TbQueryService(numeric.caller, auth).getTask("task-1")).rejects.toMatchObject({
+      code: "tb_invalid_payload",
+    });
+  });
+
   it("rejects a different task id or record id", async () => {
     const taskId = standardHarness({ detail: { taskId: "task-other" } });
     await expect(new TbQueryService(taskId.caller, auth).getTask("task-1")).rejects.toMatchObject({

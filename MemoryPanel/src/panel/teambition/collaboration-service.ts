@@ -13,7 +13,11 @@ import {
   teambitionClaimScopeKey,
 } from './collaboration-store.js';
 import { commentAttachmentUrl } from './attachment-download.js';
-import { displayCommentText, stripMemhubMarker } from './comment-text.js';
+import {
+  displayCommentText,
+  parseTeambitionCommentContent,
+  stripMemhubMarker,
+} from './comment-text.js';
 import {
   availableStatusIds,
   describeStatusShape,
@@ -30,7 +34,10 @@ import {
   type TeambitionBindingRecord,
   type TeambitionBindingStore,
 } from './binding-store.js';
-import { OfficialTeambitionWriteService } from './official-mcp-write.js';
+import {
+  OfficialTeambitionWriteService,
+  readTeambitionAvailableStatuses,
+} from './official-mcp-write.js';
 import { unwrapTeambitionToolResult } from './official-mcp.js';
 import {
   predecessorsOf,
@@ -42,6 +49,7 @@ import {
   PanelTeambitionError,
   type TeambitionAcceptanceItem,
   type TeambitionAcceptanceRecord,
+  type TeambitionAccomplishObservation,
   type TeambitionAttachmentRecord,
   type TeambitionAuthorizedAccess,
   type TeambitionCaller,
@@ -54,7 +62,9 @@ import {
   type TeambitionLocalDescription,
   type TeambitionOperationReceipt,
   type TeambitionSessionRecord,
+  type TeambitionSummaryTimesState,
   type TeambitionTaskDetail,
+  type TeambitionTransitionView,
   type TeambitionTraceView,
   type TeambitionWorkItemRecord,
   type TeambitionWriteService,
@@ -69,6 +79,22 @@ const MAX_LIST_PAGES = 100;
 const MAX_LIST_ITEMS = 1000;
 const MAX_BLOCKER_READS = 50;
 const MAX_SUMMARY_LENGTH = 2000;
+/** Agent execution times in the acceptance summary, one line each. */
+const SUMMARY_START_LINE = '开始（UTC）: ';
+const SUMMARY_END_LINE = '结束（UTC）: ';
+/**
+ * The only shape accepted as a Teambition completion time. A value without
+ * an offset cannot be placed on a timeline, so it is reported as invalid
+ * instead of being guessed into a timezone.
+ */
+const ISO_8601_WITH_OFFSET = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+/** Grant identities that must propagate; they are never a mere failed read-back. */
+const GRANT_LOST_CODES = new Set([
+  'TB_NOT_CONNECTED',
+  'TB_AUTH_REQUIRED',
+  'TB_AUTH_REJECTED',
+  'TB_GRANT_CHANGED',
+]);
 /** Outcomes where Teambition itself refused the write, so nothing was applied. */
 const UPSTREAM_REJECTED = new Set([
   'TB_REMOTE_CHANGED',
@@ -1476,6 +1502,15 @@ export class PanelTeambitionCollaborationService {
     if (!evidence.trim()) throw new PanelTeambitionError('TB_EVIDENCE_REQUIRED', 409);
     const detail = await access.readTask(target.record.externalId);
     access.assertGrantUnchanged();
+    // An optional remote version names the task the caller read. The summary
+    // comment moves `updated` on its own, so this check runs before anything
+    // is sent and never against the post-comment value.
+    if (request.updated !== undefined && (detail.updated ?? '') !== request.updated) {
+      throw new PanelTeambitionError('TB_REMOTE_CHANGED', 409, 'request_failed', {
+        current_updated: detail.updated ?? null,
+        expected_updated: request.updated,
+      });
+    }
     // A statusMap entry wins over a false isDone flag: a task moved to a
     // cancelled or done taskflow status in Teambition is closed for Memhub
     // even when isDone has not been set.
@@ -1533,21 +1568,46 @@ export class PanelTeambitionCollaborationService {
     const marker = this.markerFor(receipt);
     receipt.marker = marker;
     const completedItems = workItem.acceptance.map((item) => ({ ...item, done: true }));
+    if (request.issue?.status_id !== undefined) {
+      // An invalid explicit completion target is refused before the summary is
+      // written, so it can never fall back to a default or leave a half request.
+      resolveStatusTarget({
+        mapping: this.statusMapping(access.caller.teamId),
+        stage: 'done',
+        explicitStatusId: request.issue.status_id,
+      });
+    }
+    const now = new Date(this.now()).toISOString();
+    const currentClaim = claims[claimIndex]!;
+    const startedAt = currentClaim.claimedAt;
+    // The end is the acceptance time. A clock that went backwards would
+    // place it before the claim, so the completion is refused instead of
+    // recording an impossible interval.
+    const startedMs = Date.parse(startedAt);
+    if (!Number.isFinite(Date.parse(now)) || !Number.isFinite(startedMs) || Date.parse(now) < startedMs) {
+      throw new PanelTeambitionError('TB_CLOCK_SKEW', 409, 'request_failed', {
+        started_at: startedAt,
+        completed_at: now,
+      });
+    }
     const summary = this.acceptanceSummary({
       taskId: target.record.taskId,
       agentId: request.agentId,
+      startedAt,
+      completedAt: now,
       acceptance: completedItems,
       evidence,
       marker,
     });
-    const now = new Date(this.now()).toISOString();
     let writeback: TeambitionAcceptanceRecord['writeback'];
+    let foundComment: TeambitionCommentView | null = null;
+    let write: TeambitionWriteService | undefined;
     if (!this.config.writeEnabled) {
       writeback = { state: 'disabled', at: now, detail: 'write_disabled' };
     } else {
       this.requireWrite(access);
       access.assertGrantUnchanged();
-      const write = this.writeFactory(access.callTool);
+      write = this.writeFactory(access.callTool);
       try {
         writeStarted();
         const result = await write.commentTask({
@@ -1559,6 +1619,7 @@ export class PanelTeambitionCollaborationService {
         const found =
           comments.find((comment) => comment.id === result.commentId) ??
           comments.find((comment) => comment.content.includes(marker));
+        foundComment = found ?? null;
         writeback = found
           ? { state: 'applied', at: now, commentId: found.id }
           : {
@@ -1575,6 +1636,47 @@ export class PanelTeambitionCollaborationService {
       }
     }
     access.assertGrantUnchanged();
+    const summaryTimes = this.summaryTimesState(
+      { startedAt, submittedAt: now },
+      writeback,
+      foundComment,
+    );
+    // The business completion is a separate write, attempted only after the
+    // summary is confirmed. Teambition's completion time is then read from
+    // the task as it stands after that transition, under the same grant. A
+    // failed read says nothing about the writes, which `writeback` and
+    // `transition` report on their own.
+    const completion =
+      writeback.state === 'applied' && write
+        ? await this.transitionToDone(
+            access,
+            target.record,
+            request,
+            target.record.externalId,
+            detail,
+            write,
+            receipt,
+            startedAt,
+          )
+        : {
+            transition: {
+              state: 'skipped' as const,
+              at: new Date(this.now()).toISOString(),
+              status_id: null,
+              detail: this.config.writeEnabled
+                ? `summary_${writeback.state}`
+                : 'write_disabled',
+            },
+            detail,
+            accomplishment: this.observeAccomplishTime(
+              detail,
+              new Date(this.now()).toISOString(),
+              startedAt,
+            ),
+          };
+    // Every branch above, including the ones that sent nothing, must still
+    // run under the grant this request started with before anything is saved.
+    access.assertGrantUnchanged();
     const acceptance: TeambitionAcceptanceRecord = {
       taskId: target.record.taskId,
       teamId: target.record.teamId,
@@ -1582,13 +1684,17 @@ export class PanelTeambitionCollaborationService {
       agentId: request.agentId,
       userId: access.memhubUserId,
       state: 'accepted',
+      startedAt,
       submittedAt: now,
       items: completedItems,
       evidence,
       evidenceSha256: sha256(evidence),
       summary,
-      remoteUpdated: detail.updated ?? target.link?.updated ?? '',
+      remoteUpdated: completion.detail.updated ?? detail.updated ?? target.link?.updated ?? '',
       writeback,
+      accomplishTime: completion.accomplishment,
+      summaryTimes,
+      transition: completion.transition,
     };
     try {
       await this.store.withClaimLock(this.claimScopeKey(target.record), async () => {
@@ -1658,13 +1764,241 @@ export class PanelTeambitionCollaborationService {
       caller: access.caller,
       record: target.record,
       link: target.link,
-      detail,
+      detail: completion.detail,
       agentId: request.agentId,
       userId: access.memhubUserId,
       includeChildren: true,
       readinessMode: 'full',
       acceptance,
+      accomplishObservation: completion.accomplishment,
     });
+  }
+
+  /**
+   * Move the task to its completion status once the summary is confirmed.
+   * The task is read again right before the transition: the comment moved
+   * `updated`, which is expected, but anything else that changed makes this
+   * completion stale. Only a status this team maps to `done` and Teambition
+   * currently offers may be used, and it must be the only one. The result is
+   * read back independently; a status id alone does not prove the business
+   * task is done, so `isDone` has to confirm it.
+   */
+  private async transitionToDone(
+    access: TeambitionAuthorizedAccess,
+    record: TeambitionBindingRecord,
+    request: TeambitionIssueRequest,
+    externalId: string,
+    before: TeambitionTaskDetail,
+    write: TeambitionWriteService,
+    receipt: TeambitionOperationReceipt,
+    startedAt: string,
+  ): Promise<{
+    transition: TeambitionTransitionView;
+    /** Task as last read; the view is built from it. */
+    detail: TeambitionTaskDetail;
+    accomplishment: TeambitionAccomplishObservation;
+  }> {
+    const at = () => new Date(this.now()).toISOString();
+    const codeOf = (error: unknown) =>
+      error instanceof PanelTeambitionError ? error.code : 'TB_WRITE_FAILED';
+    const observe = (detail: TeambitionTaskDetail) =>
+      this.observeAccomplishTime(detail, at(), startedAt);
+    const settle = (
+      transition: Omit<TeambitionTransitionView, 'at'>,
+      detail: TeambitionTaskDetail,
+      accomplishment: TeambitionAccomplishObservation = observe(detail),
+    ) => ({ transition: { ...transition, at: at() }, detail, accomplishment });
+    const unavailable = (detail: TeambitionTaskDetail, code: string, reason: string) =>
+      settle({ state: 'unavailable', status_id: null, code, detail: reason }, detail);
+
+    let latest: TeambitionTaskDetail;
+    try {
+      latest = await access.readTask(externalId);
+      access.assertGrantUnchanged();
+    } catch (error) {
+      if (error instanceof PanelTeambitionError && GRANT_LOST_CODES.has(error.code)) {
+        throw error;
+      }
+      // Nothing after the comment was read, so the completion time is
+      // unknown rather than the pre-comment value.
+      return settle(
+        {
+          state: 'unavailable',
+          status_id: null,
+          code: codeOf(error),
+          detail: 'read_before_transition_failed',
+        },
+        before,
+        { state: 'unavailable', value: null, reason: codeOf(error), checkedAt: at() },
+      );
+    }
+    // A write that may have been applied leaves the completion time unknown
+    // until a read confirms it; the last confirmed read is what the view shows.
+    const unconfirmed = (statusId: string, code: string, reason: string) =>
+      settle(
+        { state: 'indeterminate', status_id: statusId, code, detail: reason },
+        latest,
+        { state: 'unavailable', value: null, reason: code, checkedAt: at() },
+      );
+    const stale = this.completionStaleReason(latest, before, access);
+    if (stale) {
+      return settle(
+        { state: 'failed', status_id: null, code: 'TB_REMOTE_CHANGED', detail: stale },
+        latest,
+      );
+    }
+    let available: Awaited<ReturnType<typeof readTeambitionAvailableStatuses>>;
+    try {
+      available = await readTeambitionAvailableStatuses(access.callTool, externalId);
+      access.assertGrantUnchanged();
+    } catch (error) {
+      if (error instanceof PanelTeambitionError && GRANT_LOST_CODES.has(error.code)) {
+        throw error;
+      }
+      return unavailable(latest, codeOf(error), 'tfs_available_failed');
+    }
+    // The offered transitions start from the status the task had before the
+    // comment. Another change in between makes this view stale.
+    if (available.currentStatusDeleted) {
+      return settle(
+        {
+          state: 'failed',
+          status_id: null,
+          code: 'TB_REMOTE_CHANGED',
+          detail: 'current_status_deleted',
+        },
+        latest,
+      );
+    }
+    if (available.currentStatusId !== (latest.tfsId ?? null)) {
+      return settle(
+        {
+          state: 'failed',
+          status_id: null,
+          code: 'TB_REMOTE_CHANGED',
+          detail: 'current_status_mismatch',
+        },
+        latest,
+      );
+    }
+    let target: TeambitionStatusTarget;
+    try {
+      target = resolveStatusTarget({
+        mapping: this.statusMapping(access.caller.teamId),
+        stage: 'done',
+        explicitStatusId: request.issue?.status_id,
+        teamDefaultStatusId: this.teamDefaultStatusId(access, record.projectId, 'done'),
+        availableStatusIds: available.statusIds,
+      })!;
+    } catch (error) {
+      if (!(error instanceof PanelTeambitionError)) throw error;
+      return unavailable(
+        latest,
+        error.code,
+        error.code === 'TB_STATUS_MAPPING_UNAVAILABLE'
+          ? 'no_done_status_mapped'
+          : error.code === 'TB_STATUS_TARGET_UNAVAILABLE'
+            ? 'no_done_status_available'
+            : error.code === 'TB_STATUS_AMBIGUOUS'
+              ? 'ambiguous_done_status'
+              : 'status_target_invalid',
+      );
+    }
+    if (!available.statusIds.includes(target.statusId)) {
+      return unavailable(
+        latest,
+        'TB_STATUS_TARGET_UNAVAILABLE',
+        target.source === 'team_default'
+          ? 'default_status_unavailable'
+          : target.source === 'explicit'
+            ? 'explicit_status_unavailable'
+            : 'no_done_status_available',
+      );
+    }
+    const statusId = target.statusId;
+    // Record the target before the write so a retry reconciles against it
+    // instead of sending a second transition.
+    receipt.intent = { ...receipt.intent, statusId };
+    await this.store.saveOperation(receipt);
+    try {
+      await write.updateStatus({
+        taskId: externalId,
+        statusId,
+        expectedUpdated: latest.updated ?? '',
+      });
+    } catch (error) {
+      if (error instanceof PanelTeambitionError && GRANT_LOST_CODES.has(error.code)) {
+        throw error;
+      }
+      const code = codeOf(error);
+      return UPSTREAM_REJECTED.has(code)
+        ? settle(
+            {
+              state: 'failed',
+              status_id: statusId,
+              code,
+              detail: 'update_status_rejected',
+            },
+            latest,
+          )
+        : unconfirmed(statusId, code, 'update_status_unconfirmed');
+    }
+    let after: TeambitionTaskDetail;
+    try {
+      after = await access.readTask(externalId);
+      access.assertGrantUnchanged();
+    } catch (error) {
+      if (error instanceof PanelTeambitionError && GRANT_LOST_CODES.has(error.code)) {
+        throw error;
+      }
+      return unconfirmed(statusId, codeOf(error), 'read_after_transition_failed');
+    }
+    if (!this.completionConfirmed(after, statusId, access)) {
+      const reason =
+        (after.tfsId ?? null) !== statusId
+          ? 'status_not_applied_after_write'
+          : after.isDone === false
+            ? 'status_isdone_conflict'
+            : 'status_isdone_unknown';
+      return settle({ state: 'indeterminate', status_id: statusId, detail: reason }, after);
+    }
+    return settle({ state: 'applied', status_id: statusId }, after);
+  }
+
+  /**
+   * Why the task no longer looks as it did before the summary was written.
+   * The comment changes `updated` only; a changed status, closure, title,
+   * note, project or parent means another writer got in between.
+   */
+  private completionStaleReason(
+    latest: TeambitionTaskDetail,
+    before: TeambitionTaskDetail,
+    access: TeambitionAuthorizedAccess,
+  ): string | null {
+    const stage = this.stageFor(latest, access.scope).stage;
+    if (latest.isDone || latest.isArchived || stage === 'done' || stage === 'cancelled') {
+      return 'task_closed';
+    }
+    if ((latest.tfsId ?? null) !== (before.tfsId ?? null)) return 'status_changed';
+    if ((latest.content ?? '') !== (before.content ?? '')) return 'title_changed';
+    if ((latest.note ?? '') !== (before.note ?? '')) return 'note_changed';
+    if (latest.projectId !== before.projectId) return 'project_changed';
+    if ((latest.parentTaskId ?? null) !== (before.parentTaskId ?? null)) return 'parent_changed';
+    return null;
+  }
+
+  /** Whether an independent read proves the completion status was applied. */
+  private completionConfirmed(
+    detail: TeambitionTaskDetail,
+    statusId: string,
+    access: TeambitionAuthorizedAccess,
+  ): boolean {
+    return (
+      (detail.tfsId ?? null) === statusId &&
+      detail.isDone === true &&
+      detail.isArchived !== true &&
+      this.stageFor(detail, access.scope).stage === 'done'
+    );
   }
 
   private async runWrite(
@@ -1761,7 +2095,8 @@ export class PanelTeambitionCollaborationService {
       });
       if (
         request.operation === 'complete' &&
-        view.acceptance?.writeback.state === 'indeterminate'
+        (view.acceptance?.writeback.state === 'indeterminate' ||
+          view.acceptance?.transition?.state === 'indeterminate')
       ) {
         const unconfirmed: TeambitionOperationReceipt = {
           ...receipt,
@@ -2117,19 +2452,67 @@ export class PanelTeambitionCollaborationService {
       }
       const link =
         this.linkFor(record, access, request.agentId, true);
-      // A write-back whose response was lost is confirmed here; the local
-      // acceptance record must say the same as the receipt.
+      // The comment is confirmed from the live feed. The local acceptance
+      // record is saved once, after the completion time was read under the
+      // same grant; a retry that fails before that only reconciles again.
+      const detail = await access.readTask(record.externalId);
+      access.assertGrantUnchanged();
+      let accomplishment: TeambitionAccomplishObservation | undefined;
       if (request.operation === 'complete') {
         const acceptances = this.store.getAcceptances(record.taskId);
         const index = acceptances.findIndex((item) => item.requestId === request.requestId);
+        // A transition this request sent is only read back here, never sent
+        // again. The target on the receipt is what it aimed at; until a read
+        // proves it, the receipt stays indeterminate for another look.
+        const statusId = receipt.intent?.statusId;
+        if (statusId !== undefined && !this.completionConfirmed(detail, statusId, access)) {
+          if (index >= 0) {
+            acceptances[index] = {
+              ...acceptances[index]!,
+              transition: {
+                state: 'indeterminate' as const,
+                at: new Date(this.now()).toISOString(),
+                status_id: statusId,
+                detail: 'status_unconfirmed_on_retry',
+              },
+            };
+            this.store.saveAcceptances(record.taskId, acceptances);
+          }
+          throw new PanelTeambitionError('TB_WRITE_INDETERMINATE', 409, 'request_failed', {
+            reconciliation: 'not_found',
+            pending: ['status'],
+          });
+        }
         if (index >= 0) {
-          acceptances[index] = {
+          const confirmed = {
             ...acceptances[index]!,
             writeback: {
-              state: 'applied',
+              state: 'applied' as const,
               at: new Date(this.now()).toISOString(),
               commentId: found.id,
             },
+          };
+          const now = new Date(this.now()).toISOString();
+          accomplishment = this.observeAccomplishTime(
+            detail,
+            now,
+            this.startedAtFor(confirmed, this.store.getClaims(record.taskId)),
+          );
+          acceptances[index] = {
+            ...confirmed,
+            // The comment is confirmed; its time lines are judged on their own.
+            summaryTimes: this.summaryTimesState(confirmed, confirmed.writeback, found),
+            accomplishTime: accomplishment,
+            ...(statusId === undefined
+              ? {}
+              : {
+                  transition: {
+                    state: 'applied' as const,
+                    at: now,
+                    status_id: statusId,
+                    detail: 'reconciled' as const,
+                  },
+                }),
           };
           await this.store.saveAcceptances(record.taskId, acceptances);
         }
@@ -2142,8 +2525,6 @@ export class PanelTeambitionCollaborationService {
         resultRef: { taskId: record.taskId, commentId: found.id },
         updatedAt: new Date(this.now()).toISOString(),
       });
-      const detail = await access.readTask(record.externalId);
-      access.assertGrantUnchanged();
       return this.buildView({
         access,
         caller: access.caller,
@@ -2157,6 +2538,7 @@ export class PanelTeambitionCollaborationService {
         acceptance: this.store
           .getAcceptances(record.taskId)
           .find((item) => item.requestId === request.requestId),
+        accomplishObservation: accomplishment,
       });
     }
     // Local-only writes and dependency writes are confirmed from the state they
@@ -2543,6 +2925,8 @@ export class PanelTeambitionCollaborationService {
     includeChildren: boolean;
     readinessMode: 'full' | 'snapshot' | 'candidate';
     acceptance?: TeambitionAcceptanceRecord;
+    /** Overrides the completion time derived from `detail` (complete path). */
+    accomplishObservation?: TeambitionAccomplishObservation;
     attachments?: TeambitionAttachmentRecord[];
     includeContent?: boolean;
     remoteComments?: TeambitionIssueView['issue']['comments'];
@@ -2556,10 +2940,25 @@ export class PanelTeambitionCollaborationService {
     const acceptances = this.store.getAcceptances(input.record.taskId);
     const ownAcceptance =
       input.acceptance ??
-      acceptances.find(
-        (item) => item.agentId === input.agentId && item.userId === input.userId,
-      ) ??
-      null;
+      this.latestAcceptance(acceptances, input.agentId, input.userId, activeClaim);
+    // The start of the execution this view reports: the current claim, or
+    // the one the reported acceptance belongs to. Older records without a
+    // matching claim have no known start.
+    const agentStartedAt = ownAcceptance
+      ? this.startedAtFor(ownAcceptance, claims)
+      : activeClaim?.claimedAt ?? null;
+    const agentCompletedAt = ownAcceptance?.submittedAt ?? null;
+    const viewedAt = new Date(this.now()).toISOString();
+    // Only a detail that carries the field says anything about the
+    // Teambition completion time; a missing field is unknown, never a
+    // cached observation (the trace keeps earlier ones). The complete path
+    // passes its own read-back.
+    const accomplishment =
+      input.accomplishObservation ??
+      this.observeAccomplishTime(input.detail, viewedAt, agentStartedAt);
+    const summaryTimes: TeambitionSummaryTimesState = ownAcceptance?.summaryTimes ?? {
+      state: 'not_written',
+    };
     const mapped = this.stageFor(input.detail, input.access?.scope ?? null);
     const stage = mapped.stage ?? workItem?.stage ?? 'todo';
     const readiness = input.access
@@ -2598,6 +2997,20 @@ export class PanelTeambitionCollaborationService {
       warnings.push('TB_ATTACHMENT_WRITE_UNSUPPORTED');
     }
     if (ownAcceptance?.writeback.state === 'indeterminate') warnings.push('TB_WRITE_INDETERMINATE');
+    if (agentStartedAt) warnings.push('TB_ACTUAL_START_UNSUPPORTED');
+    if (accomplishment.state === 'invalid') warnings.push('TB_ACCOMPLISH_TIME_INVALID');
+    if (accomplishment.state === 'unavailable') warnings.push('TB_ACCOMPLISH_TIME_UNAVAILABLE');
+    if (accomplishment.reason === 'before_agent_start') {
+      warnings.push('TB_ACCOMPLISH_TIME_BEFORE_START');
+    }
+    if (summaryTimes.state === 'unverified') warnings.push('TB_SUMMARY_TIMES_UNVERIFIED');
+    const transition = ownAcceptance?.transition;
+    if (transition && transition.state !== 'applied') {
+      warnings.push(`TB_COMPLETION_TRANSITION_${transition.state.toUpperCase()}`);
+    }
+    if (transition?.state === 'applied' && accomplishment.state === 'not_set') {
+      warnings.push('TB_ACCOMPLISH_TIME_NOT_SET');
+    }
     if (attachments.remote.some((item) => item.state === 'indeterminate')) {
       warnings.push('TB_ATTACHMENT_INDETERMINATE');
     }
@@ -2627,6 +3040,7 @@ export class PanelTeambitionCollaborationService {
         is_archived: input.detail.isArchived ?? false,
         start_date: input.detail.startDate ?? null,
         due_date: input.detail.dueDate ?? null,
+        accomplish_time: accomplishment.state === 'observed' ? accomplishment.value : null,
         // Only a live Teambition read can establish the remote stage. Local
         // records never do, so `work_item.stage` cannot be mistaken for it.
         mapped_stage: input.access ? mapped.stage : null,
@@ -2706,11 +3120,39 @@ export class PanelTeambitionCollaborationService {
       acceptance: ownAcceptance
         ? {
             state: 'accepted',
+            started_at: agentStartedAt,
             submitted_at: ownAcceptance.submittedAt,
             items: ownAcceptance.items,
             writeback: ownAcceptance.writeback,
+            transition: transition ?? {
+              state: 'skipped',
+              at: ownAcceptance.submittedAt,
+              status_id: null,
+              detail: 'not_attempted',
+            },
           }
         : null,
+      execution: {
+        agent_started_at: agentStartedAt,
+        agent_completed_at: agentCompletedAt,
+        timezone: 'UTC',
+        teambition: {
+          actual_start: { state: 'unsupported', reason: 'teambition_no_actual_start_field' },
+          actual_end: {
+            state: accomplishment.state,
+            value: accomplishment.value,
+            ...(accomplishment.reason === undefined ? {} : { reason: accomplishment.reason }),
+            checked_at: accomplishment.checkedAt,
+          },
+          summary_times: {
+            state: summaryTimes.state,
+            ...(summaryTimes.detail === undefined ? {} : { detail: summaryTimes.detail }),
+            ...(summaryTimes.commentId === undefined
+              ? {}
+              : { comment_id: summaryTimes.commentId }),
+          },
+        },
+      },
       attachments,
       trace,
       warnings,
@@ -3295,6 +3737,7 @@ export class PanelTeambitionCollaborationService {
       claims: claims.map((claim) => ({
         agent_id: claim.agentId,
         state: claim.state,
+        claimed_at: claim.claimedAt,
         at: claim.updatedAt,
         ...(claim.release
           ? {
@@ -3315,10 +3758,18 @@ export class PanelTeambitionCollaborationService {
         )
         .map((acceptance) => ({
           agent_id: acceptance.agentId,
+          ...(acceptance.startedAt === undefined ? {} : { started_at: acceptance.startedAt }),
           at: acceptance.submittedAt,
           writeback: acceptance.writeback.state,
           evidence: acceptance.evidence,
           items: acceptance.items,
+          ...(acceptance.accomplishTime === undefined
+            ? {}
+            : { accomplish_time: acceptance.accomplishTime }),
+          ...(acceptance.summaryTimes === undefined
+            ? {}
+            : { summary_times: acceptance.summaryTimes }),
+          ...(acceptance.transition === undefined ? {} : { transition: acceptance.transition }),
         })),
       operations: operations.map((receipt) => ({
         operation: receipt.operation,
@@ -3711,9 +4162,140 @@ export class PanelTeambitionCollaborationService {
     return this.store.getAttachments(record.taskId);
   }
 
+  /**
+   * Classify Teambition's `accomplishTime` as last read. Nothing here is
+   * written back: the value only exists once Teambition's own completion
+   * flow has run.
+   */
+  private observeAccomplishTime(
+    detail: TeambitionTaskDetail,
+    checkedAt: string | null,
+    agentStartedAt: string | null,
+  ): TeambitionAccomplishObservation {
+    const raw = detail.accomplishTime;
+    if (raw === undefined) {
+      return {
+        state: 'unknown',
+        value: null,
+        reason: 'accomplish_time_not_in_detail',
+        checkedAt: null,
+      };
+    }
+    if (raw === null || raw === '') {
+      return { state: 'not_set', value: null, reason: 'teambition_not_accomplished', checkedAt };
+    }
+    // `Date.parse` normalises days such as 30 February into March, so the
+    // calendar date is checked on its own before the value is trusted.
+    const accomplishedAt =
+      ISO_8601_WITH_OFFSET.test(raw) && isCalendarDate(raw) ? Date.parse(raw) : Number.NaN;
+    if (!Number.isFinite(accomplishedAt)) {
+      return { state: 'invalid', value: null, reason: 'unparseable', checkedAt };
+    }
+    const startedAt = agentStartedAt === null ? Number.NaN : Date.parse(agentStartedAt);
+    return {
+      state: 'observed',
+      value: raw,
+      ...(Number.isFinite(startedAt) && accomplishedAt < startedAt
+        ? { reason: 'before_agent_start' }
+        : {}),
+      checkedAt,
+    };
+  }
+
+  /** The two Agent time lines of one acceptance comment, read through the official envelope. */
+  private summaryTimesOf(comment: TeambitionCommentView): {
+    startedAt: string | null;
+    completedAt: string | null;
+  } {
+    const text = parseTeambitionCommentContent(comment.content)?.comment ?? comment.content;
+    let startedAt: string | null = null;
+    let completedAt: string | null = null;
+    for (const line of text.split(/\r?\n/)) {
+      if (line.startsWith(SUMMARY_START_LINE)) startedAt = line.slice(SUMMARY_START_LINE.length).trim();
+      else if (line.startsWith(SUMMARY_END_LINE)) {
+        completedAt = line.slice(SUMMARY_END_LINE.length).trim();
+      }
+    }
+    return { startedAt, completedAt };
+  }
+
+  /**
+   * Whether the summary time lines were verified on Teambition. A confirmed
+   * comment only counts when both lines equal the local records; a comment
+   * id or marker by itself proves nothing about the times.
+   */
+  private summaryTimesState(
+    acceptance: Pick<TeambitionAcceptanceRecord, 'startedAt' | 'submittedAt'>,
+    writeback: TeambitionAcceptanceRecord['writeback'],
+    found: TeambitionCommentView | null,
+  ): TeambitionSummaryTimesState {
+    if (writeback.state === 'disabled') return { state: 'disabled', detail: 'write_disabled' };
+    if (writeback.state !== 'applied' || !found) {
+      return { state: 'indeterminate', detail: writeback.detail ?? writeback.state };
+    }
+    if (!acceptance.startedAt) {
+      return { state: 'unverified', detail: 'local_start_missing', commentId: found.id };
+    }
+    const times = this.summaryTimesOf(found);
+    if (times.startedAt !== acceptance.startedAt || times.completedAt !== acceptance.submittedAt) {
+      return {
+        state: 'unverified',
+        detail:
+          times.startedAt === null && times.completedAt === null
+            ? 'time_lines_missing'
+            : 'time_lines_mismatch',
+        commentId: found.id,
+      };
+    }
+    return { state: 'applied', commentId: found.id };
+  }
+
+  /**
+   * The latest acceptance of this Agent and user. A claim that is active
+   * now starts a new execution, so no earlier completion is paired with it.
+   */
+  private latestAcceptance(
+    acceptances: TeambitionAcceptanceRecord[],
+    agentId: string,
+    userId: string,
+    activeClaim: TeambitionClaimRecord | null,
+  ): TeambitionAcceptanceRecord | null {
+    const own = acceptances.filter(
+      (item) => item.agentId === agentId && item.userId === userId,
+    );
+    const latest = own[own.length - 1] ?? null;
+    return activeClaim ? null : latest;
+  }
+
+  /**
+   * Start time of the execution an acceptance belongs to. Records written
+   * before the start time was kept fall back to the claim that this very
+   * acceptance closed: same Agent and user, `accepted`, and updated at the
+   * acceptance time. Without that exact claim the start is unknown.
+   */
+  private startedAtFor(
+    acceptance: TeambitionAcceptanceRecord,
+    claims: TeambitionClaimRecord[],
+  ): string | null {
+    if (acceptance.startedAt) return acceptance.startedAt;
+    for (const claim of claims) {
+      if (
+        claim.agentId === acceptance.agentId &&
+        claim.userId === acceptance.userId &&
+        claim.state === 'accepted' &&
+        claim.updatedAt === acceptance.submittedAt
+      ) {
+        return claim.claimedAt;
+      }
+    }
+    return null;
+  }
+
   private acceptanceSummary(input: {
     taskId: string;
     agentId: string;
+    startedAt: string;
+    completedAt: string;
     acceptance: TeambitionAcceptanceItem[];
     evidence: string;
     marker: string;
@@ -3721,6 +4303,8 @@ export class PanelTeambitionCollaborationService {
     const lines = [
       'Memhub Agent 验收通过',
       `Agent: ${input.agentId}`,
+      `${SUMMARY_START_LINE}${input.startedAt}`,
+      `${SUMMARY_END_LINE}${input.completedAt}`,
       `验收项: ${input.acceptance.filter((item) => item.done).length}/${input.acceptance.length}`,
       `证据: sha256:${sha256(input.evidence).slice(0, 16)}`,
       `任务: ${input.taskId}`,
@@ -4173,6 +4757,21 @@ function canonical(value: unknown): unknown {
 
 function sha256(value: string): string {
   return createHash('sha256').update(value).digest('hex');
+}
+
+/** Whether the `YYYY-MM-DD` prefix of an ISO timestamp is a real calendar date. */
+function isCalendarDate(value: string): boolean {
+  const match = /^(\d{4})-(\d{2})-(\d{2})T/.exec(value);
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const probe = new Date(Date.UTC(year, month - 1, day));
+  return (
+    probe.getUTCFullYear() === year &&
+    probe.getUTCMonth() === month - 1 &&
+    probe.getUTCDate() === day
+  );
 }
 
 function isIndeterminate(error: unknown): boolean {

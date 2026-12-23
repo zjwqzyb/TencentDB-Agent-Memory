@@ -594,10 +594,17 @@ def teambition_write(request, binding, operation, external_issue, bound_task):
             )
         if not isinstance(issue.get("evidence"), str) or not issue["evidence"].strip():
             raise TaskRequestRejected("complete requires issue.evidence")
-        if set(issue) - {"acceptance", "evidence"}:
+        if set(issue) - {"acceptance", "evidence", "status_id"}:
             raise TaskRequestRejected(
-                "complete accepts only issue.acceptance and issue.evidence"
+                "complete accepts only issue.acceptance, issue.evidence and issue.status_id"
             )
+        if "status_id" in issue and (
+            not isinstance(issue["status_id"], str)
+            or not issue["status_id"].strip()
+            or len(issue["status_id"]) > 200
+            or any(character.isspace() for character in issue["status_id"])
+        ):
+            raise TaskRequestRejected("Invalid issue.status_id")
     if (
         operation == "claim"
         and bound_task is not None
