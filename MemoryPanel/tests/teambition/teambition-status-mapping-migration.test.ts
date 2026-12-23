@@ -267,6 +267,19 @@ describe('Teambition status mapping migration service', () => {
       requestId: 'draft-team-a',
     });
     expect(replayA).toMatchObject({ state: 'draft', draft_status_map: teamAMap });
+
+    const readBackA = await service.viewForMigration({
+      instanceId: INSTANCE,
+      teamId: TEAM_A,
+      organizationId: ORG_ID,
+      projectId: PROJECT_ID,
+    });
+    expect(readBackA).toMatchObject({
+      state: 'draft',
+      status_map: {},
+      draft_status_map: teamAMap,
+      deployment_status_map: teamAMap,
+    });
   });
 
   it('uses the existing shared mapping after another team publishes', async () => {
@@ -334,6 +347,20 @@ describe('Teambition status mapping migration service', () => {
         reason: 'status_not_in_shared_mapping',
       },
     ]);
+
+    const readBackB = await service.viewForMigration({
+      instanceId: INSTANCE,
+      teamId: TEAM_B,
+      organizationId: ORG_ID,
+      projectId: PROJECT_ID,
+    });
+    expect(readBackB).toMatchObject({
+      state: 'published',
+      revision: 1,
+      status_map: teamAMap,
+      draft_status_map: null,
+      deployment_status_map: teamBMap,
+    });
   });
 
   it('rejects a stale draft commit after another team publishes', async () => {
