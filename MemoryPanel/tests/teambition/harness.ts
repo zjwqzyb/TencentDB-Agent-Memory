@@ -22,9 +22,13 @@ import { serve } from '@hono/node-server';
 import { createUserTbQueryService } from '../../../MemoryCore/src/task-source/teambition/query-service.js';
 import { InstanceRegistry } from '../../src/panel/config/instance-registry.js';
 import { FileMemorySessionBindingStore } from '../../src/panel/teambition/memory-session-binding-store.js';
+import { FetchSkillKernelAdapter } from '../../src/panel/kernel/adapters/fetch-skill-kernel-adapter.js';
+import type { KernelHttpPort } from '../../src/panel/kernel/ports/kernel-http-port.js';
+import { PanelUserIdResolver } from '../../src/panel/infra/user-id-resolver.js';
 import type { PanelTeambitionConfig, PanelTeambitionTeamScope } from '../../src/panel/config/panel-config.js';
 import { respondEnvelope } from '../../src/panel/http/envelope.js';
 import { registerChatMemoryRoutes } from '../../src/panel/http/routes/chat-memory.js';
+import { registerSkillProxyRoutes } from '../../src/panel/http/routes/skill/proxy.js';
 import { registerTaskRoutes } from '../../src/panel/http/routes/task.js';
 import { registerTaskAttachmentRoutes } from '../../src/panel/http/routes/task-attachments.js';
 import { registerMetaProxyRoutes } from '../../src/panel/http/routes/meta/proxy.js';
@@ -185,6 +189,11 @@ export interface HarnessLog {
   fields?: Record<string, unknown>;
 }
 
+export interface KernelCall {
+  path: string;
+  body: Record<string, unknown>;
+}
+
 export interface HarnessServer {
   baseUrl: string;
   port: number;
@@ -326,6 +335,7 @@ export interface TeambitionHarness {
   readonly tokenBodies: URLSearchParams[];
   readonly revokedBodies: URLSearchParams[];
   readonly mcpCalls: McpCall[];
+  readonly kernelCalls: KernelCall[];
   readonly logs: HarnessLog[];
   readonly members: Set<string>;
   readonly memberStatus: Map<string, string>;
@@ -1526,6 +1536,41 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
   const memorySessionBindings = new FileMemorySessionBindingStore(
     join(directory, 'memory-session-bindings.json'),
   );
+  const kernelCalls: KernelCall[] = [];
+  const kernelApp = new Hono();
+  kernelApp.post('/v3/conversation/add', async (c) => {
+    const body = await c.req.json() as Record<string, unknown>;
+    kernelCalls.push({ path: '/v3/conversation/add', body });
+    const messages = Array.isArray(body.messages) ? body.messages : [];
+    return c.json({
+      code: 0,
+      message: 'ok',
+      request_id: c.req.header('x-request-id') ?? '',
+      data: { accepted_ids: messages.map((_, index) => `memory-${index + 1}`) },
+    });
+  });
+  kernelApp.post('/v3/skill/conversation/add', async (c) => {
+    const body = await c.req.json() as Record<string, unknown>;
+    kernelCalls.push({ path: '/v3/skill/conversation/add', body });
+    return c.json({
+      code: 0,
+      message: 'ok',
+      request_id: c.req.header('x-request-id') ?? '',
+      data: { accepted: true },
+    });
+  });
+  const kernelHttp = {
+    postEnvelope: async (path: string, body: unknown) => {
+      const response = await kernelApp.request(path, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      return response.json();
+    },
+  } as unknown as KernelHttpPort;
+  const skillKernel = new FetchSkillKernelAdapter(kernelHttp, 15_000);
+  const userIdResolver = new PanelUserIdResolver(metaKernel, logger);
   let app = buildApp();
 
   function deps(): PanelDeps {
@@ -1538,6 +1583,9 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
       instanceRegistry,
       metaKernel,
       memorySessionBindings,
+      kernelHttp,
+      skillKernel,
+      userIdResolver,
       teambition,
       logger,
     } as unknown as PanelDeps;
@@ -1559,6 +1607,7 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
     for (const path of ['/knowledge/agent-fixed', '/chat-memory/agent-fixed', '/skill/list']) {
       api.post(path, validatePanelMetaHeaders(panelDeps), emptyAssetPage);
     }
+    registerSkillProxyRoutes(api, panelDeps);
     registerChatMemoryRoutes(api, panelDeps);
     root.route(API_PREFIX, api);
     root.onError((err, c) =>
@@ -1588,6 +1637,7 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
     tokenBodies,
     revokedBodies,
     mcpCalls,
+    kernelCalls,
     logs,
     members,
     memberStatus,
