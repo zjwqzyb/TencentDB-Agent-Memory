@@ -332,7 +332,6 @@ describe('Teambition management migration boundary', () => {
       }],
       sharedStoreDirectory: shared,
       writeEnabled: true,
-      projectManagers: { 'tb-a': [PROJECT] },
       sharedTasks: [taskFixture({ id: 'mapping-boundary-task', tfsId: 'start' })],
     });
 

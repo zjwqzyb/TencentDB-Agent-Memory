@@ -21,7 +21,7 @@ const WORKFLOW_MAX_TASK_QUERIES = 50;
 const WORKFLOW_QUERY_BATCH_SIZE = 5;
 const WORKFLOW_VERIFICATION_TIMEOUT_MS = 10_000;
 
-export type TeambitionProjectManagementVerifier = (input: {
+export type TeambitionProjectEligibilityVerifier = (input: {
   caller: TeambitionCaller;
   access: TeambitionAuthorizedAccess;
   tbUserId: string;
@@ -116,7 +116,7 @@ export class PanelTeambitionStatusMappingService {
     store: FileTeambitionStatusMappingStore;
     context: (caller: TeambitionCaller) => Promise<TeambitionStatusMappingContext>;
     access: (caller: TeambitionCaller) => Promise<TeambitionAuthorizedAccess>;
-    projectManagementVerifier?: TeambitionProjectManagementVerifier;
+    projectEligibilityVerifier: TeambitionProjectEligibilityVerifier;
     now?: () => number;
   }) {}
 
@@ -735,22 +735,15 @@ export class PanelTeambitionStatusMappingService {
     if (Object.keys(statusMap).length > 0) {
       await this.verifyWorkflowStatuses(access, projectId, statusMap);
     }
-    if (!this.deps.projectManagementVerifier) {
-      throw new PanelTeambitionError('TB_PROJECT_MANAGEMENT_UNVERIFIED', 403, 'request_failed', {
-        reason: 'project_management_evidence_unavailable',
-      });
-    }
-    const verified = await this.deps.projectManagementVerifier({
+    const eligible = await this.deps.projectEligibilityVerifier({
       caller,
       access,
       tbUserId: access.authorization.tbUserId,
       organizationId,
       projectId,
     });
-    if (!verified) {
-      throw new PanelTeambitionError('TB_PROJECT_MANAGEMENT_UNVERIFIED', 403, 'request_failed', {
-        reason: 'project_management_permission_not_granted',
-      });
+    if (!eligible) {
+      throw new PanelTeambitionError('TB_PROJECT_NOT_AUTHORIZED', 403);
     }
     const currentContext = await this.deps.context(caller);
     this.assertContextUnchanged(initialContext, currentContext, organizationId, projectId);

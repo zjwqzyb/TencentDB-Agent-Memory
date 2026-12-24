@@ -42,7 +42,6 @@ function pageHarness(options: {
     scopes: [],
     configurationStorePath: options.configurationStorePath,
     grantStorePath: options.grantStorePath,
-    projectManagers: { 'tb-a': [PROJECT] },
     sharedTasks: [
       taskFixture({ id: 'task-leave', projectId: PROJECT, tfsId: 'start' }),
     ],
@@ -864,7 +863,6 @@ describe('Teambition change impact preview', () => {
       configurationStorePath: created.config.configurationStorePath,
       grantStorePath: created.grantPath,
       sharedStoreDirectory: created.directory,
-      projectManagers: { 'tb-a': [PROJECT] },
       sharedTasks: [
         taskFixture({ id: 'task-leave', projectId: PROJECT, tfsId: 'start' }),
       ],

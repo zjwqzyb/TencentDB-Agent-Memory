@@ -370,7 +370,8 @@ async (page) => {
   check(await page.getByRole('dialog').locator('.tb-status-mapping-review-list li').count() === 3, 'draft publication reviews all three mapping rows');
   check(await page.getByRole('button', { name: '返回编辑', exact: true }).isVisible(), 'draft publication can return to editing');
   check(await page.getByRole('button', { name: '确认发布共享映射', exact: true }).isVisible(), 'draft publication confirmation is visible');
-  check(await page.getByRole('dialog').getByText(/团队和 TB 项目管理权限/).isVisible(), 'draft publication explains dual management permission');
+  check(await page.getByRole('dialog').getByText(/仅当前 Memhub 团队的有效所有者或管理员可发布/).isVisible(), 'draft publication explains the Memhub-only management permission');
+  check(await page.getByRole('dialog').getByText(/使用你的 TB 授权核对工作流状态/).isVisible(), 'draft publication retains Teambition workflow authorization');
   await page.screenshot({ path: 'output/playwright/tb64/deployment-migration-draft-publish.png', fullPage: true, animations: 'disabled' });
   await qa('other-team-publish');
   await page.getByRole('button', { name: '确认发布共享映射', exact: true }).click();

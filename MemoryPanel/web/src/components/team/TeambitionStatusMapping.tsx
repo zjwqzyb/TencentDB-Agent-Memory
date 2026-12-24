@@ -51,12 +51,12 @@ export interface TeambitionStatusMappingPublished {
 
 const ERROR_TEXT: Record<string, [string, string]> = {
   TB_MANAGEMENT_FORBIDDEN: [
-    '当前账号没有有效团队管理权限，发布已拒绝，原共享映射保持不变。',
-    'You do not have active team management permission. Publication was rejected and the active shared mapping is unchanged.',
+    '仅当前 Memhub 团队的有效所有者或管理员可发布。发布已拒绝，原共享映射保持不变。',
+    'Only an active owner or administrator of the current Memhub team can publish. Publication was rejected and the active shared mapping is unchanged.',
   ],
   TB_PROJECT_MANAGEMENT_UNVERIFIED: [
-    '无法核验当前账号同时具有该 TB 项目的管理权限。项目查看或任务编辑权限不足以发布，当前部署也可能尚无可靠的权限证明接口。原共享映射保持不变。',
-    'The service cannot verify that you also manage this Teambition project. Project viewing or task editing is insufficient, and this deployment may not yet have reliable management evidence. The active shared mapping is unchanged.',
+    '上次发布未通过旧版权限校验，原共享映射保持不变。请返回编辑，重新核对映射后再发布。',
+    'The previous publication failed a legacy permission check, and the active shared mapping is unchanged. Return to editing, review the mapping again, and then publish.',
   ],
   TB_STATUS_WORKFLOW_UNVERIFIED: [
     '服务端无法按实际工作流核对全部状态 ID。请核对真实状态 ID 后重试，原共享映射保持不变。',
@@ -539,8 +539,8 @@ export default function TeambitionStatusMapping({
       )}
       {!view.can_manage && (
         <Alert type="info">{w(
-          '你可以查看共享状态映射，但不能修改。发布要求同一人兼具有效团队管理权限和可核验的 TB 项目管理权限。',
-          'You can view the shared status mapping, but cannot modify it. Publication requires one person to have active team management and verifiable Teambition project management permissions.',
+          '你可以查看共享状态映射，但不能修改。仅当前 Memhub 团队的有效所有者或管理员可发布。',
+          'You can view the shared status mapping, but cannot modify it. Only an active owner or administrator of the current Memhub team can publish.',
         )}</Alert>
       )}
       {view.management_source === 'deployment' && (
@@ -552,8 +552,8 @@ export default function TeambitionStatusMapping({
       {view.can_manage && view.management_source === 'page' && !editing && (
         <p className="_memory-status-mapping-permission">
           {w(
-            '发布时由服务端按实际工作流核对状态 ID，并重新核验团队与 TB 项目管理权限。无法证明管理权限时会拒绝发布。',
-            'Publication verifies status IDs against the actual workflow and rechecks team and Teambition project management on the server. Publication is rejected when management cannot be proven.',
+            '发布会影响关联此项目的所有团队。仅当前 Memhub 团队的有效所有者或管理员可发布。系统将使用你的 TB 授权核对工作流状态。',
+            'Publication affects every team linked to this project. Only an active owner or administrator of the current Memhub team can publish. The system will use your Teambition authorization to verify workflow statuses.',
           )}
         </p>
       )}
@@ -775,8 +775,8 @@ export default function TeambitionStatusMapping({
                 '其他团队已先发布共享映射。本次只核对旧迁移草稿与现有规则的差异并采用现有共享映射，不会再次提交旧草稿。',
                 'Another team published the shared mapping first. This review only adopts the active shared mapping and never resubmits the old migration draft.',
               ) : w(
-                '发布会改变本实例内当前项目的全部关联团队对阶段的判断。服务端将核验实际工作流状态 ID，以及你同时具备的团队和 TB 项目管理权限。',
-                'Publication changes stage interpretation for every team linked to this project in this instance. The server verifies actual workflow status IDs and your team and Teambition project management permissions.',
+                '发布会影响关联此项目的所有团队。仅当前 Memhub 团队的有效所有者或管理员可发布。系统将使用你的 TB 授权核对工作流状态。',
+                'Publication affects every team linked to this project. Only an active owner or administrator of the current Memhub team can publish. The system will use your Teambition authorization to verify workflow statuses.',
               )}</Alert>
               <p className="tb-status-mapping-review-revision">
                 {w(

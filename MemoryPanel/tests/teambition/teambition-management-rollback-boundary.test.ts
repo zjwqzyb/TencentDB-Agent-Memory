@@ -365,7 +365,6 @@ describe('Teambition management rollback boundary', () => {
         statusMap: DEPLOYMENT_MAPPING,
       }],
       writeEnabled: true,
-      projectManagers: { 'tb-a': [PROJECT] },
       sharedTasks: [
         taskFixture({ id: 'task-leaving-claim', projectId: PROJECT, tfsId: 'start' }),
       ],

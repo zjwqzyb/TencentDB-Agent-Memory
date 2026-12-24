@@ -142,7 +142,6 @@ describe('Teambition mixed management migration', () => {
       sharedStoreDirectory: shared,
       writeEnabled: true,
       sharedTasks: tasks,
-      projectManagers: { 'tb-a': [PROJECT] },
     });
     const deployment = createTeambitionHarness({
       teamId: 'team-b',

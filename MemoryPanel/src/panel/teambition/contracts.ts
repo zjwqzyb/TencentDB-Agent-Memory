@@ -95,8 +95,6 @@ export function parseTeambitionTokenScopes(
 export const TEAMBITION_READ_ONLY_TOOLS = new Set([
   'teambition.user.me',
   'teambition.project.query',
-  'teambition.project.member-query',
-  'teambition.project.role-query',
   'teambition.project.task-query',
   'teambition.task.query',
   /** Full workflow statuses for one task; read-only input for status mapping validation. */

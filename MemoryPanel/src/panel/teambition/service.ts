@@ -100,10 +100,9 @@ import {
 import { FileTeambitionStatusMappingStore } from './status-mapping-store.js';
 import {
   PanelTeambitionStatusMappingService,
-  type TeambitionProjectManagementVerifier,
   type TeambitionStatusMappingContext,
 } from './status-mapping-service.js';
-import { createTeambitionProjectManagementVerifier } from './project-management-verifier.js';
+import { createTeambitionProjectEligibilityVerifier } from './project-eligibility-verifier.js';
 
 interface ManagementMigrationProjectCheckState {
   check: TeambitionManagementMigrationProjectCheck;
@@ -231,12 +230,6 @@ export interface PanelTeambitionDependencies {
   attachmentRoot?: string;
   /** Replaces the official write adapter, e.g. with a simulated one in tests. */
   writeFactory?: TeambitionWriteServiceFactory;
-  /**
-   * Server-side proof that the authenticated TB user may manage the target
-   * project. Production may leave this unset until a reliable official
-   * capability exists; the mapping publisher then refuses by default.
-   */
-  projectManagementVerifier?: TeambitionProjectManagementVerifier;
 }
 
 export class PanelTeambitionService {
@@ -252,7 +245,6 @@ export class PanelTeambitionService {
   private readonly bindingStoreOverride?: TeambitionBindingStore;
   private readonly attachmentRoot: string;
   private readonly writeFactory?: TeambitionWriteServiceFactory;
-  private readonly projectManagementVerifier?: TeambitionProjectManagementVerifier;
   private collaborationInstance?: PanelTeambitionCollaborationService;
   private statusDefaultsInstance?: PanelTeambitionStatusDefaultsService;
   private statusMappingInstance?: PanelTeambitionStatusMappingService;
@@ -287,8 +279,6 @@ export class PanelTeambitionService {
     this.bindingStoreOverride = dependencies.bindingStore;
     this.attachmentRoot = dependencies.attachmentRoot ?? './data/task-attachments';
     this.writeFactory = dependencies.writeFactory;
-    this.projectManagementVerifier = dependencies.projectManagementVerifier
-      ?? createTeambitionProjectManagementVerifier();
     try {
       this.resolvedConfig = this.config.enabled ? resolveConfig(this.config) : null;
     } catch {
@@ -388,7 +378,7 @@ export class PanelTeambitionService {
       store: this.statusMappingStore,
       context: (caller) => this.statusMappingContext(caller),
       access: (caller) => this.authorizedAccess(caller),
-      projectManagementVerifier: this.projectManagementVerifier,
+      projectEligibilityVerifier: createTeambitionProjectEligibilityVerifier(),
       now: this.now,
     });
     return this.statusMappingInstance;
