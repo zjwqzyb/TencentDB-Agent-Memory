@@ -54,7 +54,6 @@ async function handle(message: WorkerMessage): Promise<void> {
       instanceId: INSTANCE,
       teamId: message.teamId,
       scopes: [],
-      projectManagers: { 'tb-a': [PROJECT] },
       configurationStorePath: message.configurationStorePath,
       sharedStoreDirectory: message.sharedStoreDirectory,
       sharedTasks: [

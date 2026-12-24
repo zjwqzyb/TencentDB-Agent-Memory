@@ -115,11 +115,16 @@ describe('Teambition shared status mapping', () => {
     void TEAM;
   });
 
-  it('refuses publication when project management cannot be proven', async () => {
+  it('refuses publication when the project is unavailable', async () => {
     const h = harness();
     await activate(h);
     await h.callback(await h.start('a'));
     h.setAvailableStatuses('task-tb-a', ['start', 'done', 'cancelled']);
+    h.projects.set(PROJECT, {
+      name: 'Project A',
+      isArchived: true,
+      isSuspended: false,
+    });
 
     const result = await h.post('admin/status-mapping/publish', 'a', {
       expected_revision: 0,
@@ -128,7 +133,7 @@ describe('Teambition shared status mapping', () => {
     });
 
     expect(result.response.status).toBe(403);
-    expect(result.body.message).toBe('TB_PROJECT_MANAGEMENT_UNVERIFIED');
+    expect(result.body.message).toBe('TB_PROJECT_NOT_AUTHORIZED');
     const after = await h.post('status-mapping', 'a', {});
     expect(after.body.data).toMatchObject({ published: false, revision: 0, status_map: {} });
     const audit = await h.post('admin/status-mapping/audit', 'a', {
@@ -140,7 +145,7 @@ describe('Teambition shared status mapping', () => {
         request_id: 'mapping-unverified',
         action: 'publish',
         result: 'failed',
-        error_code: 'TB_PROJECT_MANAGEMENT_UNVERIFIED',
+        error_code: 'TB_PROJECT_NOT_AUTHORIZED',
       }),
     ]);
   });
@@ -152,20 +157,6 @@ describe('Teambition shared status mapping', () => {
       name: 'Project A',
       isArchived: false,
       isSuspended: false,
-      members: [{
-        id: 'project-member-a',
-        userId: 'tb-a',
-        role: 2,
-        roleIds: ['role-owner'],
-      }],
-      roles: [{
-        id: 'role-owner',
-        level: 2,
-        isDefaultRole: false,
-        name: 'Owner',
-        originalId: 'owner',
-        permissions: {},
-      }],
     });
     await activate(h);
     await h.callback(await h.start('a'));
@@ -192,8 +183,8 @@ describe('Teambition shared status mapping', () => {
     const tools = h.mcpCalls.map((call) => call.tool);
     expect(tools).toContain('teambition.task.tfs-query');
     expect(tools).toContain('teambition.project.query');
-    expect(tools).toContain('teambition.project.member-query');
-    expect(tools).toContain('teambition.project.role-query');
+    expect(tools).not.toContain('teambition.project.member-query');
+    expect(tools).not.toContain('teambition.project.role-query');
     expect(tools).not.toContain('teambition.task.tfs-available');
   });
 
@@ -204,20 +195,6 @@ describe('Teambition shared status mapping', () => {
       name: 'Project A',
       isArchived: false,
       isSuspended: false,
-      members: [{
-        id: 'project-member-a',
-        userId: 'tb-a',
-        role: 2,
-        roleIds: ['role-owner'],
-      }],
-      roles: [{
-        id: 'role-owner',
-        level: 2,
-        isDefaultRole: false,
-        name: 'Owner',
-        originalId: 'owner',
-        permissions: {},
-      }],
     });
     await activate(h);
     await h.callback(await h.start('a'));
@@ -248,32 +225,22 @@ describe('Teambition shared status mapping', () => {
     const tools = h.mcpCalls.map((call) => call.tool);
     expect(tools).toContain('teambition.task.tfs-query');
     expect(tools).toContain('teambition.project.query');
-    expect(tools).toContain('teambition.project.member-query');
-    expect(tools).toContain('teambition.project.role-query');
-    expect(
-      h.mcpCalls
-        .filter((call) => call.tool === 'teambition.project.member-query')
-        .map((call) => call.args),
-    ).toEqual([{ projectId: PROJECT, userId: 'tb-a' }]);
-    expect(
-      h.mcpCalls
-        .filter((call) => call.tool === 'teambition.project.role-query')
-        .map((call) => call.args),
-    ).toEqual([{ projectId: PROJECT, roleId: 'role-owner' }]);
+    expect(tools).not.toContain('teambition.project.member-query');
+    expect(tools).not.toContain('teambition.project.role-query');
     expect(tools).not.toContain('teambition.task.tfs-available');
     assertNoTeambitionWrites(h);
   });
 
-  it('rejects verification when project member evidence is absent', async () => {
+  it('rejects verification when the project is unavailable', async () => {
     const h = createTeambitionHarness({ scopes: [], writeEnabled: true });
     harnesses.push(h);
-    h.projects.set(PROJECT, {
-      name: 'Project A',
-      isArchived: false,
-      isSuspended: false,
-    });
     await activate(h);
     await h.callback(await h.start('a'));
+    h.projects.set(PROJECT, {
+      name: 'Project A',
+      isArchived: true,
+      isSuspended: false,
+    });
     h.setWorkflowStatuses('task-tb-a', [
       { id: TODO_STATUS_ID, taskflowId: 'workflow-project-a', isDeleted: false, kind: 'start', name: '未完成' },
       { id: DEV_STATUS_ID, taskflowId: 'workflow-project-a', isDeleted: false, kind: 'normal', name: '开发中' },
@@ -287,7 +254,7 @@ describe('Teambition shared status mapping', () => {
     });
 
     expect(verified.response.status).toBe(403);
-    expect(verified.body.message).toBe('TB_PROJECT_MANAGEMENT_UNVERIFIED');
+    expect(verified.body.message).toBe('TB_PROJECT_NOT_AUTHORIZED');
     const after = await h.post('status-mapping', 'a', {});
     expect(after.body.data).toEqual(before.body.data);
     const audit = await h.post('admin/status-mapping/audit', 'a', {});
@@ -302,20 +269,6 @@ describe('Teambition shared status mapping', () => {
       name: 'Project A',
       isArchived: false,
       isSuspended: false,
-      members: [{
-        id: 'project-member-a',
-        userId: 'tb-a',
-        role: 2,
-        roleIds: ['role-owner'],
-      }],
-      roles: [{
-        id: 'role-owner',
-        level: 2,
-        isDefaultRole: false,
-        name: 'Owner',
-        originalId: 'owner',
-        permissions: {},
-      }],
     });
     await activate(h);
     await h.callback(await h.start('a'));
@@ -376,16 +329,15 @@ describe('Teambition shared status mapping', () => {
     assertNoTeambitionWrites(h);
   });
 
-  it('requires one member to hold both team and project management', async () => {
-    const projectManagers: Record<string, string[]> = { 'tb-a': [PROJECT] };
+  it('allows team admins without a TB project-management role and rejects members and invalid authorization', async () => {
     const h = createTeambitionHarness({
       scopes: [],
       writeEnabled: true,
-      projectManagers,
     });
     harnesses.push(h);
     await activate(h);
     await h.callback(await h.start('a'));
+    await h.callback(await h.start('b'));
     h.setWorkflowStatuses('task-tb-a', ['start', 'dev', 'done', 'cancelled']);
     h.setWorkflowStatuses('task-tb-b', ['start', 'dev', 'done', 'cancelled']);
     const statusMap = {
@@ -403,96 +355,87 @@ describe('Teambition shared status mapping', () => {
     expect(published.response.status).toBe(200);
     expect(published.body.data).toMatchObject({ revision: 1, status_map: statusMap });
 
-    await h.callback(await h.start('b'));
-    h.memberRoles.set('usr-b', 'member');
-    projectManagers['tb-b'] = [PROJECT];
-    const onlyTbManager = await h.post('admin/status-mapping/publish', 'b', {
+    const adminWithoutTbProjectRole = await h.post('admin/status-mapping/publish', 'b', {
       expected_revision: 1,
-      request_id: 'mapping-matrix-only-tb-manager',
+      request_id: 'mapping-matrix-team-admin',
       status_map: statusMap,
     });
-    expect(onlyTbManager.response.status).toBe(403);
-    expect(onlyTbManager.body.message).toBe('TB_MANAGEMENT_FORBIDDEN');
+    expect(adminWithoutTbProjectRole.response.status).toBe(200);
+    expect(adminWithoutTbProjectRole.body.data).toMatchObject({
+      revision: 2,
+      status_map: statusMap,
+    });
+
+    h.memberRoles.set('usr-b', 'member');
+    const revokedTeamAdmin = await h.post('admin/status-mapping/publish', 'b', {
+      expected_revision: 2,
+      request_id: 'mapping-matrix-revoked-team-admin',
+      status_map: statusMap,
+    });
+    expect(revokedTeamAdmin.response.status).toBe(403);
+    expect(revokedTeamAdmin.body.message).toBe('TB_MANAGEMENT_FORBIDDEN');
 
     h.memberRoles.set('usr-b', 'admin');
-    delete projectManagers['tb-b'];
-    const onlyTeamManager = await h.post('admin/status-mapping/publish', 'b', {
-      expected_revision: 1,
-      request_id: 'mapping-matrix-only-team-manager',
-      status_map: statusMap,
-    });
-    expect(onlyTeamManager.response.status).toBe(403);
-    expect(onlyTeamManager.body.message).toBe('TB_PROJECT_MANAGEMENT_UNVERIFIED');
-
-    h.setTokenScopes(['user:read', 'project:read', 'task:read']);
+    h.setTokenLifetime(1, false);
     await h.callback(await h.start('b'));
-    const readOnlyMember = await h.post('admin/status-mapping/publish', 'b', {
-      expected_revision: 1,
-      request_id: 'mapping-matrix-read-only',
+    h.advance(2_000);
+    const expiredAuthorization = await h.post('admin/status-mapping/publish', 'b', {
+      expected_revision: 2,
+      request_id: 'mapping-matrix-expired-authorization',
       status_map: statusMap,
     });
-    expect(readOnlyMember.response.status).toBe(403);
-    expect(readOnlyMember.body.message).toBe('TB_PROJECT_MANAGEMENT_UNVERIFIED');
-
-    h.setTokenScopes(['user:read', 'project:read', 'task:read', 'task:write']);
-    await h.callback(await h.start('b'));
-    const taskEditor = await h.post('admin/status-mapping/publish', 'b', {
-      expected_revision: 1,
-      request_id: 'mapping-matrix-task-editor',
-      status_map: statusMap,
-    });
-    expect(taskEditor.response.status).toBe(403);
-    expect(taskEditor.body.message).toBe('TB_PROJECT_MANAGEMENT_UNVERIFIED');
+    expect(expiredAuthorization.response.status).toBe(403);
+    expect(expiredAuthorization.body.message).toBe('TB_NOT_CONNECTED');
 
     const after = await h.post('status-mapping', 'a', {});
     expect(after.body.data).toMatchObject({
       published: true,
-      revision: 1,
+      revision: 2,
       status_map: statusMap,
     });
     const audit = await h.post('admin/status-mapping/audit', 'a', {});
     expect(audit.response.status).toBe(200);
-    expect(audit.body.data!.items).toEqual([
-      expect.objectContaining({
-        request_id: 'mapping-matrix-published',
-        result: 'applied',
-        memhub_user_id: 'usr-a',
-        before_revision: 0,
-        after_revision: 1,
-      }),
-      expect.objectContaining({
-        request_id: 'mapping-matrix-only-tb-manager',
-        result: 'failed',
-        memhub_user_id: 'usr-b',
-        error_code: 'TB_MANAGEMENT_FORBIDDEN',
-        before_revision: 1,
-        after_revision: 1,
-      }),
-      expect.objectContaining({
-        request_id: 'mapping-matrix-only-team-manager',
-        result: 'failed',
-        memhub_user_id: 'usr-b',
-        error_code: 'TB_PROJECT_MANAGEMENT_UNVERIFIED',
-        before_revision: 1,
-        after_revision: 1,
-      }),
-      expect.objectContaining({
-        request_id: 'mapping-matrix-read-only',
-        result: 'failed',
-        memhub_user_id: 'usr-b',
-        error_code: 'TB_PROJECT_MANAGEMENT_UNVERIFIED',
-        before_revision: 1,
-        after_revision: 1,
-      }),
-      expect.objectContaining({
-        request_id: 'mapping-matrix-task-editor',
-        result: 'failed',
-        memhub_user_id: 'usr-b',
-        error_code: 'TB_PROJECT_MANAGEMENT_UNVERIFIED',
-        before_revision: 1,
-        after_revision: 1,
-      }),
-    ]);
+    expect(audit.body.data!.items).toHaveLength(4);
+    expect(audit.body.data!.items.map((item) => item.request_id)).toEqual(expect.arrayContaining([
+      'mapping-matrix-published',
+      'mapping-matrix-team-admin',
+      'mapping-matrix-revoked-team-admin',
+      'mapping-matrix-expired-authorization',
+    ]));
+    expect(audit.body.data!.items).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          request_id: 'mapping-matrix-published',
+          result: 'applied',
+          memhub_user_id: 'usr-a',
+          before_revision: 0,
+          after_revision: 1,
+        }),
+        expect.objectContaining({
+          request_id: 'mapping-matrix-team-admin',
+          result: 'applied',
+          memhub_user_id: 'usr-b',
+          before_revision: 1,
+          after_revision: 2,
+        }),
+        expect.objectContaining({
+          request_id: 'mapping-matrix-revoked-team-admin',
+          result: 'failed',
+          memhub_user_id: 'usr-b',
+          error_code: 'TB_MANAGEMENT_FORBIDDEN',
+          before_revision: 2,
+          after_revision: 2,
+        }),
+        expect.objectContaining({
+          request_id: 'mapping-matrix-expired-authorization',
+          result: 'failed',
+          memhub_user_id: 'usr-b',
+          error_code: 'TB_NOT_CONNECTED',
+          before_revision: 2,
+          after_revision: 2,
+        }),
+      ]),
+    );
   });
 
   it('rejects a request id reused by another team or member', async () => {
@@ -504,7 +447,6 @@ describe('Teambition shared status mapping', () => {
       writeEnabled: true,
       sharedTasks,
       sharedStoreDirectory: shared,
-      projectManagers: { 'tb-a': [PROJECT], 'tb-b': [PROJECT] },
     });
     const second = createTeambitionHarness({
       scopes: [],
@@ -512,7 +454,6 @@ describe('Teambition shared status mapping', () => {
       sharedTasks,
       sharedStoreDirectory: shared,
       teamId: 'team-b',
-      projectManagers: { 'tb-b': [PROJECT] },
     });
     harnesses.push(first, second);
     await activate(first);
@@ -567,7 +508,6 @@ describe('Teambition shared status mapping', () => {
     const h = createTeambitionHarness({
       scopes: [],
       writeEnabled: true,
-      projectManagers: { 'tb-a': [PROJECT] },
     });
     harnesses.push(h);
     await activate(h);
@@ -611,7 +551,6 @@ describe('Teambition shared status mapping', () => {
     const h = createTeambitionHarness({
       scopes: [],
       writeEnabled: true,
-      projectManagers: { 'tb-a': [PROJECT] },
     });
     harnesses.push(h);
     await activate(h);
@@ -667,7 +606,6 @@ describe('Teambition shared status mapping', () => {
       writeEnabled: true,
       sharedTasks,
       sharedStoreDirectory: shared,
-      projectManagers: { 'tb-a': [PROJECT] },
     });
     const second = createTeambitionHarness({
       scopes: [],
@@ -776,13 +714,11 @@ describe('Teambition shared status mapping', () => {
       scopes: [],
       writeEnabled: true,
       sharedStoreDirectory: shared,
-      projectManagers: { 'tb-a': [PROJECT] },
     });
     const second = createTeambitionHarness({
       scopes: [],
       writeEnabled: true,
       sharedStoreDirectory: shared,
-      projectManagers: { 'tb-b': [PROJECT] },
       teamId: 'team-b',
     });
     harnesses.push(first, second);
@@ -849,7 +785,6 @@ describe('Teambition shared status mapping', () => {
     const h = createTeambitionHarness({
       scopes: [],
       writeEnabled: true,
-      projectManagers: { 'tb-a': [PROJECT] },
     });
     harnesses.push(h);
     await activate(h);
@@ -904,7 +839,6 @@ describe('Teambition shared status mapping', () => {
   it('keeps a deployment-managed team out of the shared publisher', async () => {
     const h = createTeambitionHarness({
       writeEnabled: true,
-      projectManagers: { 'tb-a': [PROJECT] },
       scopes: [{
         teamId: TEAM,
         organizationId: ORG,

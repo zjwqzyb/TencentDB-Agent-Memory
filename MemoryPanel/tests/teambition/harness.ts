@@ -89,26 +89,6 @@ export interface TbProjectFixture {
   organizationId?: string;
   /** Teambition user ids that can see this project. Undefined means everyone. */
   accessibleTo?: string[];
-  /** Project members returned by `teambition.project.member-query`. */
-  members?: TbProjectMemberFixture[];
-  /** Project roles returned by `teambition.project.role-query`. */
-  roles?: TbProjectRoleFixture[];
-}
-
-export interface TbProjectMemberFixture {
-  id: string;
-  userId: string;
-  role: number;
-  roleIds: string[];
-}
-
-export interface TbProjectRoleFixture {
-  id: string;
-  level: number;
-  isDefaultRole: boolean;
-  name: string;
-  originalId: string;
-  permissions: Record<string, unknown>;
 }
 
 export interface TbTaskflowStatusFixture {
@@ -250,11 +230,6 @@ export interface HarnessOptions {
   migrationPath?: string;
   /** Replaces the official write adapter around the same simulated MCP. */
   writeFactory?: TeambitionWriteServiceFactory;
-  /**
-   * Simulated TB project-management role data. The verifier is server-side
-   * and keyed by the authenticated TB user id; callers never self-report it.
-   */
-  projectManagers?: Record<string, string[]>;
 }
 
 export function taskFixture(overrides: Partial<TbTaskFixture> = {}): TbTaskFixture {
@@ -959,22 +934,6 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
               }],
             };
           }
-        } else if (tool === 'teambition.project.member-query') {
-          const project = projects.get(String(args.projectId));
-          const member = project?.members?.find((item) => item.userId === args.userId);
-          structuredContent = {
-            code: 200,
-            errorCode: '',
-            errorMessage: '',
-            nextPageToken: '',
-            result: member ? [{ ...member }] : [],
-          };
-        } else if (tool === 'teambition.project.role-query') {
-          const project = projects.get(String(args.projectId));
-          const role = project?.roles?.find((item) => item.id === args.roleId);
-          structuredContent = {
-            result: role ? [{ ...role }] : [],
-          };
         } else if (tool === 'teambition.project.task-query') {
           const pageSize = Number(args.pageSize);
           if (!Number.isInteger(pageSize) || pageSize < 1) {
@@ -1673,10 +1632,6 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
     now: () => clock.now,
     attachmentRoot: join(directory, 'attachments'),
     writeFactory: options.writeFactory,
-    projectManagementVerifier: options.projectManagers === undefined
-      ? undefined
-      : async ({ tbUserId, projectId }) =>
-          options.projectManagers?.[tbUserId]?.includes(projectId) ?? false,
   });
   let server: HarnessServer | undefined;
   let httpServer: ReturnType<typeof serve> | undefined;
@@ -1936,10 +1891,6 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
         now: () => clock.now,
         attachmentRoot: join(directory, 'attachments'),
         writeFactory: options.writeFactory,
-        projectManagementVerifier: options.projectManagers === undefined
-          ? undefined
-          : async ({ tbUserId, projectId }) =>
-              options.projectManagers?.[tbUserId]?.includes(projectId) ?? false,
       });
       config = nextConfig;
       teambition = nextService;

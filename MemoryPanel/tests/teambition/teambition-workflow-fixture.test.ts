@@ -30,7 +30,7 @@ type WorkflowFixture = {
     name: string;
     user: HarnessUser;
     team_role: 'admin' | 'member';
-    tb_manager: boolean;
+    project_state?: 'archived' | 'wrong_organization';
     token_scopes?: string[];
     token_lifetime_seconds?: number;
     token_refresh?: boolean;
@@ -87,13 +87,10 @@ async function activate(h: TeambitionHarness): Promise<void> {
   expect(activated.response.status).toBe(200);
 }
 
-async function createActivatedHarness(
-  projectManagers: Record<string, string[]>,
-): Promise<TeambitionHarness> {
+async function createActivatedHarness(): Promise<TeambitionHarness> {
   const h = createTeambitionHarness({
     scopes: [],
     writeEnabled: true,
-    projectManagers,
   });
   harnesses.push(h);
   await activate(h);
@@ -134,12 +131,17 @@ describe('Teambition workflow fixture', () => {
 
   it('enforces the fixture permission matrix for shared mapping publication', async () => {
     for (const permissionCase of fixture.permission_matrix) {
-      const projectManagers: Record<string, string[]> = {};
-      const h = await createActivatedHarness(projectManagers);
-      if (permissionCase.tb_manager) {
-        projectManagers[`tb-${permissionCase.user}`] = [PROJECT];
-      }
+      const h = await createActivatedHarness();
       h.memberRoles.set(`usr-${permissionCase.user}`, permissionCase.team_role);
+      if (permissionCase.project_state === 'archived') {
+        h.projects.set(PROJECT, {
+          name: 'Project Fixture',
+          isArchived: true,
+          isSuspended: false,
+        });
+      } else if (permissionCase.project_state === 'wrong_organization') {
+        h.projectQueryMode = 'wrong-organization';
+      }
 
       if (permissionCase.user === 'b') {
         if (permissionCase.token_scopes) h.setTokenScopes(permissionCase.token_scopes);
@@ -179,8 +181,7 @@ describe('Teambition workflow fixture', () => {
   });
 
   it('verifies workflow mapping, defaults, ambiguity, explicit target, and cancelled blockers', async () => {
-    const projectManagers: Record<string, string[]> = { 'tb-a': [PROJECT] };
-    const h = await createActivatedHarness(projectManagers);
+    const h = await createActivatedHarness();
     const published = await h.post('admin/status-mapping/publish', 'a', {
       expected_revision: 0,
       request_id: 'workflow-fixture-publish',

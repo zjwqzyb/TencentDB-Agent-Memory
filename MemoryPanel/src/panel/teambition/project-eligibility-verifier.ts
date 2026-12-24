@@ -1,14 +1,13 @@
 import type { TeambitionAuthorizedAccess, TeambitionCaller } from './contracts.js';
 import { unwrapTeambitionToolResult } from './official-mcp.js';
-import type { TeambitionProjectManagementVerifier } from './status-mapping-service.js';
+import type { TeambitionProjectEligibilityVerifier } from './status-mapping-service.js';
 
-type TeambitionProjectManagementVerifierInput = Parameters<TeambitionProjectManagementVerifier>[0];
+type TeambitionProjectEligibilityVerifierInput = Parameters<TeambitionProjectEligibilityVerifier>[0];
 
 const MAX_ID_LENGTH = 200;
-const MAX_MEMBER_ROLE_IDS = 5;
 const ID = /^[^\s]{1,200}$/;
 
-export function createTeambitionProjectManagementVerifier(): TeambitionProjectManagementVerifier {
+export function createTeambitionProjectEligibilityVerifier(): TeambitionProjectEligibilityVerifier {
   return async (input) => {
     const access = input.access;
     if (!sameCaller(access.caller, input.caller)) return false;
@@ -24,26 +23,6 @@ export function createTeambitionProjectManagementVerifier(): TeambitionProjectMa
       parseProjectQueryResult(raw, input);
       access.assertGrantUnchanged();
       access.assertSourceUnchanged();
-
-      const memberRaw = await access.callReadTool('teambition.project.member-query', {
-        projectId: input.projectId,
-        userId: input.tbUserId,
-      });
-      const member = parseMemberQueryResult(memberRaw, input);
-      access.assertGrantUnchanged();
-      access.assertSourceUnchanged();
-
-      for (const roleId of member.roleIds) {
-        const roleRaw = await access.callReadTool('teambition.project.role-query', {
-          projectId: input.projectId,
-          roleId,
-        });
-        const role = parseRoleQueryResult(roleRaw, roleId, input);
-        if (role.level !== member.role) return false;
-        if (role.level !== 1 && role.level !== 2) return false;
-        access.assertGrantUnchanged();
-        access.assertSourceUnchanged();
-      }
 
       return true;
     } catch {
@@ -66,7 +45,7 @@ function sameCaller(left: TeambitionCaller, right: TeambitionCaller): boolean {
 
 function matchesAuthorizedIdentity(
   access: TeambitionAuthorizedAccess,
-  input: TeambitionProjectManagementVerifierInput,
+  input: TeambitionProjectEligibilityVerifierInput,
 ): boolean {
   return isOpaqueId(input.tbUserId)
     && isOpaqueId(input.organizationId)
@@ -86,9 +65,9 @@ function matchesAuthorizedIdentity(
 
 function parseProjectQueryResult(
   raw: unknown,
-  input: TeambitionProjectManagementVerifierInput,
+  input: TeambitionProjectEligibilityVerifierInput,
 ): void {
-  const project = parseSingleToolResultRow(raw, input, false);
+  const project = parseSingleToolResultRow(raw, input);
   const projectId = project.id;
   const organizationId = project.organizationId;
   if (!isOpaqueId(projectId) || projectId !== input.projectId) throw new Error('project mismatch');
@@ -100,55 +79,12 @@ function parseProjectQueryResult(
   }
 }
 
-function parseMemberQueryResult(
-  raw: unknown,
-  input: TeambitionProjectManagementVerifierInput,
-): { role: number; roleIds: string[] } {
-  const member = parseSingleToolResultRow(raw, input, true);
-  if (member.userId !== input.tbUserId) throw new Error('member mismatch');
-  const role = member.role;
-  if (typeof role !== 'number' || !Number.isInteger(role)) {
-    throw new Error('invalid member role');
-  }
-  if (
-    !Array.isArray(member.roleIds)
-    || member.roleIds.length === 0
-    || member.roleIds.length > MAX_MEMBER_ROLE_IDS
-  ) {
-    throw new Error('invalid member role count');
-  }
-  const roleIds: string[] = [];
-  for (const roleId of member.roleIds) {
-    if (!isOpaqueId(roleId)) throw new Error('invalid member role id');
-    if (roleIds.includes(roleId)) throw new Error('duplicate member role id');
-    roleIds.push(roleId);
-  }
-  return { role, roleIds };
-}
-
-function parseRoleQueryResult(
-  raw: unknown,
-  roleId: string,
-  input: TeambitionProjectManagementVerifierInput,
-): { level: number } {
-  const role = parseSingleToolResultRow(raw, input, false);
-  if (role.id !== roleId) throw new Error('role mismatch');
-  const level = role.level;
-  if (typeof level !== 'number' || !Number.isInteger(level)) {
-    throw new Error('invalid role level');
-  }
-  return { level };
-}
-
 function parseSingleToolResultRow(
   raw: unknown,
-  input: TeambitionProjectManagementVerifierInput,
-  memberQueryRequiresCode: boolean,
+  input: TeambitionProjectEligibilityVerifierInput,
 ): Record<string, unknown> {
   const payload = unwrapTeambitionToolResult(raw);
-  if (memberQueryRequiresCode) {
-    if (payload.code !== 200) throw new Error('invalid member query code');
-  } else if (payload.code !== undefined && payload.code !== 200) {
+  if (payload.code !== undefined && payload.code !== 200) {
     throw new Error('invalid tool code');
   }
   if (payload.error !== undefined) throw new Error('tool error');

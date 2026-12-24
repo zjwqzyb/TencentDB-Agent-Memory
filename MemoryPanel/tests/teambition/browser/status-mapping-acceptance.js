@@ -40,7 +40,7 @@ async (page) => {
       cancelled: '已取消',
       [longStatusId]: '超长工作流复核状态',
     },
-    projectManagement: 'verified',
+    replayLegacyProjectManagementError: false,
     workflowIds: new Set([
       'start', 'dev', 'joint', 'done', 'cancelled', longStatusId,
     ]),
@@ -216,7 +216,7 @@ async (page) => {
         await fulfillJson(route, 'TB_STATUS_WORKFLOW_UNVERIFIED', 409);
         return;
       }
-      if (state.projectManagement !== 'verified') {
+      if (state.replayLegacyProjectManagementError) {
         await fulfillJson(route, 'TB_PROJECT_MANAGEMENT_UNVERIFIED', 403);
         return;
       }
@@ -268,6 +268,10 @@ async (page) => {
   check(await mapping.getByText('未映射阶段：待规划、待验收', { exact: true }).isVisible(), 'missing stages and their impact are visible');
   check(await mapping.getByText(/原始查询、绑定和评论仍可用/).isVisible(), 'unrelated task operations remain available');
   check(await mapping.getByText(/已取消不按已完成解除前置阻塞/).isVisible(), 'cancelled dependencies do not count as done');
+  check(
+    await mapping.getByText('发布会影响关联此项目的所有团队。仅当前 Memhub 团队的有效所有者或管理员可发布。系统将使用你的 TB 授权核对工作流状态。', { exact: true }).isVisible(),
+    'administrators see the Memhub-only publication permission and Teambition workflow authorization',
+  );
   const order = await page.evaluate(() => {
     const mappingNode = document.querySelector('._memory-status-mapping');
     const defaultsNode = document.querySelector('._memory-task-source-defaults');
@@ -314,7 +318,7 @@ async (page) => {
   await page.getByRole('dialog').waitFor();
   check(await page.getByRole('dialog').getByText(longStatusId, { exact: true }).isVisible(), 'review contains the added status ID');
   check(await page.getByRole('dialog').getByText(/基于版本 1/).isVisible(), 'review identifies the expected revision');
-  check(await page.getByRole('dialog').getByText(/本实例内当前项目的全部关联团队/).isVisible(), 'review limits publication impact to the current project');
+  check(await page.getByRole('dialog').getByText(/发布会影响关联此项目的所有团队/).isVisible(), 'review limits publication impact to the current project');
   await page.screenshot({
     path: 'output/playwright/tb64/status-mapping-publish-review.png',
     fullPage: true,
@@ -345,14 +349,15 @@ async (page) => {
   await page.getByRole('button', { name: '编辑映射', exact: true }).click();
   await page.getByLabel('状态 joint 阶段', { exact: true }).selectOption('in_review');
   await page.getByRole('button', { name: '核对变化并发布', exact: true }).click();
-  state.projectManagement = 'unverified';
+  state.replayLegacyProjectManagementError = true;
   await page.getByRole('button', { name: '确认发布共享映射', exact: true }).click();
-  await page.getByText(/无法核验当前账号同时具有该 TB 项目的管理权限/).waitFor();
-  check(state.revision === 2 && state.statusMap.joint === 'in_progress', 'unverified project management preserves the active mapping');
-  check(await page.getByText(/项目查看或任务编辑权限不足/).isVisible(), 'task edit access is not presented as project management');
+  await page.getByText(/上次发布未通过旧版权限校验/).waitFor();
+  check(state.revision === 2 && state.statusMap.joint === 'in_progress', 'a replayed legacy error preserves the active mapping');
+  check(await page.getByText(/原共享映射保持不变/).isVisible(), 'legacy errors confirm that the active mapping is unchanged');
+  check(await page.getByText(/返回编辑，重新核对映射后再发布/).isVisible(), 'legacy replay directs the user to a fresh review instead of repeating the request');
   await page.getByRole('button', { name: '返回编辑', exact: true }).click();
   await page.getByRole('button', { name: '取消编辑', exact: true }).click();
-  state.projectManagement = 'verified';
+  state.replayLegacyProjectManagementError = false;
 
   await page.getByRole('button', { name: '编辑映射', exact: true }).click();
   await page.getByLabel('状态 joint 阶段', { exact: true }).selectOption('in_review');
@@ -379,6 +384,7 @@ async (page) => {
   });
   await page.reload();
   await page.getByText(/你可以查看共享状态映射，但不能修改/).waitFor();
+  check(await mapping.getByText(/仅当前 Memhub 团队的有效所有者或管理员可发布/).isVisible(), 'members see the Memhub-only publication restriction');
   check(await page.getByRole('button', { name: '编辑映射', exact: true }).count() === 0, 'members have no edit action');
   check(
     await mapping.getByText('开发中默认状态 开发中 已失效，请联系团队所有者或管理员重新设置。', { exact: true }).isVisible(),

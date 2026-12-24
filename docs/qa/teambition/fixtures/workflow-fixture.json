@@ -37,56 +37,61 @@
   },
   "permission_matrix": [
     {
-      "name": "dual-management",
+      "name": "team-admin",
       "user": "a",
       "team_role": "admin",
-      "tb_manager": true,
       "expected": {
         "status": 200
       }
     },
     {
-      "name": "team-management-only",
-      "user": "b",
-      "team_role": "admin",
-      "tb_manager": false,
-      "expected": {
-        "status": 403,
-        "error_codes": ["TB_PROJECT_MANAGEMENT_UNVERIFIED"]
-      }
-    },
-    {
-      "name": "tb-management-only",
+      "name": "team-member",
       "user": "b",
       "team_role": "member",
-      "tb_manager": true,
       "expected": {
         "status": 403,
         "error_codes": ["TB_MANAGEMENT_FORBIDDEN"]
       }
     },
     {
-      "name": "management-unverifiable",
-      "user": "b",
-      "team_role": "admin",
-      "tb_manager": false,
-      "token_scopes": ["user:read", "project:read", "task:read"],
-      "expected": {
-        "status": 403,
-        "error_codes": ["TB_PROJECT_MANAGEMENT_UNVERIFIED"]
-      }
-    },
-    {
       "name": "authorization-expired",
       "user": "b",
       "team_role": "admin",
-      "tb_manager": true,
       "token_lifetime_seconds": 1,
       "token_refresh": false,
       "advance_seconds": 2,
       "expected": {
         "status": 403,
         "error_codes": ["TB_NOT_CONNECTED"]
+      }
+    },
+    {
+      "name": "read-only-authorization-admin",
+      "user": "b",
+      "team_role": "admin",
+      "token_scopes": ["user:read", "project:read", "task:read"],
+      "expected": {
+        "status": 200
+      }
+    },
+    {
+      "name": "project-archived",
+      "user": "b",
+      "team_role": "admin",
+      "project_state": "archived",
+      "expected": {
+        "status": 403,
+        "error_codes": ["TB_PROJECT_NOT_AUTHORIZED"]
+      }
+    },
+    {
+      "name": "organization-mismatch",
+      "user": "b",
+      "team_role": "admin",
+      "project_state": "wrong_organization",
+      "expected": {
+        "status": 403,
+        "error_codes": ["TB_PROJECT_NOT_AUTHORIZED"]
       }
     }
   ],

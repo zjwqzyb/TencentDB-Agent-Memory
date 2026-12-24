@@ -16,6 +16,7 @@ import type {
 } from '../../src/panel/teambition/contracts.js';
 import { PanelTeambitionStatusMappingService } from '../../src/panel/teambition/status-mapping-service.js';
 import { FileTeambitionStatusMappingStore } from '../../src/panel/teambition/status-mapping-store.js';
+import { createTeambitionProjectEligibilityVerifier } from '../../src/panel/teambition/project-eligibility-verifier.js';
 
 const LEGACY = {
   start: 'todo',
@@ -231,7 +232,24 @@ describe('Teambition status mapping migration service', () => {
       },
       write: true,
       callTool: async () => ({}),
+      projectAllowed: (projectId: string) => {
+        expect(projectId).toBe(PROJECT_ID);
+      },
       callReadTool: async (tool: string, args: Record<string, unknown>) => {
+        if (tool === 'teambition.project.query') {
+          expect(args).toEqual({ projectId: PROJECT_ID });
+          return {
+            structuredContent: {
+              result: [{
+                id: PROJECT_ID,
+                organizationId: ORG_ID,
+                name: 'Project A',
+                isArchived: false,
+                isSuspended: false,
+              }],
+            },
+          };
+        }
         expect(tool).toBe('teambition.task.tfs-query');
         expect(args).toEqual({ taskId: 'task-1' });
         return {
@@ -252,17 +270,28 @@ describe('Teambition status mapping migration service', () => {
     } as unknown as TeambitionAuthorizedAccess;
   }
 
-  function createService(statusIds: string[]) {
+  function createService(
+    statusIds: string[],
+    options: { revokeTeamManagementOnSecondRead?: boolean } = {},
+  ) {
     const directory = mkdtempSync(join(tmpdir(), 'tb64-migration-service-'));
     directories.push(directory);
     const store = new FileTeambitionStatusMappingStore(
       join(directory, 'status-mapping.json'),
     );
+    let contextReadCount = 0;
     const service = new PanelTeambitionStatusMappingService({
       store,
-      context: async (caller) => contextFor(caller.teamId, {}),
+      context: async (caller) => {
+        const canManage = !options.revokeTeamManagementOnSecondRead || contextReadCount === 0;
+        contextReadCount += 1;
+        return {
+          ...contextFor(caller.teamId, {}),
+          canManage,
+        };
+      },
       access: async (caller) => accessFor(caller.teamId, statusIds),
-      projectManagementVerifier: async () => true,
+      projectEligibilityVerifier: createTeambitionProjectEligibilityVerifier(),
       now: () => FIXED_NOW,
     });
     return { service, store };
@@ -321,6 +350,26 @@ describe('Teambition status mapping migration service', () => {
       draft_status_map: teamAMap,
       deployment_status_map: teamAMap,
     });
+  });
+
+  it('rejects publication when team management is revoked after live checks', async () => {
+    const { service, store } = createService(
+      ['start', 'dev', 'joint', 'done', 'cancelled'],
+      { revokeTeamManagementOnSecondRead: true },
+    );
+
+    await expect(service.publish(callerFor(TEAM_A), {
+      expectedRevision: 0,
+      requestId: 'publish-revoked-team-admin',
+      statusMap: {
+        start: 'todo',
+        dev: 'in_progress',
+        joint: 'in_progress',
+        done: 'done',
+        cancelled: 'cancelled',
+      },
+    })).rejects.toMatchObject({ code: 'TB_MANAGEMENT_FORBIDDEN' });
+    expect(store.get(INSTANCE, ORG_ID, PROJECT_ID)).toBeNull();
   });
 
   it('uses the existing shared mapping after another team publishes', async () => {
