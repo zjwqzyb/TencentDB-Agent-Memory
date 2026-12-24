@@ -56,6 +56,7 @@ import {
   type TeambitionTaskDetail,
   type TeambitionTaskSnapshot,
   type TeambitionTaskSourceSnapshot,
+  type TeambitionStatusNamesView,
   type TeambitionTokenScopeStatus,
   type TeambitionWriteServiceFactory,
 } from './contracts.js';
@@ -81,6 +82,7 @@ import {
 import {
   OfficialTeambitionMcpTransport,
   readTeambitionUser,
+  unwrapTeambitionToolResult,
 } from './official-mcp.js';
 import { loadCreateUserTbQueryService } from './query-loader.js';
 import { PanelTeambitionCollaborationService } from './collaboration-service.js';
@@ -116,6 +118,8 @@ const MAX_TOKEN_LENGTH = 16_384;
 const MAX_OAUTH_RESPONSE_BYTES = 64 * 1024;
 const REFRESH_AHEAD_MS = 30_000;
 const LEGACY_TASK_ID_PATTERN = /^task-(?!tb-)[A-Za-z0-9_-]{1,100}$/;
+const STATUS_NAME_TASK_LIMIT = 5;
+const STATUS_NAME_QUERY_TIMEOUT_MS = 10_000;
 
 interface ResolvedTeambitionConfig {
   clientId: string;
@@ -463,6 +467,73 @@ export class PanelTeambitionService {
         ? {}
         : { write_reauthorization_required: true as const }),
     };
+  }
+
+  /**
+   * Best-effort display names for the current project's workflow statuses.
+   * Names are read through the caller's own grant and are never used by any
+   * write or mapping validation path.
+   */
+  async statusNames(caller: TeambitionCaller): Promise<TeambitionStatusNamesView> {
+    const status = await this.status(caller);
+    const projectId = status.default_project_id ?? null;
+    if (!status.configured || !projectId || !status.connected) {
+      return { project_id: projectId, status_names: {} };
+    }
+    try {
+      const access = await this.authorizedAccess(caller);
+      const queryStartedAt = performance.now();
+      const page = await withStatusNamesTimeout(
+        access.query.listTasks(projectId, { pageSize: 100 }),
+        STATUS_NAME_QUERY_TIMEOUT_MS,
+      ) as { items?: unknown } | [];
+      if (Array.isArray(page)) return { project_id: projectId, status_names: {} };
+      if (!isStatusNamesRecord(page) || !Array.isArray(page.items)) {
+        return { project_id: projectId, status_names: {} };
+      }
+      const taskIds = page.items
+        .filter(isStatusNamesRecord)
+        .filter((row) => row.projectId === projectId)
+        .map((row) => row.id)
+        .filter((id): id is string => typeof id === 'string' && !!id);
+      const sampledTaskIds = sampleStatusNameTasks(taskIds, STATUS_NAME_TASK_LIMIT);
+      const remainingTimeoutMs = STATUS_NAME_QUERY_TIMEOUT_MS - (performance.now() - queryStartedAt);
+      if (remainingTimeoutMs <= 0) return { project_id: projectId, status_names: {} };
+      const settled = await Promise.allSettled(
+        sampledTaskIds.map((taskId) =>
+          withStatusNamesTimeout(
+            access.callReadTool('teambition.task.tfs-query', { taskId }),
+            remainingTimeoutMs,
+          ),
+        ),
+      );
+      const statusNames: Record<string, string> = {};
+      for (const result of settled) {
+        if (result.status !== 'fulfilled') continue;
+        try {
+          const payload = unwrapTeambitionToolResult(result.value);
+          if (payload.code !== 200 || !Array.isArray(payload.result)) continue;
+          for (const status of payload.result) {
+            if (!isStatusNamesRecord(status) || status.isDeleted === true) continue;
+            const statusId = status.id;
+            const name = status.name;
+            if (
+              typeof statusId === 'string' &&
+              statusId &&
+              typeof name === 'string' &&
+              name.trim()
+            ) {
+              statusNames[statusId] ??= name.trim();
+            }
+          }
+        } catch {
+          // One malformed sample must not erase the names from other tasks.
+        }
+      }
+      return { project_id: projectId, status_names: statusNames };
+    } catch {
+      return { project_id: projectId, status_names: {} };
+    }
   }
 
   /** Server-side task routing view. This is not returned by the status route. */
@@ -4435,6 +4506,30 @@ function assertGrantSecret(
     !isTeambitionGrantScopes(secret.scopes)
   ) {
     throw new Error('invalid Teambition grant');
+  }
+}
+
+function isStatusNamesRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function sampleStatusNameTasks<T>(items: readonly T[], limit: number): T[] {
+  if (items.length <= limit) return [...items];
+  const step = (items.length - 1) / (limit - 1);
+  return Array.from({ length: limit }, (_, index) => items[Math.round(index * step)]!);
+}
+
+async function withStatusNamesTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T | []> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<[]>((resolve) => {
+        timer = setTimeout(() => resolve([]), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
   }
 }
 

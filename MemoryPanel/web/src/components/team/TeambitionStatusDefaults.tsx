@@ -1,20 +1,32 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Alert, Button, Select } from 'tea-component';
-import { X } from 'lucide-react';
+import { ArrowRightLeft, Settings2, X } from 'lucide-react';
 import {
   teambitionStatusDefaultsApi,
   type TeambitionIssueStage,
+  type TeambitionManagementStatus,
   type TeambitionStatusDefaultsView,
 } from '@/pages/WorkbenchPage/components/teambition-connection-api';
 import { getErrorMessage } from '@/lib/error-message';
+import { createStatusDisplayName } from './teambition-status-name';
 
 type PendingAction = {
   action: 'set' | 'clear';
   stage: TeambitionIssueStage;
 } | null;
 
-export default function TeambitionStatusDefaults({ teamId }: { teamId: string }) {
+export default function TeambitionStatusDefaults({
+  teamId,
+  statusNames = {},
+  managementSource,
+  onConfigureStage,
+}: {
+  teamId: string;
+  statusNames?: Record<string, string>;
+  managementSource: TeambitionManagementStatus['management_source'];
+  onConfigureStage: (stage: TeambitionIssueStage) => void;
+}) {
   const { t } = useTranslation();
   const [view, setView] = useState<TeambitionStatusDefaultsView | null>(null);
   const [pending, setPending] = useState<PendingAction>(null);
@@ -82,6 +94,16 @@ export default function TeambitionStatusDefaults({ teamId }: { teamId: string })
   }
   if (view && !view.configured) return null;
 
+  const allStatusIds = (view?.stages ?? []).flatMap((stage) => [
+    ...stage.candidates,
+    ...(stage.default_status_id ? [stage.default_status_id] : []),
+  ]);
+  const displayStatusName = createStatusDisplayName(
+    statusNames,
+    t('team.taskSource.defaults.nameUnavailable'),
+    allStatusIds,
+  );
+
   return (
     <section className="_memory-task-source-defaults" aria-labelledby="status-defaults-title">
       <div className="_memory-task-source-defaults-heading">
@@ -94,12 +116,18 @@ export default function TeambitionStatusDefaults({ teamId }: { teamId: string })
           const stageName = t(`team.taskSource.stage.${stage.stage}`);
           const changing = pending?.stage === stage.stage;
           const inactiveDefault = stage.default_status_id !== null && !stage.default_effective;
+          const defaultStatusName = stage.default_status_id
+            ? displayStatusName(stage.default_status_id)
+            : '';
+          const uniqueCandidateName = stage.candidates.length === 1
+            ? displayStatusName(stage.candidates[0]!)
+            : '';
           const resolution = inactiveDefault
-            ? t('team.taskSource.defaults.inactive', { status: stage.default_status_id })
+            ? t('team.taskSource.defaults.inactive', { status: defaultStatusName })
             : stage.resolution === 'team_default'
-              ? t('team.taskSource.defaults.teamDefault', { status: stage.default_status_id })
+              ? t('team.taskSource.defaults.teamDefault', { status: defaultStatusName })
               : stage.resolution === 'unique_candidate'
-                ? t('team.taskSource.defaults.unique')
+                ? t('team.taskSource.defaults.uniqueNamed', { status: uniqueCandidateName })
                 : stage.resolution === 'ambiguous'
                   ? t('team.taskSource.defaults.ambiguous')
                   : t('team.taskSource.defaults.unmapped');
@@ -107,27 +135,63 @@ export default function TeambitionStatusDefaults({ teamId }: { teamId: string })
             <div className="_memory-task-source-default-row" key={stage.stage}>
               <div className="_memory-task-source-default-stage">
                 <strong>{stageName}</strong>
-                <span>
-                  {stage.candidates.length > 0
-                    ? stage.candidates.join('、')
-                    : t('team.taskSource.defaults.noCandidates')}
-                </span>
+                {!view.can_manage && stage.candidates.length > 0 && (
+                  <span className="_memory-task-source-default-candidates">
+                    {stage.candidates.map((statusId) => (
+                      <span key={statusId} title={statusId}>{displayStatusName(statusId)}</span>
+                    ))}
+                  </span>
+                )}
               </div>
               <span
                 className="_memory-task-source-default-resolution"
                 data-state={inactiveDefault ? 'inactive' : stage.resolution}
+                title={stage.default_status_id ?? (
+                  stage.resolution === 'unique_candidate' ? stage.candidates[0] : undefined
+                )}
               >
                 {resolution}
               </span>
-              {view.can_manage && stage.candidates.length > 0 && (
+              {stage.resolution === 'unmapped' ? (
+                view.can_manage ? (
+                  <div className="_memory-task-source-default-actions">
+                    <Button
+                      type="text"
+                      data-testid={`configure-status-mapping-${stage.stage}`}
+                      onClick={() => onConfigureStage(stage.stage)}
+                    >
+                      {managementSource === 'deployment' ? <ArrowRightLeft size={15} /> : <Settings2 size={15} />}
+                      {managementSource === 'deployment'
+                        ? t('team.taskSource.defaults.migrateToConfigure')
+                        : t('team.taskSource.defaults.configureFor', { stage: stageName })}
+                    </Button>
+                  </div>
+                ) : (
+                  <span className="_memory-task-source-default-guidance">
+                    {managementSource === 'deployment'
+                      ? t('team.taskSource.defaults.deploymentGuidance')
+                      : t('team.taskSource.defaults.contactAdmin')}
+                  </span>
+                )
+              ) : view.can_manage && stage.candidates.length > 0 ? (
                 <div className="_memory-task-source-default-actions">
                   <Select
                     type="native"
                     size="full"
                     value={stage.default_effective ? (stage.default_status_id ?? '') : ''}
-                    options={stage.candidates.map((status) => ({ value: status, text: status }))}
+                    options={stage.candidates.map((statusId) => ({
+                      value: statusId,
+                      text: displayStatusName(statusId),
+                      tooltip: statusId,
+                    }))}
                     placeholder={t('team.taskSource.defaults.choose')}
                     disabled={pending !== null}
+                    ref={(element) => {
+                      if (element) {
+                        element.title = stage.default_effective ? (stage.default_status_id ?? '') : '';
+                      }
+                    }}
+                    data-testid={`default-status-${stage.stage}`}
                     aria-label={t('team.taskSource.defaults.setFor', { stage: stageName })}
                     onChange={(statusId) => void changeDefault(stage.stage, statusId)}
                   />
@@ -144,7 +208,7 @@ export default function TeambitionStatusDefaults({ teamId }: { teamId: string })
                     </Button>
                   )}
                 </div>
-              )}
+              ) : null}
             </div>
           );
         })}

@@ -32,6 +32,14 @@ async (page) => {
       cancelled: 'cancelled',
     },
     defaultStatusId: 'dev',
+    statusNames: {
+      start: '未完成',
+      dev: '开发中',
+      joint: '联调中',
+      done: '已完成',
+      cancelled: '已取消',
+      [longStatusId]: '超长工作流复核状态',
+    },
     projectManagement: 'verified',
     workflowIds: new Set([
       'start', 'dev', 'joint', 'done', 'cancelled', longStatusId,
@@ -39,6 +47,7 @@ async (page) => {
     publications: [],
     mappingReads: 0,
     defaultReads: 0,
+    statusNameReads: 0,
     failNextMappingRead: false,
   };
 
@@ -170,6 +179,14 @@ async (page) => {
       await fulfillJson(route, managementStatus(body.team_id));
       return;
     }
+    if (path.endsWith('/teambition/status-names')) {
+      state.statusNameReads += 1;
+      await fulfillJson(route, {
+        project_id: 'project-a',
+        status_names: state.statusNames,
+      });
+      return;
+    }
     if (path.endsWith('/teambition/status-mapping')) {
       state.mappingReads += 1;
       if (state.failNextMappingRead) {
@@ -232,10 +249,20 @@ async (page) => {
   await page.getByRole('heading', { name: '共享状态映射', exact: true }).waitFor();
   check(await mapping.getByText('已发布', { exact: true }).isVisible(), 'published state is visible');
   check(await mapping.getByText('project-a', { exact: true }).isVisible(), 'project scope is visible');
-  check(await mapping.locator('[data-status-id="joint"]').getByText('joint', { exact: true }).isVisible(), 'real task source page renders the shared status ID');
+  check(state.statusNameReads > 0, 'the page reads workflow names through status-names');
   check(
-    await mapping.locator('[data-status-id="dev"]').getByText('开发中', { exact: true }).isVisible() &&
-      await mapping.locator('[data-status-id="joint"]').getByText('开发中', { exact: true }).isVisible(),
+    await mapping.locator('[data-status-id="start"] ._memory-status-mapping-status-name').getByText('未完成', { exact: true }).isVisible() &&
+      await mapping.locator('[data-status-id="done"] ._memory-status-mapping-status-name').getByText('已完成', { exact: true }).isVisible(),
+    'official sample statuses display their real names',
+  );
+  check(
+    await mapping.locator('[data-status-id="joint"] ._memory-status-mapping-status-name').getAttribute('title') === 'joint' &&
+      await mapping.locator('[data-status-id="joint"] code').count() === 0,
+    'the read-only mapping exposes the full status ID through title without a persistent code',
+  );
+  check(
+    await mapping.locator('[data-status-id="dev"] ._memory-status-mapping-stage').getByText('开发中', { exact: true }).isVisible() &&
+      await mapping.locator('[data-status-id="joint"] ._memory-status-mapping-stage').getByText('开发中', { exact: true }).isVisible(),
     'multiple statuses share one stage',
   );
   check(await mapping.getByText('未映射阶段：待规划、待验收', { exact: true }).isVisible(), 'missing stages and their impact are visible');
@@ -248,6 +275,20 @@ async (page) => {
       (mappingNode.compareDocumentPosition(defaultsNode) & Node.DOCUMENT_POSITION_FOLLOWING));
   });
   check(order, 'shared mapping appears above team defaults');
+  await page.getByText('唯一候选 · 未完成', { exact: true }).waitFor();
+  const defaultSelect = page.getByTestId('default-status-in_progress');
+  check(await defaultSelect.getAttribute('title') === 'dev', 'the selected default exposes its full status ID');
+  check(
+    await defaultSelect.locator('option[value="joint"]').getAttribute('title') === 'joint',
+    'candidate options expose full status IDs through title',
+  );
+  await page.getByTestId('configure-status-mapping-backlog').click();
+  await page.getByTestId('status-mapping-stage-guide').waitFor();
+  check(
+    await page.getByTestId('status-mapping-stage-guide').getByText(/待规划/).isVisible() &&
+      state.publications.length === 0,
+    'an unmapped stage locates its mapping guide without publishing',
+  );
   await mapping.screenshot({
     path: 'output/playwright/tb64/status-mapping-admin-desktop.png',
     animations: 'disabled',
@@ -262,8 +303,12 @@ async (page) => {
   await page.getByLabel('状态 dev 阶段', { exact: true }).selectOption('todo');
   await page.getByRole('button', { name: '添加状态', exact: true }).click();
   const addedRow = page.locator('._memory-status-mapping-edit-row').last();
-  await addedRow.getByLabel(/ID$/).fill(longStatusId);
-  await addedRow.getByLabel(/名称$/).fill('超长工作流复核状态');
+  await addedRow.getByLabel(/ID$/).fill('unknown-status');
+  await addedRow.getByLabel(/名称备注$/).fill('本地未知名称');
+  check(await addedRow.getByLabel(/名称备注$/).inputValue() === '本地未知名称', 'unknown status names retain a local review note');
+  await addedRow.getByLabel(/名称$/).selectOption(longStatusId);
+  check(await addedRow.getByLabel(/ID$/).inputValue() === longStatusId, 'choosing a name retains the real status ID');
+  check(await addedRow.getByLabel(/名称备注$/).count() === 0, 'known workflow names are not editable as local notes');
   await addedRow.getByLabel(/阶段$/).selectOption('in_review');
   await page.getByRole('button', { name: '核对变化并发布', exact: true }).click();
   await page.getByRole('dialog').waitFor();
@@ -286,16 +331,16 @@ async (page) => {
   check(state.publications.at(-1).status_map[longStatusId] === 'in_review', 'publication includes the added status ID');
   check(state.mappingReads > readsBeforePublish.mapping, 'successful publication rereads the mapping');
   check(state.defaultReads === readsBeforePublish.defaults, 'a failed mapping reread does not read defaults');
-  await page.getByText('团队默认 · dev', { exact: true }).waitFor();
+  await page.getByText('团队默认 · 开发中', { exact: true }).waitFor();
   const publicationsBeforeReconcile = state.publications.length;
   const readsBeforeReconcile = { mapping: state.mappingReads, defaults: state.defaultReads };
   await page.getByRole('button', { name: '重新读取发布结果', exact: true }).click();
   await page.getByText('已重新读取共享映射和团队默认值，可以核对当前生效结果。', { exact: true }).waitFor();
-  await page.getByText('团队默认 · joint', { exact: true }).waitFor();
+  await page.getByText('团队默认 · 联调中', { exact: true }).waitFor();
   check(state.mappingReads > readsBeforeReconcile.mapping, 'reconciliation rereads the shared mapping');
   check(state.defaultReads > readsBeforeReconcile.defaults, 'reconciliation refreshes the team-default component');
   check(state.publications.length === publicationsBeforeReconcile, 'reconciliation does not resend publication');
-  check(await page.getByText('团队默认 · dev', { exact: true }).count() === 0, 'stale team defaults are replaced after reconciliation');
+  check(await page.getByText('团队默认 · 开发中', { exact: true }).count() === 0, 'stale team defaults are replaced after reconciliation');
 
   await page.getByRole('button', { name: '编辑映射', exact: true }).click();
   await page.getByLabel('状态 joint 阶段', { exact: true }).selectOption('in_review');
@@ -336,8 +381,13 @@ async (page) => {
   await page.getByText(/你可以查看共享状态映射，但不能修改/).waitFor();
   check(await page.getByRole('button', { name: '编辑映射', exact: true }).count() === 0, 'members have no edit action');
   check(
-    await mapping.getByText('开发中默认状态 dev 已失效，请联系团队所有者或管理员重新设置。', { exact: true }).isVisible(),
+    await mapping.getByText('开发中默认状态 开发中 已失效，请联系团队所有者或管理员重新设置。', { exact: true }).isVisible(),
     'members are directed to a team owner or administrator for inactive defaults',
+  );
+  check(
+    await page.locator('._memory-task-source-default-candidates span[title="dev"]').getByText('开发中', { exact: true }).isVisible() &&
+      await page.locator('._memory-task-source-default-candidates span[title="joint"]').getByText('联调中', { exact: true }).isVisible(),
+    'read-only members can see candidate names and inspect their full IDs',
   );
   check(
     await mapping.locator('[data-status-id="joint"]').getByText('待验收', { exact: true }).isVisible(),

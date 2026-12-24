@@ -29,6 +29,11 @@ export interface TeambitionStatusMappingPublishResult extends TeambitionStatusMa
   previous_revision: number;
 }
 
+export interface TeambitionStatusNamesView {
+  project_id: string | null;
+  status_names: Record<string, string>;
+}
+
 const API_BASE = '/api/v1/teambition';
 const STATUS_ID = /^[^\s]{1,200}$/;
 
@@ -137,6 +142,34 @@ function parseStatusMapping(value: unknown): TeambitionStatusMappingView {
     ...(draftStatusMap === undefined ? {} : { draft_status_map: draftStatusMap }),
   };
 }
+
+function parseStatusNames(value: unknown): TeambitionStatusNamesView {
+  const view = objectValue(value, 'status names');
+  const projectId = view.project_id;
+  if (
+    projectId !== null &&
+    (typeof projectId !== 'string' || !STATUS_ID.test(projectId))
+  ) {
+    throw new Error('Invalid Teambition response field: project_id');
+  }
+  const statusNames = objectValue(view.status_names, 'status names');
+  return {
+    project_id: projectId,
+    status_names: Object.fromEntries(
+      Object.entries(statusNames).map(([statusId, name]) => {
+        if (!STATUS_ID.test(statusId) || typeof name !== 'string') {
+          throw new Error('Invalid Teambition response field: status_names');
+        }
+        return [statusId, name.trim()];
+      }),
+    ),
+  };
+}
+
+export const teambitionStatusNamesApi = {
+  view: async (teamId: string, signal?: AbortSignal) =>
+    parseStatusNames(await post<unknown>('status-names', teamId, {}, signal)),
+};
 
 export const teambitionStatusMappingApi = {
   view: async (teamId: string, signal?: AbortSignal) =>

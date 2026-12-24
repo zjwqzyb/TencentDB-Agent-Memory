@@ -164,7 +164,7 @@
 
 ._memory-task-source-default-row {
   display: grid;
-  grid-template-columns: minmax(160px, 1fr) minmax(190px, 1.2fr) minmax(160px, 0.8fr);
+  grid-template-columns: minmax(120px, 0.8fr) minmax(190px, 1.2fr) minmax(200px, 1fr);
   align-items: center;
   gap: 12px;
   min-height: 56px;
@@ -185,8 +185,15 @@
   font-weight: 500;
 }
 
+._memory-task-source-default-stage ._memory-task-source-default-candidates {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 8px;
+}
+
 ._memory-task-source-default-stage span,
-._memory-task-source-default-resolution {
+._memory-task-source-default-resolution,
+._memory-task-source-default-guidance {
   color: var(--tea-color-text-secondary);
   font-size: 12px;
   line-height: 18px;
@@ -213,6 +220,16 @@
 
 ._memory-task-source-default-actions > :only-child {
   grid-column: 1 / -1;
+}
+
+._memory-task-source-default-actions .tea-select {
+  min-width: 0;
+  text-overflow: ellipsis;
+}
+
+._memory-task-source-default-actions > .tea-btn:only-child {
+  justify-self: end;
+  white-space: normal;
 }
 
 .tea-dialog.tb-activation-modal::before {

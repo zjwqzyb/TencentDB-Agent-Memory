@@ -8,6 +8,7 @@ import {
   type TeambitionActivationPreview,
   type TeambitionCandidate,
   type TeambitionCandidateFailureCode,
+  type TeambitionIssueStage,
   type TeambitionManagementStatus,
 } from '@/pages/WorkbenchPage/components/teambition-connection-api';
 import { getErrorMessage } from '@/lib/error-message';
@@ -21,6 +22,7 @@ import { teambitionManagementRollbackApi } from './teambition-management-rollbac
 import type { TeambitionChangeTargetPreview } from './teambition-change-impact-api';
 import TeambitionStatusDefaults from './TeambitionStatusDefaults';
 import TeambitionStatusMapping from './TeambitionStatusMapping';
+import { teambitionStatusNamesApi } from './teambition-status-mapping-api';
 import './teambition-task-source.css';
 
 type PendingAction = 'status' | 'start' | 'confirm' | 'cancel' | 'preview' | 'activate' | null;
@@ -155,9 +157,13 @@ export default function TeambitionTaskSourceSection({ teamId }: { teamId: string
     revision: number;
   } | null>(null);
   const [statusDefaultsRevision, setStatusDefaultsRevision] = useState(0);
+  const [statusNames, setStatusNames] = useState<Record<string, string>>({});
+  const [mappingGuideStage, setMappingGuideStage] = useState<TeambitionIssueStage | null>(null);
   const requestSequence = useRef(0);
   const activeRequest = useRef<AbortController | null>(null);
+  const statusNamesRequestSequence = useRef(0);
   const callbackConsumed = useRef(false);
+  const namesProjectId = status?.configured ? status.default_project_id : null;
 
   const refreshStatusDefaults = useCallback(() => {
     setStatusDefaultsRevision((revision) => revision + 1);
@@ -230,8 +236,45 @@ export default function TeambitionTaskSourceSection({ teamId }: { teamId: string
     return () => controller.abort();
   }, [status, teamId]);
 
+  useEffect(() => {
+    const sequence = ++statusNamesRequestSequence.current;
+    setStatusNames({});
+    setMappingGuideStage(null);
+    if (!namesProjectId) return;
+
+    const controller = new AbortController();
+    void teambitionStatusNamesApi.view(teamId, controller.signal)
+      .then((result) => {
+        if (
+          sequence !== statusNamesRequestSequence.current ||
+          controller.signal.aborted ||
+          result.project_id !== namesProjectId
+        ) return;
+        setStatusNames(result.status_names);
+      })
+      .catch(() => {
+        // Older Panel versions and temporary name lookup failures retain the ID fallback.
+      });
+    return () => controller.abort();
+  }, [namesProjectId, teamId]);
+
   function replaceCandidate(candidate: TeambitionCandidate) {
     setStatus((current) => (current ? { ...current, candidate } : current));
+  }
+
+  function configureStatusMapping(stage: TeambitionIssueStage) {
+    if (!status?.can_manage) return;
+    if (status.management_source === 'deployment') {
+      setActivationNotice('');
+      setMigrationOpen(true);
+      return;
+    }
+    setMappingGuideStage(stage);
+    window.requestAnimationFrame(() => {
+      const mapping = document.getElementById('shared-status-mapping');
+      mapping?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      mapping?.focus({ preventScroll: true });
+    });
   }
 
   async function startCandidate() {
@@ -565,11 +608,16 @@ export default function TeambitionTaskSourceSection({ teamId }: { teamId: string
               <TeambitionStatusMapping
                 key={`${teamId}-${status.management_source}-${status.default_project_id ?? 'native'}`}
                 teamId={teamId}
+                statusNames={statusNames}
+                guideStage={mappingGuideStage}
                 onPublished={refreshStatusDefaults}
               />
               <TeambitionStatusDefaults
                 key={`${teamId}-${status.default_project_id ?? 'native'}-${statusDefaultsRevision}`}
                 teamId={teamId}
+                statusNames={statusNames}
+                managementSource={status.management_source}
+                onConfigureStage={configureStatusMapping}
               />
             </>
           )}

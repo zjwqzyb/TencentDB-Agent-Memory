@@ -92,8 +92,10 @@ export const zhCN = {
   'team.taskSource.defaults.description': '团队默认值只用于未明确指定状态的写入，单次明确指定的合法目标优先。',
   'team.taskSource.defaults.loading': '正在读取默认回写状态…',
   'team.taskSource.defaults.noCandidates': '无有效候选',
+  'team.taskSource.defaults.nameUnavailable': '名称未获取',
   'team.taskSource.defaults.teamDefault': '团队默认 · {{status}}',
   'team.taskSource.defaults.unique': '只有一个候选，可直接采用',
+  'team.taskSource.defaults.uniqueNamed': '唯一候选 · {{status}}',
   'team.taskSource.defaults.ambiguous': '有多个候选，未设置时须明确选择',
   'team.taskSource.defaults.unmapped': '未配置状态映射，相关回写将被阻止',
   'team.taskSource.defaults.inactive': '默认 {{status}} 已停用，请重新设置',
@@ -101,6 +103,10 @@ export const zhCN = {
   'team.taskSource.defaults.setFor': '设置 {{stage}} 默认回写状态',
   'team.taskSource.defaults.clear': '清除团队默认状态',
   'team.taskSource.defaults.clearFor': '清除 {{stage}} 默认回写状态',
+  'team.taskSource.defaults.configureFor': '配置{{stage}}映射',
+  'team.taskSource.defaults.migrateToConfigure': '迁移后配置',
+  'team.taskSource.defaults.contactAdmin': '请联系团队所有者或管理员配置共享状态映射',
+  'team.taskSource.defaults.deploymentGuidance': '当前由部署配置管理，请联系管理员迁移后配置',
 
   // ===== GlobalHeader =====
   'header.guide': '使用说明',

@@ -426,6 +426,17 @@ export interface TeambitionHarness {
     string,
     Array<TbTaskflowStatusFixture | Record<string, unknown>>
   >;
+  /**
+   * Full workflow statuses returned by `teambition.task.tfs-query`. The map is
+   * separate from `availableTaskStatuses` because one task's complete workflow
+   * is not the same as the statuses it may currently enter.
+   */
+  setWorkflowStatuses(
+    taskId: string,
+    statuses: ReadonlyArray<TbTaskflowStatusFixture | string | Record<string, unknown>>,
+  ): void;
+  /** Forces `teambition.task.tfs-query` to answer with a non-200 code. */
+  setWorkflowStatusResponseCode(taskId: string, code: number): void;
   /** OAuth code -> Teambition user. Change it to simulate another TB account. */
   oauthAccount(code: HarnessUser, tbUserId: string): void;
   advance(milliseconds: number): void;
@@ -530,6 +541,11 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
     string,
     Array<TbTaskflowStatusFixture | Record<string, unknown>>
   >();
+  const workflowTaskStatuses = new Map<
+    string,
+    Array<TbTaskflowStatusFixture | Record<string, unknown>>
+  >();
+  const workflowStatusResponseCodes = new Map<string, number>();
   const failNext = new Map<string, 'timeout' | 'lost' | 'error'>();
   const capabilities = {
     commentQuery: true,
@@ -1001,6 +1017,18 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
             structuredContent = {
               currentStatus: current ?? { id: task.tfsId, kind: 'normal', name: task.tfsId ?? '' },
               result,
+            };
+          }
+        } else if (tool === 'teambition.task.tfs-query') {
+          assertOfficialWriteArgs(tool, args);
+          const task = visible.find((item) => item.id === args.taskId);
+          if (!task) structuredContent = { error: 'not_found' };
+          else {
+            const responseCode = workflowStatusResponseCodes.get(task.id) ?? 200;
+            const result = workflowTaskStatuses.get(task.id) ?? defaultTaskStatuses(task);
+            structuredContent = {
+              code: responseCode,
+              result: responseCode === 200 ? result : [],
             };
           }
         } else if (tool === 'teambition.task.update-status') {
@@ -1749,6 +1777,19 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
             : status,
         ),
       );
+    },
+    setWorkflowStatuses(taskId, statuses) {
+      workflowTaskStatuses.set(
+        taskId,
+        statuses.map((status) =>
+          typeof status === 'string'
+            ? { id: status, kind: 'normal' as const, name: status }
+            : status,
+        ),
+      );
+    },
+    setWorkflowStatusResponseCode(taskId, code) {
+      workflowStatusResponseCodes.set(taskId, code);
     },
     oauthAccount(code, tbUserId) { oauthAccounts.set(code, tbUserId); },
     advance(milliseconds) { clock.now += milliseconds; },

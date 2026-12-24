@@ -92,8 +92,10 @@ export const enUS = {
   'team.taskSource.defaults.description': 'Team defaults apply when a write does not specify a status. A valid explicit target takes precedence for that write.',
   'team.taskSource.defaults.loading': 'Reading default write-back statuses…',
   'team.taskSource.defaults.noCandidates': 'No valid candidates',
+  'team.taskSource.defaults.nameUnavailable': 'Name unavailable',
   'team.taskSource.defaults.teamDefault': 'Team default · {{status}}',
   'team.taskSource.defaults.unique': 'One candidate can be used directly',
+  'team.taskSource.defaults.uniqueNamed': 'Unique candidate · {{status}}',
   'team.taskSource.defaults.ambiguous': 'Multiple candidates require an explicit choice without a default',
   'team.taskSource.defaults.unmapped': 'No status mapping. Related write-back is blocked.',
   'team.taskSource.defaults.inactive': 'Default {{status}} is inactive. Set it again.',
@@ -101,6 +103,10 @@ export const enUS = {
   'team.taskSource.defaults.setFor': 'Set {{stage}} default write-back status',
   'team.taskSource.defaults.clear': 'Clear team default status',
   'team.taskSource.defaults.clearFor': 'Clear {{stage}} default write-back status',
+  'team.taskSource.defaults.configureFor': 'Configure {{stage}} mapping',
+  'team.taskSource.defaults.migrateToConfigure': 'Migrate to configure',
+  'team.taskSource.defaults.contactAdmin': 'Contact a team owner or administrator to configure the shared status mapping',
+  'team.taskSource.defaults.deploymentGuidance': 'Deployment-managed. Contact an administrator to migrate before configuring',
 
   // ===== GlobalHeader =====
   'header.guide': 'Guide',

@@ -97,6 +97,8 @@ export const TEAMBITION_READ_ONLY_TOOLS = new Set([
   'teambition.project.query',
   'teambition.project.task-query',
   'teambition.task.query',
+  /** Full workflow statuses of one task; display only, never a write target. */
+  'teambition.task.tfs-query',
   /** Statuses the caller may move a task to; verified read-only in the pilot. */
   'teambition.task.tfs-available',
   'teambition.task.activity',
@@ -232,6 +234,13 @@ export interface TeambitionConnectionView {
    * write; reads keep working.
    */
   write_reauthorization_required?: true;
+}
+
+export interface TeambitionStatusNamesView {
+  /** The team's current default project, or null when names are unavailable. */
+  project_id: string | null;
+  /** Display names keyed by real Teambition status ids. */
+  status_names: Record<string, string>;
 }
 
 /**

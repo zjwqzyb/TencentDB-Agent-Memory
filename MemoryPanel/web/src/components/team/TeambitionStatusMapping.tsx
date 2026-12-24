@@ -15,6 +15,7 @@ import {
   type TeambitionStatusMap,
   type TeambitionStatusMappingView,
 } from './teambition-status-mapping-api';
+import { createStatusDisplayName } from './teambition-status-name';
 import './teambition-status-mapping.css';
 
 type DraftRow = {
@@ -133,11 +134,13 @@ function mapChanges(review: Review) {
 export default function TeambitionStatusMapping({
   teamId,
   statusNames = {},
+  guideStage = null,
   onPublished,
 }: {
   teamId: string;
   /** Optional workflow display names. Status IDs remain the only values submitted to Panel. */
   statusNames?: Record<string, string>;
+  guideStage?: TeambitionIssueStage | null;
   onPublished?: (result: TeambitionStatusMappingPublished) => void | Promise<void>;
 }) {
   const { t, i18n } = useTranslation();
@@ -285,7 +288,8 @@ export default function TeambitionStatusMapping({
       }
       seen.add(statusId);
       entries.push([statusId, row.stage]);
-      if (row.statusName.trim()) names[statusId] = row.statusName.trim();
+      const statusName = statusNames[statusId] ?? localStatusNames[statusId] ?? row.statusName;
+      if (statusName.trim()) names[statusId] = statusName.trim();
     }
     return { statusMap: Object.fromEntries(entries), names };
   }
@@ -449,9 +453,34 @@ export default function TeambitionStatusMapping({
       : w('未发布', 'Unpublished');
   const changes = review ? mapChanges(review) : [];
   const displayedStatusMap = mappingForReview(view);
+  const displayedStatusNames = { ...localStatusNames, ...statusNames };
+  const unavailableStatusName = w('名称未获取', 'Name unavailable');
+  const displayStatusName = createStatusDisplayName(
+    displayedStatusNames,
+    unavailableStatusName,
+    [
+      ...Object.keys(displayedStatusMap),
+      ...(invalidDefaults.flatMap((stage) => [
+        ...stage.candidates,
+        ...(stage.default_status_id ? [stage.default_status_id] : []),
+      ])),
+    ],
+  );
+  const statusNameOptions = Object.entries(displayedStatusNames)
+    .sort(([, left], [, right]) => left.localeCompare(right, zh ? 'zh-CN' : 'en-US'))
+    .map(([statusId]) => ({
+      value: statusId,
+      text: displayStatusName(statusId),
+      tooltip: statusId,
+    }));
 
   return (
-    <section className="_memory-status-mapping" aria-labelledby="status-mapping-title">
+    <section
+      id="shared-status-mapping"
+      className="_memory-status-mapping"
+      aria-labelledby="status-mapping-title"
+      tabIndex={-1}
+    >
       <div className="_memory-status-mapping-heading">
         <div>
           <div className="_memory-status-mapping-titleline">
@@ -540,6 +569,14 @@ export default function TeambitionStatusMapping({
           )}
         </div>
       )}
+      {guideStage && missingStages.includes(guideStage) && canEdit && (
+        <Alert type="info" data-testid="status-mapping-stage-guide">
+          {w(
+            `请编辑映射，将真实 TB 状态归入「${stageName(guideStage)}」，核对后手动发布。`,
+            `Edit the mapping and assign an actual Teambition status to ${stageName(guideStage)}, then review and publish it manually.`,
+          )}
+        </Alert>
+      )}
       <p className="_memory-status-mapping-dependency">
         {w(
           '依赖判定：只有已完成的前置任务解除阻塞，已取消不按已完成解除前置阻塞。',
@@ -548,14 +585,16 @@ export default function TeambitionStatusMapping({
       </p>
       {invalidDefaults.map((stage) => (
         <Alert type="warning" key={stage.stage}>
-          {w(
-            view.can_manage
-              ? `${stageName(stage.stage)}默认状态 ${stage.default_status_id} 已失效，请重新设置。`
-              : `${stageName(stage.stage)}默认状态 ${stage.default_status_id} 已失效，请联系团队所有者或管理员重新设置。`,
-            view.can_manage
-              ? `The ${stageName(stage.stage)} default ${stage.default_status_id} is inactive. Set it again.`
-              : `The ${stageName(stage.stage)} default ${stage.default_status_id} is inactive. Contact a team owner or administrator to set it again.`,
-          )}
+          <span title={stage.default_status_id ?? undefined}>
+            {w(
+              view.can_manage
+                ? `${stageName(stage.stage)}默认状态 ${displayStatusName(stage.default_status_id ?? '')} 已失效，请重新设置。`
+                : `${stageName(stage.stage)}默认状态 ${displayStatusName(stage.default_status_id ?? '')} 已失效，请联系团队所有者或管理员重新设置。`,
+              view.can_manage
+                ? `The ${stageName(stage.stage)} default ${displayStatusName(stage.default_status_id ?? '')} is inactive. Set it again.`
+                : `The ${stageName(stage.stage)} default ${displayStatusName(stage.default_status_id ?? '')} is inactive. Contact a team owner or administrator to set it again.`,
+            )}
+          </span>
         </Alert>
       ))}
 
@@ -563,16 +602,16 @@ export default function TeambitionStatusMapping({
         <>
           <div className="_memory-status-mapping-list" aria-label={w('共享状态映射列表', 'Shared status mapping list')}>
             <div className="_memory-status-mapping-list-header" aria-hidden="true">
-              <span>{w('状态 ID / 名称', 'Status ID / name')}</span>
+              <span>{w('状态名称 / ID', 'Status name / ID')}</span>
               <span>{w('Memhub 阶段', 'Memhub stage')}</span>
             </div>
             {Object.entries(displayedStatusMap).map(([statusId, stage]) => {
-              const displayName = localStatusNames[statusId] ?? statusNames[statusId];
               return (
                 <div className="_memory-status-mapping-row" data-status-id={statusId} key={statusId}>
                   <div className="_memory-status-mapping-status">
-                    <code>{statusId}</code>
-                    {displayName && <span>{displayName}</span>}
+                    <span className="_memory-status-mapping-status-name" title={statusId}>
+                      {displayStatusName(statusId)}
+                    </span>
                   </div>
                   <span className="_memory-status-mapping-stage">{stageName(stage)}</span>
                 </div>
@@ -584,7 +623,7 @@ export default function TeambitionStatusMapping({
           </div>
           {canEdit && (
             <div className="_memory-status-mapping-actions">
-              <Button disabled={pending !== null} onClick={startEdit}>
+              <Button disabled={pending !== null} data-testid="edit-status-mapping" onClick={startEdit}>
                 <Pencil size={15} />{w('编辑映射', 'Edit mapping')}
               </Button>
             </div>
@@ -600,23 +639,55 @@ export default function TeambitionStatusMapping({
             {rows.map((row, index) => (
               <div className="_memory-status-mapping-edit-row" key={row.key}>
                 <div className="_memory-status-mapping-edit-status">
+                  <Select
+                    type="native"
+                    size="full"
+                    value={displayedStatusNames[row.statusId] ? row.statusId : ''}
+                    disabled={pending !== null}
+                    options={statusNameOptions}
+                    aria-label={w(`状态 ${index + 1} 名称`, `Status ${index + 1} name`)}
+                    placeholder={statusNameOptions.length > 0
+                      ? w('按名称选择状态', 'Choose a status by name')
+                      : w('名称未获取，请输入 ID', 'Names unavailable; enter an ID')}
+                    ref={(element) => {
+                      if (element) {
+                        element.title = displayedStatusNames[row.statusId] ? row.statusId : '';
+                      }
+                    }}
+                    data-testid={`mapping-status-name-${index + 1}`}
+                    onChange={(statusId) => updateRow(row.key, {
+                      statusId,
+                      statusName: displayedStatusNames[statusId] ?? '',
+                    })}
+                  />
                   <Input
                     size="full"
                     value={row.statusId}
                     disabled={pending !== null}
                     aria-label={w(`状态 ${index + 1} ID`, `Status ${index + 1} ID`)}
-                    placeholder={w('真实状态 ID', 'Actual status ID')}
-                    onChange={(value) => updateRow(row.key, { statusId: value, statusName: '' })}
+                    placeholder={w('名称未获取时输入真实状态 ID', 'Enter an actual status ID when its name is unavailable')}
+                    title={row.statusId || undefined}
+                    data-testid={`mapping-status-id-${index + 1}`}
+                    onChange={(value) => updateRow(row.key, {
+                      statusId: value,
+                      statusName: displayedStatusNames[value.trim()] ?? '',
+                    })}
                   />
-                  <Input
-                    size="full"
-                    value={row.statusName}
-                    disabled={pending !== null}
-                    aria-label={w(`状态 ${index + 1} 名称`, `Status ${index + 1} name`)}
-                    placeholder={w('状态名称（核对用）', 'Status name for review')}
-                    maxLength={200}
-                    onChange={(value) => updateRow(row.key, { statusName: value })}
-                  />
+                  {row.statusId.trim() && !displayedStatusNames[row.statusId.trim()] && (
+                    <Input
+                      size="full"
+                      value={row.statusName}
+                      disabled={pending !== null}
+                      aria-label={w(
+                        `状态 ${index + 1} 名称备注`,
+                        `Status ${index + 1} name note`,
+                      )}
+                      placeholder={w('未知名称备注（仅本页核对）', 'Unknown name note for this page only')}
+                      maxLength={200}
+                      data-testid={`mapping-status-name-note-${index + 1}`}
+                      onChange={(value) => updateRow(row.key, { statusName: value })}
+                    />
+                  )}
                 </div>
                 <Select
                   type="native"
@@ -707,8 +778,14 @@ export default function TeambitionStatusMapping({
                 {changes.map((change) => (
                   <li key={change.statusId}>
                     <div>
-                      <code>{change.statusId}</code>
-                      {review.statusNames[change.statusId] && <span>{review.statusNames[change.statusId]}</span>}
+                      <span title={change.statusId}>
+                        {createStatusDisplayName(
+                          { ...displayedStatusNames, ...review.statusNames },
+                          unavailableStatusName,
+                          Object.keys(review.statusMap),
+                        )(change.statusId)}
+                      </span>
+                      <code title={change.statusId}>{change.statusId}</code>
                     </div>
                     <span>{`${stageName(change.before)} → ${stageName(change.after)}`}</span>
                   </li>
