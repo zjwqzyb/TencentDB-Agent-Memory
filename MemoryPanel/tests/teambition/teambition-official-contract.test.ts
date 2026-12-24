@@ -316,6 +316,30 @@ describe('official Teambition MCP contract', () => {
     ]);
   });
 
+  it('sends a dueDate assignment with only the official task update arguments', async () => {
+    const calls: Array<{ tool: string; args: Record<string, unknown> }> = [];
+    const service = new OfficialTeambitionWriteService(async (tool, args) => {
+      calls.push({ tool, args });
+      return toolResult({
+        taskId: 'task-1',
+        phases: [{ name: 'fields', result: { updated: 'v4' } }],
+      });
+    });
+    const result = await service.setDueDate({
+      taskId: 'task-1',
+      dueDate: '2026-12-24T06:40:00.000Z',
+      expectedUpdated: 'must-not-be-sent',
+    });
+
+    expect(result.updated).toBe('v4');
+    expect(calls).toEqual([
+      {
+        tool: 'teambition.task.update',
+        args: { taskId: 'task-1', dueDate: '2026-12-24T06:40:00.000Z' },
+      },
+    ]);
+  });
+
   it('rejects detaching or mixing a parent update before calling the MCP', async () => {
     let calls = 0;
     const service = new OfficialTeambitionWriteService(async () => {

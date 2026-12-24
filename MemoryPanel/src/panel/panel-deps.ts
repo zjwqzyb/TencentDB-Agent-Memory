@@ -23,6 +23,7 @@ import { PanelUserIdResolver } from './infra/user-id-resolver.js';
 import { PanelTeambitionService } from './teambition/service.js';
 import type { CreateUserTbQueryService } from './teambition/contracts.js';
 import { FileMemorySessionBindingStore } from './teambition/memory-session-binding-store.js';
+import { TeambitionStatusWatcher } from './teambition/status-watcher.js';
 
 export interface PanelDeps {
   config: PanelConfig;
@@ -49,6 +50,8 @@ export interface PanelDeps {
   userIdResolver: PanelUserIdResolver;
   /** 每用户 Teambition OAuth 与只读查询。未配置时所有业务入口关闭。 */
   teambition?: PanelTeambitionService;
+  /** 后台检测 TB 网页直接完成的任务；显式配置才启用。 */
+  teambitionStatusWatcher?: TeambitionStatusWatcher;
   /** 服务端持久化的 Codex 会话任务来源绑定，用于记忆导入防旧绑定误写。 */
   memorySessionBindings: FileMemorySessionBindingStore;
 }
@@ -106,6 +109,21 @@ export function buildPanelDeps(config: PanelConfig, options?: PanelBuildOptions)
     queryFactory: options?.teambitionQueryFactory,
     attachmentRoot: config.taskAttachmentDir,
   });
+  const teambitionStatusWatcher = config.teambition.statusWatcher?.enabled
+    ? new TeambitionStatusWatcher({
+        service: teambition,
+        caller: {
+          instanceId: config.teambition.statusWatcher.instanceId,
+          teamId: config.teambition.statusWatcher.teamId,
+          userKey: config.teambition.statusWatcher.userKey,
+        },
+        projectIds: config.teambition.statusWatcher.projectIds,
+        taskIds: config.teambition.statusWatcher.taskIds,
+        intervalMs: config.teambition.statusWatcher.intervalMs,
+        stateStorePath: config.teambition.statusWatcher.stateStorePath,
+        logger,
+      })
+    : undefined;
   const memorySessionBindings = new FileMemorySessionBindingStore(
     `${config.teambition.bindingStorePath.replace(/\.json$/, '')}.memory-session-bindings.json`,
   );
@@ -125,6 +143,7 @@ export function buildPanelDeps(config: PanelConfig, options?: PanelBuildOptions)
     auth,
     userIdResolver,
     teambition,
+    teambitionStatusWatcher,
     memorySessionBindings,
   };
 }

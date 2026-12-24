@@ -17,6 +17,7 @@ import type {
   TeambitionAttachmentRecord,
   TeambitionClaimRecord,
   TeambitionClaimRelease,
+  TeambitionDueDateAssignmentRecord,
   TeambitionLocalDescription,
   TeambitionOperationReceipt,
   TeambitionSessionRecord,
@@ -49,6 +50,13 @@ const EXECUTOR_ASSIGNMENT_STATE = new Set([
   'indeterminate',
 ]);
 const SCHEDULE_DATE_STATE = new Set([
+  'applied',
+  'already_assigned',
+  'skipped',
+  'failed',
+  'indeterminate',
+]);
+const DUE_DATE_ASSIGNMENT_STATE = new Set([
   'applied',
   'already_assigned',
   'skipped',
@@ -686,7 +694,21 @@ function isAcceptance(value: unknown): value is TeambitionAcceptanceRecord {
     isTime(record.remoteUpdated) &&
     !!record.writeback &&
     WRITEBACK.has(String(record.writeback.state)) &&
-    isTime(record.writeback.at)
+    isTime(record.writeback.at) &&
+    (record.dueDateAssignment === undefined || isDueDateAssignment(record.dueDateAssignment))
+  );
+}
+
+function isDueDateAssignment(
+  value: TeambitionDueDateAssignmentRecord,
+): boolean {
+  return (
+    !!value &&
+    DUE_DATE_ASSIGNMENT_STATE.has(String(value.state)) &&
+    (value.value === null || isTime(value.value)) &&
+    isTime(value.at) &&
+    (value.detail === undefined ||
+      (typeof value.detail === 'string' && /^[a-z0-9_]{1,64}$/.test(value.detail)))
   );
 }
 
@@ -695,6 +717,7 @@ function isOperation(value: unknown): value is TeambitionOperationReceipt {
   const receipt = value as Partial<TeambitionOperationReceipt>;
   return (
     isId(receipt.key) &&
+    (receipt.dueDateAssignment === undefined || isDueDateAssignment(receipt.dueDateAssignment)) &&
     isId(receipt.requestId) &&
     typeof receipt.operation === 'string' &&
     (receipt.taskId === undefined || TASK_ID.test(String(receipt.taskId))) &&

@@ -248,6 +248,113 @@ describe('Teambition writeback status targets', () => {
     expect(next.body.message).toBe('TB_STATUS_AMBIGUOUS');
   });
 
+  it('keeps the original due date result when replaying a create that entered done', async () => {
+    const h = await connected();
+    const body = {
+      operation: 'create',
+      agent_id: agentFor('a'),
+      teambition: { project_id: PROJECT },
+      title: 'Completed on creation',
+      issue: { stage: 'done' },
+      request_id: requestId('create-completed'),
+    };
+    const first = await h.post('issue', 'a', body);
+    expect(first.response.status).toBe(200);
+    const result = first.body.data!;
+    expect(result.due_date_assignment).toMatchObject({
+      state: 'applied', value: result.external.accomplish_time,
+    });
+    expect(result.external.due_date).toBe(result.external.accomplish_time);
+    const replay = await h.post('issue', 'a', body);
+    expect(replay.body.data!.due_date_assignment).toEqual(result.due_date_assignment);
+    expect(h.mcpCalls.filter((call) => call.args.dueDate)).toHaveLength(1);
+    expect(statusWrites(h)).toBe(1);
+  });
+
+  it('sets the dueDate once when a normal update named only a done status', async () => {
+    const h = await connected();
+    const created = await createTask(h, 'Normal completion');
+    const taskId = created.task_id as string;
+    const externalId = created.external.external_id as string;
+    h.upsertTask({
+      ...h.tasks.get('tb-a')!.find((task) => task.id === externalId)!,
+      startDate: '2026-12-01T00:00:00.000Z',
+      dueDate: '2026-12-31T00:00:00.000Z',
+    });
+    const beforeStatusWrites = statusWrites(h);
+
+    const result = await updateStage(h, taskId, { status_id: 'done' });
+
+    expect(result.response.status).toBe(200);
+    expect(result.body.data!.due_date_assignment).toMatchObject({ state: 'applied' });
+    const after = await get(h, taskId);
+    const task = h.tasks.get('tb-a')!.find((item) => item.id === externalId)!;
+    expect(after.external).toMatchObject({
+      tfs_id: 'done',
+      is_done: true,
+      start_date: '2026-12-01T00:00:00.000Z',
+      due_date: task.accomplishTime,
+    });
+    expect(task).toMatchObject({
+      startDate: '2026-12-01T00:00:00.000Z',
+      dueDate: task.accomplishTime,
+      tfsId: 'done',
+      isDone: true,
+    });
+    expect(statusWrites(h)).toBe(beforeStatusWrites + 1);
+    expect(
+      h.mcpCalls.filter((call) => call.tool === 'teambition.task.update-status').at(-1),
+    ).toMatchObject({
+      args: { taskId: externalId, taskflowstatusId: 'done' },
+    });
+    expect(
+      h.mcpCalls.filter((call) => call.args.dueDate !== undefined),
+    ).toEqual([
+      {
+        token: expect.any(String),
+        tool: 'teambition.task.update',
+        args: { taskId: externalId, dueDate: task.accomplishTime },
+      },
+    ]);
+  });
+
+  it('does not rewrite the dueDate when a normal update names the current done status', async () => {
+    const h = await connected();
+    const created = await createTask(h, 'Already done');
+    const taskId = created.task_id as string;
+    const externalId = created.external.external_id as string;
+    const firstCompletionTime = '2026-12-24T06:30:00.000Z';
+    h.setTaskStatus(externalId, {
+      tfsId: 'done',
+      isDone: true,
+      accomplishTime: firstCompletionTime,
+    });
+    h.upsertTask({
+      ...h.tasks.get('tb-a')!.find((task) => task.id === externalId)!,
+      startDate: '2026-12-01T00:00:00.000Z',
+      dueDate: firstCompletionTime,
+    });
+    const beforeStatusWrites = statusWrites(h);
+    const beforeDueWrites = h.mcpCalls.filter(
+      (call) => call.args.dueDate !== undefined,
+    ).length;
+
+    h.setAvailableStatuses(externalId, ['start']);
+    const result = await updateStage(h, taskId, { status_id: 'done' });
+
+    expect(result.response.status).toBe(200);
+    expect(statusWrites(h)).toBe(beforeStatusWrites);
+    expect(h.mcpCalls.filter((call) => call.args.dueDate !== undefined)).toHaveLength(
+      beforeDueWrites,
+    );
+    const after = await get(h, taskId);
+    expect(after.external).toMatchObject({
+      tfs_id: 'done',
+      is_done: true,
+      due_date: firstCompletionTime,
+    });
+  });
+
   it('rejects a status outside the mapping or mapped to another stage without falling back', async () => {
     const h = await connected();
     const taskId = (await createTask(h, 'Invalid target')).task_id as string;
