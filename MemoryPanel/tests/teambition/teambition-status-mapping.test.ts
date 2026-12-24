@@ -146,12 +146,27 @@ describe('Teambition shared status mapping', () => {
   });
 
   it('publishes when the current status is only in the complete workflow', async () => {
-    const h = createTeambitionHarness({
-      scopes: [],
-      writeEnabled: true,
-      projectManagers: { 'tb-a': [PROJECT] },
-    });
+    const h = createTeambitionHarness({ scopes: [], writeEnabled: true });
     harnesses.push(h);
+    h.projects.set(PROJECT, {
+      name: 'Project A',
+      isArchived: false,
+      isSuspended: false,
+      members: [{
+        id: 'project-member-a',
+        userId: 'tb-a',
+        role: 2,
+        roleIds: ['role-owner'],
+      }],
+      roles: [{
+        id: 'role-owner',
+        level: 2,
+        isDefaultRole: false,
+        name: 'Owner',
+        originalId: 'owner',
+        permissions: {},
+      }],
+    });
     await activate(h);
     await h.callback(await h.start('a'));
     h.setTaskStatus('task-tb-a', { tfsId: TODO_STATUS_ID });
@@ -176,6 +191,9 @@ describe('Teambition shared status mapping', () => {
     });
     const tools = h.mcpCalls.map((call) => call.tool);
     expect(tools).toContain('teambition.task.tfs-query');
+    expect(tools).toContain('teambition.project.query');
+    expect(tools).toContain('teambition.project.member-query');
+    expect(tools).toContain('teambition.project.role-query');
     expect(tools).not.toContain('teambition.task.tfs-available');
   });
 
@@ -186,7 +204,20 @@ describe('Teambition shared status mapping', () => {
       name: 'Project A',
       isArchived: false,
       isSuspended: false,
-      ownerIds: ['tb-a'],
+      members: [{
+        id: 'project-member-a',
+        userId: 'tb-a',
+        role: 2,
+        roleIds: ['role-owner'],
+      }],
+      roles: [{
+        id: 'role-owner',
+        level: 2,
+        isDefaultRole: false,
+        name: 'Owner',
+        originalId: 'owner',
+        permissions: {},
+      }],
     });
     await activate(h);
     await h.callback(await h.start('a'));
@@ -217,11 +248,23 @@ describe('Teambition shared status mapping', () => {
     const tools = h.mcpCalls.map((call) => call.tool);
     expect(tools).toContain('teambition.task.tfs-query');
     expect(tools).toContain('teambition.project.query');
+    expect(tools).toContain('teambition.project.member-query');
+    expect(tools).toContain('teambition.project.role-query');
+    expect(
+      h.mcpCalls
+        .filter((call) => call.tool === 'teambition.project.member-query')
+        .map((call) => call.args),
+    ).toEqual([{ projectId: PROJECT, userId: 'tb-a' }]);
+    expect(
+      h.mcpCalls
+        .filter((call) => call.tool === 'teambition.project.role-query')
+        .map((call) => call.args),
+    ).toEqual([{ projectId: PROJECT, roleId: 'role-owner' }]);
     expect(tools).not.toContain('teambition.task.tfs-available');
     assertNoTeambitionWrites(h);
   });
 
-  it('rejects verification when project ownerIds are absent', async () => {
+  it('rejects verification when project member evidence is absent', async () => {
     const h = createTeambitionHarness({ scopes: [], writeEnabled: true });
     harnesses.push(h);
     h.projects.set(PROJECT, {
@@ -259,7 +302,20 @@ describe('Teambition shared status mapping', () => {
       name: 'Project A',
       isArchived: false,
       isSuspended: false,
-      ownerIds: ['tb-a'],
+      members: [{
+        id: 'project-member-a',
+        userId: 'tb-a',
+        role: 2,
+        roleIds: ['role-owner'],
+      }],
+      roles: [{
+        id: 'role-owner',
+        level: 2,
+        isDefaultRole: false,
+        name: 'Owner',
+        originalId: 'owner',
+        permissions: {},
+      }],
     });
     await activate(h);
     await h.callback(await h.start('a'));

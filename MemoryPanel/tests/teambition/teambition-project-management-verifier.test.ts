@@ -11,9 +11,17 @@ const CALLER: TeambitionCaller = {
 const TB_USER = 'tb-a';
 const ORGANIZATION = 'org-a';
 const PROJECT = 'project-a';
+const OWNER_ROLE = 'role-owner';
+const ADMIN_ROLE = 'role-admin';
+
+interface ToolResponses {
+  project?: unknown;
+  member?: unknown;
+  roles?: Record<string, unknown>;
+}
 
 interface AccessOptions {
-  result?: unknown;
+  responses?: ToolResponses;
   callReadTool?: (tool: string, args: Record<string, unknown>) => Promise<unknown>;
   assertGrantUnchanged?: () => void;
   assertSourceUnchanged?: () => void;
@@ -43,7 +51,9 @@ function createAccess(options: AccessOptions = {}): TeambitionAuthorizedAccess {
     },
     write: true,
     callTool: async () => ({}),
-    callReadTool: options.callReadTool ?? vi.fn(async () => options.result ?? projectResult()),
+    callReadTool: options.callReadTool ?? vi.fn(async (tool, args) => (
+      toolResponse(tool, args, options.responses)
+    )),
     assertAgentOwned: async () => undefined,
     readTask: async () => ({}),
     binding: () => null,
@@ -59,18 +69,69 @@ function createAccess(options: AccessOptions = {}): TeambitionAuthorizedAccess {
   } as unknown as TeambitionAuthorizedAccess;
 }
 
-function projectResult(overrides: Record<string, unknown> = {}) {
+function toolResponse(
+  tool: string,
+  args: Record<string, unknown>,
+  responses: ToolResponses = {},
+): unknown {
+  if (tool === 'teambition.project.query') {
+    return responses.project ?? projectResponse();
+  }
+  if (tool === 'teambition.project.member-query') {
+    return responses.member ?? memberResponse();
+  }
+  if (tool === 'teambition.project.role-query') {
+    const roleId = args.roleId;
+    if (typeof roleId !== 'string') return { structuredContent: {} };
+    return responses.roles?.[roleId] ?? roleResponse({ id: roleId });
+  }
+  return { structuredContent: {} };
+}
+
+function projectResponse(overrides: Record<string, unknown> = {}) {
   return {
     structuredContent: {
       result: [{
         id: PROJECT,
         organizationId: ORGANIZATION,
         creatorId: 'tb-creator',
-        ownerIds: [TB_USER],
         name: 'Project A',
-        uniqueIdPrefix: 'PA',
         isArchived: false,
         isSuspended: false,
+        ...overrides,
+      }],
+    },
+  };
+}
+
+function memberResponse(overrides: Record<string, unknown> = {}) {
+  return {
+    structuredContent: {
+      code: 200,
+      errorCode: '',
+      errorMessage: '',
+      nextPageToken: '',
+      result: [{
+        id: 'member-a',
+        userId: TB_USER,
+        role: 2,
+        roleIds: [OWNER_ROLE],
+        ...overrides,
+      }],
+    },
+  };
+}
+
+function roleResponse(overrides: Record<string, unknown> = {}) {
+  return {
+    structuredContent: {
+      result: [{
+        id: OWNER_ROLE,
+        level: 2,
+        isDefaultRole: false,
+        name: 'Owner',
+        originalId: 'owner',
+        permissions: [],
         ...overrides,
       }],
     },
@@ -98,50 +159,160 @@ function verify(
 
 describe('Teambition project management verifier', () => {
   it('accepts the current authorized user as a project owner', async () => {
-    const callReadTool = vi.fn(async () => projectResult());
+    const callReadTool = vi.fn(async (tool, args) => toolResponse(tool, args));
     const access = createAccess({ callReadTool });
 
     await expect(verify(access)).resolves.toBe(true);
-    expect(callReadTool).toHaveBeenCalledTimes(1);
-    expect(callReadTool).toHaveBeenCalledWith('teambition.project.query', {
+    expect(callReadTool).toHaveBeenCalledTimes(3);
+    expect(callReadTool).toHaveBeenNthCalledWith(1, 'teambition.project.query', {
       projectId: PROJECT,
     });
+    expect(callReadTool).toHaveBeenNthCalledWith(2, 'teambition.project.member-query', {
+      projectId: PROJECT,
+      userId: TB_USER,
+    });
+    expect(callReadTool).toHaveBeenNthCalledWith(3, 'teambition.project.role-query', {
+      projectId: PROJECT,
+      roleId: OWNER_ROLE,
+    });
+  });
+
+  it('accepts an administrator role at level 1', async () => {
+    const access = createAccess({
+      responses: {
+        member: memberResponse({ role: 1, roleIds: [ADMIN_ROLE] }),
+        roles: {
+          [ADMIN_ROLE]: roleResponse({
+            id: ADMIN_ROLE,
+            level: 1,
+            isDefaultRole: true,
+            name: 'Administrator',
+          }),
+        },
+      },
+    });
+
+    await expect(verify(access)).resolves.toBe(true);
   });
 
   it('never treats the project creator as project management evidence', async () => {
     const access = createAccess({
-      result: projectResult({ creatorId: TB_USER, ownerIds: ['tb-other'] }),
+      responses: {
+        project: projectResponse({ creatorId: TB_USER }),
+        member: memberResponse({ userId: 'tb-other' }),
+      },
     });
 
     await expect(verify(access)).resolves.toBe(false);
   });
 
   it.each([
-    ['empty', { result: { structuredContent: { result: [] } } }],
-    ['ambiguous', { result: projectResult(), duplicateProject: true }],
-    ['wrong project', { result: projectResult({ id: 'project-other' }) }],
-    ['wrong organization', { result: projectResult({ organizationId: 'org-other' }) }],
-    ['archived', { result: projectResult({ isArchived: true }) }],
-    ['suspended', { result: projectResult({ isSuspended: true }) }],
-    ['missing owners', { result: projectResult({ ownerIds: undefined }) }],
-    ['malformed owners', { result: projectResult({ ownerIds: [TB_USER, ''] }) }],
+    ['empty', { project: { structuredContent: { result: [] } } }],
+    ['ambiguous', {
+      project: {
+        structuredContent: {
+          result: [
+            projectResponse().structuredContent.result[0],
+            projectResponse().structuredContent.result[0],
+          ],
+        },
+      },
+    }],
+    ['cross-project', { project: projectResponse({ id: 'project-other' }) }],
+    ['wrong organization', { project: projectResponse({ organizationId: 'org-other' }) }],
+    ['archived', { project: projectResponse({ isArchived: true }) }],
+    ['suspended', { project: projectResponse({ isSuspended: true }) }],
+    ['non-200 code', {
+      project: {
+        structuredContent: {
+          code: 500,
+          result: [projectResponse().structuredContent.result[0]],
+        },
+      },
+    }],
+    ['error payload', { project: { structuredContent: { error: 'not_found' } } }],
   ])('rejects a %s project response', async (_name, options) => {
-    const result = options.result as unknown;
-    const duplicate = 'duplicateProject' in options;
     const access = createAccess({
-      result: duplicate
-        ? {
-          structuredContent: {
-            result: [
-              projectResult().structuredContent.result[0],
-              projectResult().structuredContent.result[0],
-            ],
-          },
-        }
-        : result,
+      responses: options,
     });
 
     await expect(verify(access)).resolves.toBe(false);
+  });
+
+  it('requires member-query to return an explicit 200 success envelope', async () => {
+    const successfulPayload = memberResponse().structuredContent;
+    const cases: ToolResponses[] = [
+      { member: { structuredContent: { ...successfulPayload, code: undefined } } },
+      { member: { structuredContent: { ...successfulPayload, code: 201 } } },
+      { member: { structuredContent: { ...successfulPayload, errorCode: 'invalid' } } },
+      { member: { structuredContent: { ...successfulPayload, errorMessage: 'invalid' } } },
+      { member: { structuredContent: { ...successfulPayload, nextPageToken: 'next' } } },
+    ];
+
+    for (const responses of cases) {
+      await expect(verify(createAccess({ responses }))).resolves.toBe(false);
+    }
+  });
+
+  it('rejects ambiguous, forged, or non-member member-query results', async () => {
+    const cases: ToolResponses[] = [
+      { member: { structuredContent: { code: 200, result: [] } } },
+      { member: { structuredContent: { code: 200, result: [
+        memberResponse().structuredContent.result[0],
+        memberResponse().structuredContent.result[0],
+      ] } } },
+      { member: memberResponse({ userId: 'tb-other' }) },
+      { member: memberResponse({ role: '2' }) },
+      { member: memberResponse({ roleIds: [] }) },
+      { member: memberResponse({ roleIds: [' '] }) },
+    ];
+
+    for (const responses of cases) {
+      await expect(verify(createAccess({ responses }))).resolves.toBe(false);
+    }
+  });
+
+  it('rejects ordinary members, external roles, and role level mismatches', async () => {
+    const cases: ToolResponses[] = [
+      {
+        member: memberResponse({ role: 0, roleIds: [OWNER_ROLE] }),
+        roles: { [OWNER_ROLE]: roleResponse({ level: 0, name: 'Member' }) },
+      },
+      {
+        member: memberResponse({ role: -1, roleIds: [OWNER_ROLE] }),
+        roles: { [OWNER_ROLE]: roleResponse({ level: -1, name: 'External' }) },
+      },
+      {
+        member: memberResponse({ role: 2, roleIds: [OWNER_ROLE] }),
+        roles: { [OWNER_ROLE]: roleResponse({ level: 1 }) },
+      },
+    ];
+
+    for (const responses of cases) {
+      await expect(verify(createAccess({ responses }))).resolves.toBe(false);
+    }
+  });
+
+  it('rejects forged, failed, ambiguous, or incomplete role-query results', async () => {
+    const cases: ToolResponses[] = [
+      { roles: { [OWNER_ROLE]: roleResponse({ id: 'role-other' }) } },
+      { roles: { [OWNER_ROLE]: { structuredContent: { code: 500, result: [] } } } },
+      { roles: { [OWNER_ROLE]: { structuredContent: { error: 'not_found' } } } },
+      { roles: { [OWNER_ROLE]: { structuredContent: { result: [] } } } },
+      { roles: { [OWNER_ROLE]: { structuredContent: { result: [
+        roleResponse().structuredContent.result[0],
+        roleResponse().structuredContent.result[0],
+      ] } } } },
+      { roles: { [OWNER_ROLE]: { structuredContent: {
+        result: [roleResponse().structuredContent.result[0]],
+        nextPageToken: 'next',
+      } } } },
+      { roles: { [OWNER_ROLE]: roleResponse({ level: '2' }) } },
+    ];
+
+    for (const responses of cases) {
+      await expect(verify(createAccess({ responses }))).resolves.toBe(false);
+    }
   });
 
   it('rejects identity, organization, or project scope mismatches before calling Teambition', async () => {
@@ -159,7 +330,7 @@ describe('Teambition project management verifier', () => {
     ];
 
     for (const [name, options] of mismatches) {
-      const callReadTool = vi.fn(async () => projectResult());
+      const callReadTool = vi.fn(async (tool, args) => toolResponse(tool, args));
       const access = createAccess({ ...options, callReadTool });
       await expect(verify(access)).resolves.toBe(false);
       expect(callReadTool).not.toHaveBeenCalled();
@@ -167,8 +338,8 @@ describe('Teambition project management verifier', () => {
     }
   });
 
-  it('rejects whitespace-only IDs in the request or owner list', async () => {
-    const access = createAccess({ result: projectResult({ ownerIds: [' '] }) });
+  it('rejects whitespace-only IDs in the request or member role list', async () => {
+    const access = createAccess({ responses: { member: memberResponse({ roleIds: [' '] }) } });
     await expect(verify(access)).resolves.toBe(false);
 
     const validAccess = createAccess();
@@ -177,30 +348,14 @@ describe('Teambition project management verifier', () => {
     await expect(verify(validAccess, { projectId: ' ' })).resolves.toBe(false);
   });
 
-  it('rejects non-200 and error project query payloads', async () => {
-    const row = projectResult().structuredContent.result[0];
-    const non200 = createAccess({
-      result: { structuredContent: { code: 500, result: [row] } },
-    });
-    await expect(verify(non200)).resolves.toBe(false);
-
-    const error = createAccess({
-      result: { structuredContent: { error: 'not_found' } },
-    });
-    await expect(verify(error)).resolves.toBe(false);
-
-    const explicitSuccess = createAccess({
-      result: { structuredContent: { code: 200, result: [row] } },
-    });
-    await expect(verify(explicitSuccess)).resolves.toBe(true);
-  });
-
   it('rejects upstream errors, invalid envelopes, and changes after the read', async () => {
     const cases: AccessOptions[] = [
       { callReadTool: async () => { throw new Error('upstream failure'); } },
-      { result: { structuredContent: { isError: true } } },
-      { result: { structuredContent: { result: 'not-an-array' } } },
-      { result: { structuredContent: {} } },
+      { responses: { project: { structuredContent: { isError: true } } } },
+      { responses: { project: { structuredContent: { result: 'not-an-array' } } } },
+      { responses: { project: { structuredContent: {} } } },
+      { responses: { member: { structuredContent: { result: 'not-an-array' } } } },
+      { responses: { roles: { [OWNER_ROLE]: { structuredContent: {} } } } },
     ];
 
     for (const options of cases) {
@@ -209,19 +364,19 @@ describe('Teambition project management verifier', () => {
 
     let calls = 0;
     await expect(verify(createAccess({
-      result: projectResult(),
+      responses: {},
       assertGrantUnchanged: () => {
         calls += 1;
-        if (calls === 2) throw new Error('grant changed');
+        if (calls === 2 || calls === 3 || calls === 4) throw new Error('grant changed');
       },
     }))).resolves.toBe(false);
 
     calls = 0;
     await expect(verify(createAccess({
-      result: projectResult(),
+      responses: {},
       assertSourceUnchanged: () => {
         calls += 1;
-        if (calls === 2) throw new Error('source changed');
+        if (calls === 2 || calls === 3 || calls === 4) throw new Error('source changed');
       },
     }))).resolves.toBe(false);
   });
