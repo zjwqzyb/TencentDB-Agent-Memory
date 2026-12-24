@@ -1053,6 +1053,7 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
               task.executorId = String(args.executorId);
             }
             if (args.startDate !== undefined) task.startDate = String(args.startDate);
+            if (args.dueDate !== undefined) task.dueDate = String(args.dueDate);
             task.updated = nextVersion();
             structuredContent = {
               taskId: task.id,
@@ -1371,12 +1372,12 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
   }
 
   /**
-   * Panel may set only startDate on the controlled claim path. DueDate and
-   * Teambition's system completion time stay read-only.
+   * Panel may set startDate on the controlled claim path and dueDate on the
+   * controlled completion path. Teambition's system completion time stays
+   * read-only.
    */
   function assertNoProtectedScheduleWrite(tool: string, args: Record<string, unknown>): void {
     for (const key of [
-      'dueDate',
       'start_date',
       'due_date',
       'accomplishTime',
@@ -1444,6 +1445,19 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
         /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(startDate);
       if (!isUtcIso) {
         throw new Error(`${tool} requires a UTC ISO timestamp for startDate`);
+      }
+    }
+    if (tool === 'teambition.task.update' && args.dueDate !== undefined) {
+      const keys = Object.keys(args);
+      if (keys.some((key) => key !== 'taskId' && key !== 'dueDate')) {
+        throw new Error(`${tool} dueDate write must be standalone: ${keys.join(',')}`);
+      }
+      const dueDate = args.dueDate;
+      const isUtcIso =
+        typeof dueDate === 'string' &&
+        /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(dueDate);
+      if (!isUtcIso) {
+        throw new Error(`${tool} requires a UTC ISO timestamp for dueDate`);
       }
     }
     if (tool === 'teambition.task.update' && args.executorId !== undefined) {

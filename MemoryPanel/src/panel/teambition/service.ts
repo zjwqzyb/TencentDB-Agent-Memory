@@ -525,6 +525,39 @@ export class PanelTeambitionService {
     }
   }
 
+  /**
+   * Bound tasks the completion watcher may observe for this caller. A record
+   * is included only when it is in the caller's instance, team, organization
+   * and project scope, and was bound by the same Memhub user and TB account.
+   */
+  async statusWatcherTargets(
+    caller: TeambitionCaller,
+    input: { projectIds?: readonly string[]; taskIds?: readonly string[] },
+  ): Promise<TeambitionBindingRecord[]> {
+    const access = await this.authorizedAccess(caller);
+    const projects = new Set(input.projectIds ?? []);
+    const tasks = new Set(input.taskIds ?? []);
+    return this.bindingStore.list().filter((record) => {
+      if (
+        record.instanceId !== caller.instanceId ||
+        record.teamId !== caller.teamId ||
+        record.organizationId !== access.scope.organizationId ||
+        !access.scope.projectIds.includes(record.projectId)
+      ) {
+        return false;
+      }
+      if (projects.size > 0 && !projects.has(record.projectId)) return false;
+      if (tasks.size > 0 && !tasks.has(record.taskId) && !tasks.has(record.externalId)) {
+        return false;
+      }
+      return record.links.some(
+        (link) =>
+          link.userId === access.memhubUserId &&
+          link.tbUserId === access.authorization.tbUserId,
+      );
+    });
+  }
+
   /** Server-side task routing view. This is not returned by the status route. */
   async currentTaskSource(caller: TeambitionCaller): Promise<TeambitionTaskSourceSnapshot> {
     const disabledScope = this.teamScope(caller.teamId, '', caller.instanceId);

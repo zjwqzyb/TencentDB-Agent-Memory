@@ -12,6 +12,7 @@ export function main(): void {
   serve(
     { fetch: app.fetch, hostname: config.server.host, port: config.server.port },
     (info) => {
+      deps.teambitionStatusWatcher?.start();
       deps.logger.info('panel listening', {
         url: `http://${config.server.host}:${info.port}`,
         mode: 'stateless',
@@ -45,6 +46,7 @@ export function main(): void {
 
   const shutdown = async (): Promise<void> => {
     deps.logger.info('panel shutting down');
+    deps.teambitionStatusWatcher?.stop();
     await deps.apiCallTelemetry.shutdown();
     process.exit(0);
   };

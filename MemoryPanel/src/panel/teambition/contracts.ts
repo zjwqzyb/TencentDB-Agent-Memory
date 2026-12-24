@@ -164,7 +164,7 @@ export interface TeambitionTaskDetail {
   projectId: string;
   content?: string;
   note?: string | null;
-  /** Read-only Teambition schedule, passed through as returned. Never written. */
+  /** Task schedule as returned by TB. Only the server can mirror a claim or completion time. */
   startDate?: string | null;
   dueDate?: string | null;
   /**
@@ -790,6 +790,8 @@ export interface TeambitionIssueView {
       comment_id?: string;
       detail?: string;
     };
+    /** Result of mirroring this completion time into Teambition's dueDate field. */
+    due_date_assignment: TeambitionDueDateAssignmentView;
     /** Teambition business completion, reported apart from the summary. */
     transition: TeambitionTransitionView;
   } | null;
@@ -826,6 +828,7 @@ export interface TeambitionIssueView {
       items?: TeambitionAcceptanceItem[];
       accomplish_time?: TeambitionAccomplishObservation;
       summary_times?: TeambitionSummaryTimesState;
+      due_date_assignment?: TeambitionDueDateAssignmentView;
       transition?: TeambitionTransitionView;
     }>;
     operations: Array<{ operation: string; state: string; at: string }>;
@@ -844,6 +847,11 @@ export interface TeambitionIssueView {
       reason?: string;
     }>;
   };
+  /**
+   * Due-date sync of a completion transition that had no Memhub acceptance
+   * record. Completion operations also report it under `acceptance`.
+   */
+  due_date_assignment?: TeambitionDueDateAssignmentView;
   warnings: string[];
   remote_changed: boolean;
   untrusted_content: true;
@@ -1028,6 +1036,30 @@ export interface TeambitionStartDateAssignmentView {
   detail?: string;
 }
 
+export type TeambitionDueDateAssignmentState =
+  | 'applied'
+  | 'already_assigned'
+  | 'skipped'
+  | 'failed'
+  | 'indeterminate';
+
+export interface TeambitionDueDateAssignmentRecord {
+  state: TeambitionDueDateAssignmentState;
+  /**
+   * Completion time this operation intended to write, in Teambition's raw
+   * ISO 8601 form. It is null when no trusted completion time was available.
+   */
+  value: string | null;
+  at: string;
+  detail?: string;
+}
+
+export interface TeambitionDueDateAssignmentView {
+  state: TeambitionDueDateAssignmentState;
+  value: string | null;
+  detail?: string;
+}
+
 export interface TeambitionAcceptanceRecord {
   taskId: string;
   teamId: string;
@@ -1059,6 +1091,8 @@ export interface TeambitionAcceptanceRecord {
   summaryTimes?: TeambitionSummaryTimesState;
   /** Business completion transition of this acceptance, absent on records written before it existed. */
   transition?: TeambitionTransitionView;
+  /** Due-date sync of this acceptance, absent on records written before it existed. */
+  dueDateAssignment?: TeambitionDueDateAssignmentRecord;
 }
 
 export interface TeambitionWorkItemRecord {
@@ -1149,6 +1183,8 @@ export interface TeambitionOperationReceipt {
     | 'unsupported'
     | 'verified'
     | 'partial';
+  /** Local outcome for replay of a create/update with a status transition. */
+  dueDateAssignment?: TeambitionDueDateAssignmentRecord;
   /** Reconciliation marker embedded in remote content. */
   marker?: string;
   /** Hashes and target identifiers only; never field content. */
@@ -1157,6 +1193,13 @@ export interface TeambitionOperationReceipt {
     executorAssignmentAttempted?: true;
     /** The claim startDate write was sent; retries reconcile instead of resending. */
     startDateAssignmentAttempted?: true;
+    /** This write moved a task from not-done to a done status. */
+    completionTransitionAttempted?: true;
+    /** The completion dueDate write was sent; retries reconcile instead of resending. */
+    dueDateAssignmentAttempted?: true;
+    /** Pin reconciliation to this completion, even after a reopen. */
+    completionTimeSha256?: string;
+    startDateSha256?: string;
     contentSha256?: string;
     noteSha256?: string;
     parentExternalId?: string | null;
@@ -1292,6 +1335,11 @@ export interface TeambitionWriteService {
   setStartDate(input: {
     taskId: string;
     startDate: string;
+    expectedUpdated: string;
+  }): Promise<TeambitionWriteResult>;
+  setDueDate(input: {
+    taskId: string;
+    dueDate: string;
     expectedUpdated: string;
   }): Promise<TeambitionWriteResult>;
   commentTask(input: {

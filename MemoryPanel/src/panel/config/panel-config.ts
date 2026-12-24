@@ -55,6 +55,14 @@ function envBoolFirst(keys: string[], fallback: boolean): boolean {
   return raw === '' ? fallback : raw === 'true' || raw === '1';
 }
 
+function envList(key: string): string[] {
+  const raw = env(key, '');
+  if (!raw) return [];
+  return raw.split(',')
+    .map((value) => value.trim())
+    .filter(Boolean);
+}
+
 /**
  * 解析 Panel Session/加密密钥（**内部生成，不接受外部配置**）：
  * 1. 优先从持久文件读取（与 identity 绑定同目录，生命周期一致）；
@@ -159,6 +167,20 @@ export interface PanelTeambitionConfig {
   taskUrlTemplate: string;
   /** Optional public Memhub base URL used in safe acceptance summaries. */
   publicBaseUrl: string;
+  /** Background completion watcher for changes made directly in Teambition. */
+  statusWatcher?: PanelTeambitionStatusWatcherConfig;
+}
+
+export interface PanelTeambitionStatusWatcherConfig {
+  enabled: boolean;
+  instanceId: string;
+  teamId: string;
+  /** Supplied by deployment secret storage; never written to logs. */
+  userKey: string;
+  projectIds: string[];
+  taskIds: string[];
+  intervalMs: number;
+  stateStorePath: string;
 }
 
 export interface PanelConfig {
@@ -398,6 +420,27 @@ function buildTeambitionConfig(): PanelTeambitionConfig {
       throw new Error('PANEL_TEAMBITION_PUBLIC_BASE_URL is invalid');
     }
   }
+  const statusWatcherEnabled = envBool('PANEL_TEAMBITION_STATUS_WATCHER_ENABLED', false);
+  const statusWatcherInstance = env('PANEL_TEAMBITION_STATUS_WATCHER_INSTANCE_ID', '');
+  const statusWatcherTeam = env('PANEL_TEAMBITION_STATUS_WATCHER_TEAM_ID', '');
+  const statusWatcherUserKey = env('PANEL_TEAMBITION_STATUS_WATCHER_USER_KEY', '');
+  const statusWatcherProjectIds = envList('PANEL_TEAMBITION_STATUS_WATCHER_PROJECT_IDS');
+  const statusWatcherTaskIds = envList('PANEL_TEAMBITION_STATUS_WATCHER_TASK_IDS');
+  const statusWatcherIntervalMs = envInt(
+    'PANEL_TEAMBITION_STATUS_WATCHER_INTERVAL_MS',
+    60_000,
+  );
+  if (statusWatcherEnabled) {
+    if (!enabled || !envBool('PANEL_TEAMBITION_WRITE_ENABLED', false)) {
+      throw new Error('PANEL_TEAMBITION_STATUS_WATCHER_ENABLED requires Teambition writes');
+    }
+    if (!statusWatcherInstance || !statusWatcherTeam || !statusWatcherUserKey) {
+      throw new Error('PANEL_TEAMBITION_STATUS_WATCHER instance, team and user key are required');
+    }
+    if (!Number.isInteger(statusWatcherIntervalMs) || statusWatcherIntervalMs < 1 || statusWatcherIntervalMs > 2_147_483_647) {
+      throw new Error('PANEL_TEAMBITION_STATUS_WATCHER_INTERVAL_MS must be a valid positive timer interval');
+    }
+  }
   const identityStorePath = env('PANEL_AUTH_IDENTITY_STORE_PATH', './data/panel-auth-identities.json');
   return {
     enabled,
@@ -448,6 +491,19 @@ function buildTeambitionConfig(): PanelTeambitionConfig {
     attachmentWriteEnabled: envBool('PANEL_TEAMBITION_ATTACHMENT_WRITE_ENABLED', false),
     taskUrlTemplate,
     publicBaseUrl,
+    statusWatcher: {
+      enabled: statusWatcherEnabled,
+      instanceId: statusWatcherInstance,
+      teamId: statusWatcherTeam,
+      userKey: statusWatcherUserKey,
+      projectIds: statusWatcherProjectIds,
+      taskIds: statusWatcherTaskIds,
+      intervalMs: statusWatcherIntervalMs,
+      stateStorePath: env(
+        'PANEL_TEAMBITION_STATUS_WATCHER_STATE_PATH',
+        join(env('KNOWLEDGE_DATA_DIR', './data'), 'teambition-status-watcher.json'),
+      ),
+    },
   };
 }
 

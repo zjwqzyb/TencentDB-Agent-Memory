@@ -167,15 +167,23 @@ async function claimed(h: TeambitionHarness) {
   return { taskId: prepared.task_id as string, startedAt: claimedView.execution.agent_started_at! };
 }
 
-function expectClaimScheduleSynced(h: TeambitionHarness, current: TeambitionIssueView) {
+function expectClaimScheduleSynced(
+  h: TeambitionHarness,
+  current: TeambitionIssueView,
+  dueDate = DUE,
+) {
   const claimedAt = current.execution.agent_started_at;
-  expect(current.external).toMatchObject({ start_date: claimedAt, due_date: DUE });
-  expect(fixture(h)).toMatchObject({ startDate: claimedAt, dueDate: DUE });
+  expect(current.external).toMatchObject({ start_date: claimedAt, due_date: dueDate });
+  expect(fixture(h)).toMatchObject({ startDate: claimedAt, dueDate });
   const updates = calls(h, 'teambition.task.update');
   expect(updates.every((call) =>
-    call.args.executorId !== undefined || call.args.startDate !== undefined,
+    call.args.executorId !== undefined ||
+    call.args.startDate !== undefined ||
+    call.args.dueDate !== undefined,
   )).toBe(true);
-  expect(updates.every((call) => call.args.dueDate === undefined)).toBe(true);
+  expect(updates.filter((call) => call.args.dueDate !== undefined)).toHaveLength(
+    dueDate === DUE ? 0 : 1,
+  );
   expect(updates.filter((call) => call.args.startDate !== undefined)).toHaveLength(1);
   expect(updates.filter((call) => call.args.executorId !== undefined)).toHaveLength(1);
 }
@@ -342,7 +350,7 @@ describe('Teambition Agent execution times on claim and complete', () => {
         args: { taskId: EXTERNAL_ID, taskflowstatusId: 'done' },
       },
     ]);
-    expectClaimScheduleSynced(h, completed);
+    expectClaimScheduleSynced(h, completed, completedAt);
 
     // A later independent get keeps both Agent times and the native time.
     h.advance(5 * MINUTE);
@@ -359,6 +367,270 @@ describe('Teambition Agent execution times on claim and complete', () => {
     expect(closed.execution.teambition.actual_end.checked_at).toMatch(UTC_ISO);
     expect(calls(h, 'teambition.task.comment')).toHaveLength(1);
     expect(calls(h, 'teambition.task.update-status')).toHaveLength(1);
+  });
+
+  it('sets only the Teambition dueDate when a completion transition newly enters done', async () => {
+    const h = await connected();
+    const { taskId, startedAt } = await claimed(h);
+    h.advance(5 * MINUTE);
+    const completedAt = at(5 * MINUTE);
+    const body = {
+      ...completeBody(taskId, 1, 'complete-due-date'),
+      teambition: { updated: fixture(h).updated },
+    };
+
+    const completed = view(await h.post('issue', 'a', body));
+
+    expect(completed.external).toMatchObject({
+      start_date: startedAt,
+      due_date: completedAt,
+      accomplish_time: completedAt,
+      mapped_stage: 'done',
+      is_done: true,
+      tfs_id: 'done',
+    });
+    expect(fixture(h)).toMatchObject({
+      startDate: startedAt,
+      dueDate: completedAt,
+      accomplishTime: completedAt,
+      tfsId: 'done',
+      isDone: true,
+    });
+    expect(completed.acceptance!.due_date_assignment).toMatchObject({
+      state: 'applied',
+      value: completedAt,
+    });
+    expect(completed.trace.acceptances[0]!.due_date_assignment).toMatchObject({
+      state: 'applied',
+      value: completedAt,
+    });
+
+    const dueDateWrites = calls(h, 'teambition.task.update').filter(
+      (call) => call.args.dueDate !== undefined,
+    );
+    expect(dueDateWrites).toEqual([
+      {
+        token: expect.any(String),
+        tool: 'teambition.task.update',
+        args: { taskId: EXTERNAL_ID, dueDate: completedAt },
+      },
+    ]);
+    expect(
+      calls(h, 'teambition.task.update').every(
+        (call) =>
+          call.args.executorId !== undefined ||
+          call.args.startDate !== undefined ||
+          call.args.dueDate !== undefined,
+      ),
+    ).toBe(true);
+    expect(
+      calls(h, 'teambition.task.update').filter(
+        (call) => call.args.startDate !== undefined,
+      ),
+    ).toHaveLength(1);
+
+    const closed = await getTask(h, taskId);
+    expect(closed.external).toMatchObject({
+      start_date: startedAt,
+      due_date: completedAt,
+      accomplish_time: completedAt,
+    });
+    expect(closed.acceptance!.due_date_assignment).toMatchObject({
+      state: 'applied',
+      value: completedAt,
+    });
+
+    const replayed = view(await h.post('issue', 'a', body));
+    expect(replayed.acceptance!.due_date_assignment).toMatchObject({
+      state: 'applied',
+      value: completedAt,
+    });
+    expect(
+      calls(h, 'teambition.task.update').filter(
+        (call) => call.args.dueDate !== undefined,
+      ),
+    ).toHaveLength(1);
+    expect(calls(h, 'teambition.task.update-status')).toHaveLength(1);
+    expect(calls(h, 'teambition.task.comment')).toHaveLength(1);
+  });
+
+  it('reports a rejected dueDate write separately from the applied completion transition', async () => {
+    const h = await connected();
+    const { taskId, startedAt } = await claimed(h);
+    h.advance(5 * MINUTE);
+    h.failNext.set('teambition.task.update', 'error');
+    const body = completeBody(taskId, 1, 'complete-due-date-rejected');
+
+    const completed = view(await h.post('issue', 'a', body));
+    const completedAt = at(5 * MINUTE);
+
+    expect(completed.acceptance!.transition).toMatchObject({
+      state: 'applied',
+      status_id: 'done',
+    });
+    expect(completed.acceptance!.due_date_assignment).toMatchObject({
+      state: 'failed',
+      value: completedAt,
+      detail: expect.any(String),
+    });
+    expect(completed.external).toMatchObject({
+      start_date: startedAt,
+      due_date: DUE,
+      accomplish_time: completedAt,
+      mapped_stage: 'done',
+    });
+    expect(fixture(h)).toMatchObject({
+      startDate: startedAt,
+      dueDate: DUE,
+      accomplishTime: completedAt,
+    });
+    expect(calls(h, 'teambition.task.update-status')).toHaveLength(1);
+    expect(
+      calls(h, 'teambition.task.update').filter(
+        (call) => call.args.dueDate !== undefined,
+      ),
+    ).toEqual([
+      {
+        token: expect.any(String),
+        tool: 'teambition.task.update',
+        args: { taskId: EXTERNAL_ID, dueDate: completedAt },
+      },
+    ]);
+
+    const replayed = view(await h.post('issue', 'a', body));
+    expect(replayed.acceptance!.due_date_assignment.state).toBe('failed');
+    expect(
+      calls(h, 'teambition.task.update').filter(
+        (call) => call.args.dueDate !== undefined,
+      ),
+    ).toHaveLength(1);
+    expect(calls(h, 'teambition.task.update-status')).toHaveLength(1);
+  });
+
+  it('reconciles a lost dueDate response by read-back without sending it twice', async () => {
+    const h = await connected();
+    const { taskId, startedAt } = await claimed(h);
+    h.advance(5 * MINUTE);
+    h.failNext.set('teambition.task.update', 'lost');
+    const body = completeBody(taskId, 1, 'complete-due-date-lost');
+    const callsBefore = h.mcpCalls.length;
+
+    const completed = view(await h.post('issue', 'a', body));
+    const completedAt = at(5 * MINUTE);
+    const writes = h.mcpCalls.slice(callsBefore);
+    const dueIndex = writes.findIndex((call) => call.args.dueDate === completedAt);
+    expect(dueIndex).toBeGreaterThanOrEqual(0);
+    expect(writes.slice(dueIndex + 1).some((call) => call.tool === 'teambition.task.query')).toBe(true);
+    expect(completed.external.due_date).toBe(completedAt);
+    expect(completed.acceptance!.transition).toMatchObject({
+      state: 'applied',
+      status_id: 'done',
+    });
+    expect(completed.acceptance!.due_date_assignment).toMatchObject({
+      state: 'applied',
+      value: completedAt,
+    });
+    expect(fixture(h)).toMatchObject({
+      startDate: startedAt,
+      dueDate: completedAt,
+      accomplishTime: completedAt,
+    });
+    expect(
+      calls(h, 'teambition.task.update').filter(
+        (call) => call.args.dueDate !== undefined,
+      ),
+    ).toHaveLength(1);
+    expect(calls(h, 'teambition.task.update-status')).toHaveLength(1);
+
+    const replayed = view(await h.post('issue', 'a', body));
+    expect(replayed.acceptance!.due_date_assignment).toMatchObject({
+      state: 'applied',
+      value: completedAt,
+    });
+    expect(
+      calls(h, 'teambition.task.update').filter(
+        (call) => call.args.dueDate !== undefined,
+      ),
+    ).toHaveLength(1);
+    expect(calls(h, 'teambition.task.update-status')).toHaveLength(1);
+  });
+
+  it('can verify a delayed dueDate on a live get without a second write', async () => {
+    const h = await connected();
+    const { taskId } = await claimed(h);
+    h.advance(MINUTE);
+    h.failNext.set('teambition.task.update', 'timeout');
+    const body = completeBody(taskId, 1, 'delayed-date');
+    const first = view(await h.post('issue', 'a', body));
+    expect(first.acceptance!.due_date_assignment.state).toBe('indeterminate');
+    fixture(h).dueDate = at(MINUTE);
+    const confirmed = await getTask(h, taskId);
+    expect(confirmed.acceptance!.due_date_assignment).toMatchObject({
+      state: 'applied', value: at(MINUTE),
+    });
+    expect(confirmed.trace.acceptances[0]!.due_date_assignment?.state).toBe('applied');
+    expect(calls(h, 'teambition.task.update').filter((call) => call.args.dueDate)).toHaveLength(1);
+    expect(calls(h, 'teambition.task.update-status')).toHaveLength(1);
+  });
+
+  it('never treats a later completion as confirmation of an earlier timed-out write', async () => {
+    const h = await connected();
+    const { taskId } = await claimed(h);
+    h.advance(MINUTE);
+    h.failNext.set('teambition.task.update', 'timeout');
+    const body = completeBody(taskId, 1, 'timeout-then-reopen');
+
+    const completed = view(await h.post('issue', 'a', body));
+    expect(completed.acceptance!.transition.state).toBe('applied');
+    expect(completed.acceptance!.due_date_assignment.state).toBe('indeterminate');
+    expect(completed.external.due_date).toBe(DUE);
+    expect(completed.warnings).toContain('TB_DUE_DATE_ASSIGNMENT_INDETERMINATE');
+
+    h.advance(MINUTE);
+    h.setTaskStatus(EXTERNAL_ID, { accomplishTime: at(2 * MINUTE) });
+    fixture(h).dueDate = at(2 * MINUTE);
+    const retry = view(await h.post('issue', 'a', body));
+    expect(retry.acceptance!.due_date_assignment.state).toBe('indeterminate');
+    expect(calls(h, 'teambition.task.update').filter((c) => c.args.dueDate)).toHaveLength(1);
+    expect(calls(h, 'teambition.task.update-status')).toHaveLength(1);
+    expect(calls(h, 'teambition.task.comment')).toHaveLength(1);
+  });
+
+  it('does not write dueDate when the business completion transition fails', async () => {
+    const h = await connected();
+    const { taskId, startedAt } = await claimed(h);
+    h.advance(5 * MINUTE);
+    h.failNext.set('teambition.task.update-status', 'error');
+    const body = completeBody(taskId, 1, 'complete-status-fails-no-due');
+
+    const completed = view(await h.post('issue', 'a', body));
+
+    expect(completed.acceptance!.transition).toMatchObject({
+      state: 'failed',
+      status_id: 'done',
+    });
+    expect(completed.acceptance!.due_date_assignment.state).toBe('skipped');
+    expect(fixture(h)).toMatchObject({
+      startDate: startedAt,
+      dueDate: DUE,
+      tfsId: 'start',
+      isDone: false,
+      accomplishTime: '',
+    });
+    expect(
+      calls(h, 'teambition.task.update').filter(
+        (call) => call.args.dueDate !== undefined,
+      ),
+    ).toHaveLength(0);
+    expect(calls(h, 'teambition.task.update-status')).toHaveLength(1);
+
+    const replayed = view(await h.post('issue', 'a', body));
+    expect(replayed.acceptance!.due_date_assignment.state).toBe('skipped');
+    expect(
+      calls(h, 'teambition.task.update').filter(
+        (call) => call.args.dueDate !== undefined,
+      ),
+    ).toHaveLength(0);
   });
 
   it('does not transition when the post-summary task read fails and reports native time separately', async () => {
@@ -465,6 +737,10 @@ describe('Teambition Agent execution times on claim and complete', () => {
       state: 'skipped',
       detail: 'write_disabled',
       status_id: null,
+    });
+    expect(completed.acceptance!.due_date_assignment).toMatchObject({
+      state: 'skipped',
+      detail: 'write_disabled',
     });
     expect(calls(h, 'teambition.task.comment')).toHaveLength(0);
     expect(calls(h, 'teambition.task.tfs-available')).toHaveLength(0);
@@ -762,6 +1038,8 @@ describe('Teambition Agent execution times on claim and complete', () => {
     });
     expect(completed.external.accomplish_time).toBe(row.state === 'observed' ? row.value : null);
     expect(completed.warnings).toContain(row.warning);
+    expect(completed.acceptance!.due_date_assignment.state).toBe('skipped');
+    expect(calls(h, 'teambition.task.update').filter((c) => c.args.dueDate)).toHaveLength(0);
   });
 
   it('never resets the Agent times on a repeated claim, a replayed completion or a refused second completion', async () => {
@@ -796,7 +1074,7 @@ describe('Teambition Agent execution times on claim and complete', () => {
     });
     expect(calls(h, 'teambition.task.comment')).toHaveLength(1);
     expect(calls(h, 'teambition.task.update-status')).toHaveLength(1);
-    expectClaimScheduleSynced(h, after);
+    expectClaimScheduleSynced(h, after, completedAt);
   });
 
   it('refuses a completion dated before the first claim as clock skew and writes nothing', async () => {

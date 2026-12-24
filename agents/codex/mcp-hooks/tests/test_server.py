@@ -71,6 +71,8 @@ class ServerSmokeTests(unittest.TestCase):
             self.assertIn("external.executor_id", task_tool["description"])
             self.assertIn("start_date_assignment.state", task_tool["description"])
             self.assertIn("start_date_assignment.value", task_tool["description"])
+            self.assertIn("acceptance.due_date_assignment", task_tool["description"])
+            self.assertIn("top-level due_date_assignment", task_tool["description"])
             self.assertIn("report partial success accurately", task_tool["description"])
             self.assertIn("indeterminate requires retaining the original request_id", task_tool["description"])
             self.assertIn("external.due_date", task_tool["description"])
