@@ -23,6 +23,7 @@ import type { TeambitionChangeTargetPreview } from './teambition-change-impact-a
 import TeambitionStatusDefaults from './TeambitionStatusDefaults';
 import TeambitionStatusMapping from './TeambitionStatusMapping';
 import { teambitionStatusNamesApi } from './teambition-status-mapping-api';
+import type { TeambitionStatusNamesState } from './teambition-status-name';
 import './teambition-task-source.css';
 
 type PendingAction = 'status' | 'start' | 'confirm' | 'cancel' | 'preview' | 'activate' | null;
@@ -157,17 +158,47 @@ export default function TeambitionTaskSourceSection({ teamId }: { teamId: string
     revision: number;
   } | null>(null);
   const [statusDefaultsRevision, setStatusDefaultsRevision] = useState(0);
-  const [statusNames, setStatusNames] = useState<Record<string, string>>({});
+  const [statusNamesResult, setStatusNamesResult] = useState<{
+    scope: string;
+    state: TeambitionStatusNamesState;
+    names: Record<string, string>;
+  }>({ scope: '', state: 'idle', names: {} });
+  const [statusNamesAttempt, setStatusNamesAttempt] = useState({ scope: '', value: 0 });
   const [mappingGuideStage, setMappingGuideStage] = useState<TeambitionIssueStage | null>(null);
   const requestSequence = useRef(0);
   const activeRequest = useRef<AbortController | null>(null);
   const statusNamesRequestSequence = useRef(0);
   const callbackConsumed = useRef(false);
   const namesProjectId = status?.configured ? status.default_project_id : null;
+  const namesConnected = Boolean(status?.configured && status.connected);
+  const statusNamesScope = `${teamId}:${namesProjectId ?? 'native'}:${namesConnected ? 'connected' : 'disconnected'}`;
+  const statusNamesAttemptValue = statusNamesAttempt.scope === statusNamesScope
+    ? statusNamesAttempt.value
+    : 0;
+  const currentStatusNames = statusNamesResult.scope === statusNamesScope
+    ? statusNamesResult
+    : {
+        scope: statusNamesScope,
+        state: (!namesProjectId
+          ? 'idle'
+          : namesConnected
+            ? 'loading'
+            : 'unauthorized') as TeambitionStatusNamesState,
+        names: {},
+      };
+  const statusNames = currentStatusNames.names;
+  const statusNamesState = currentStatusNames.state;
 
   const refreshStatusDefaults = useCallback(() => {
     setStatusDefaultsRevision((revision) => revision + 1);
   }, []);
+
+  const retryStatusNames = useCallback(() => {
+    setStatusNamesAttempt((current) => ({
+      scope: statusNamesScope,
+      value: (current.scope === statusNamesScope ? current.value : 0) + 1,
+    }));
+  }, [statusNamesScope]);
 
   const failureMessage = useCallback(
     (code: TeambitionCandidateFailureCode | null) =>
@@ -238,25 +269,59 @@ export default function TeambitionTaskSourceSection({ teamId }: { teamId: string
 
   useEffect(() => {
     const sequence = ++statusNamesRequestSequence.current;
-    setStatusNames({});
-    setMappingGuideStage(null);
-    if (!namesProjectId) return;
+    if (statusNamesAttemptValue === 0) setMappingGuideStage(null);
+    if (!namesProjectId) {
+      setStatusNamesResult({ scope: statusNamesScope, state: 'idle', names: {} });
+      return;
+    }
+    if (!namesConnected) {
+      setStatusNamesResult({ scope: statusNamesScope, state: 'unauthorized', names: {} });
+      return;
+    }
 
     const controller = new AbortController();
+    setStatusNamesResult({ scope: statusNamesScope, state: 'loading', names: {} });
     void teambitionStatusNamesApi.view(teamId, controller.signal)
       .then((result) => {
         if (
           sequence !== statusNamesRequestSequence.current ||
-          controller.signal.aborted ||
-          result.project_id !== namesProjectId
+          controller.signal.aborted
         ) return;
-        setStatusNames(result.status_names);
+        if (result.project_id !== namesProjectId) {
+          throw new Error('Teambition status names belong to a different project');
+        }
+        const hasNames = Object.values(result.status_names).some((name) => name.trim());
+        if (!hasNames && statusNamesAttemptValue === 0) {
+          retryStatusNames();
+          return;
+        }
+        setStatusNamesResult({
+          scope: statusNamesScope,
+          state: hasNames ? 'ready' : 'empty',
+          names: result.status_names,
+        });
       })
-      .catch(() => {
-        // Older Panel versions and temporary name lookup failures retain the ID fallback.
+      .catch((requestError) => {
+        if (sequence !== statusNamesRequestSequence.current || controller.signal.aborted) return;
+        const code = requestError instanceof ApiError ? requestError.rawMessage?.trim() : '';
+        if (code && ['TB_NOT_CONNECTED', 'TB_AUTH_REJECTED', 'TB_USER_MISMATCH', 'TB_PROJECT_NOT_AUTHORIZED'].includes(code)) {
+          setStatusNamesResult({ scope: statusNamesScope, state: 'unauthorized', names: {} });
+        } else if (statusNamesAttemptValue === 0) {
+          retryStatusNames();
+        } else {
+          // Older Panel versions and terminal failures retain the status ID fallback.
+          setStatusNamesResult({ scope: statusNamesScope, state: 'error', names: {} });
+        }
       });
     return () => controller.abort();
-  }, [namesProjectId, teamId]);
+  }, [
+    namesConnected,
+    namesProjectId,
+    retryStatusNames,
+    statusNamesAttemptValue,
+    statusNamesScope,
+    teamId,
+  ]);
 
   function replaceCandidate(candidate: TeambitionCandidate) {
     setStatus((current) => (current ? { ...current, candidate } : current));
@@ -609,6 +674,7 @@ export default function TeambitionTaskSourceSection({ teamId }: { teamId: string
                 key={`${teamId}-${status.management_source}-${status.default_project_id ?? 'native'}`}
                 teamId={teamId}
                 statusNames={statusNames}
+                statusNamesState={statusNamesState}
                 guideStage={mappingGuideStage}
                 onPublished={refreshStatusDefaults}
               />
@@ -616,8 +682,11 @@ export default function TeambitionTaskSourceSection({ teamId }: { teamId: string
                 key={`${teamId}-${status.default_project_id ?? 'native'}-${statusDefaultsRevision}`}
                 teamId={teamId}
                 statusNames={statusNames}
+                statusNamesState={statusNamesState}
+                statusNamesAttempt={statusNamesAttemptValue}
                 managementSource={status.management_source}
                 onConfigureStage={configureStatusMapping}
+                onRetryStatusNames={retryStatusNames}
               />
             </>
           )}

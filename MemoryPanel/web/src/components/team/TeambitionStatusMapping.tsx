@@ -15,7 +15,10 @@ import {
   type TeambitionStatusMap,
   type TeambitionStatusMappingView,
 } from './teambition-status-mapping-api';
-import { createStatusDisplayName } from './teambition-status-name';
+import {
+  createStatusDisplayNameForState,
+  type TeambitionStatusNamesState,
+} from './teambition-status-name';
 import './teambition-status-mapping.css';
 
 type DraftRow = {
@@ -134,12 +137,14 @@ function mapChanges(review: Review) {
 export default function TeambitionStatusMapping({
   teamId,
   statusNames = {},
+  statusNamesState = 'idle',
   guideStage = null,
   onPublished,
 }: {
   teamId: string;
   /** Optional workflow display names. Status IDs remain the only values submitted to Panel. */
   statusNames?: Record<string, string>;
+  statusNamesState?: TeambitionStatusNamesState;
   guideStage?: TeambitionIssueStage | null;
   onPublished?: (result: TeambitionStatusMappingPublished) => void | Promise<void>;
 }) {
@@ -454,9 +459,13 @@ export default function TeambitionStatusMapping({
   const changes = review ? mapChanges(review) : [];
   const displayedStatusMap = mappingForReview(view);
   const displayedStatusNames = { ...localStatusNames, ...statusNames };
+  const namesLoading = statusNamesState === 'loading';
+  const loadingStatusName = w('读取中…', 'Loading…');
   const unavailableStatusName = w('名称未获取', 'Name unavailable');
-  const displayStatusName = createStatusDisplayName(
+  const displayStatusName = createStatusDisplayNameForState(
+    statusNamesState,
     displayedStatusNames,
+    loadingStatusName,
     unavailableStatusName,
     [
       ...Object.keys(displayedStatusMap),
@@ -643,12 +652,14 @@ export default function TeambitionStatusMapping({
                     type="native"
                     size="full"
                     value={displayedStatusNames[row.statusId] ? row.statusId : ''}
-                    disabled={pending !== null}
+                    disabled={pending !== null || namesLoading}
                     options={statusNameOptions}
                     aria-label={w(`状态 ${index + 1} 名称`, `Status ${index + 1} name`)}
-                    placeholder={statusNameOptions.length > 0
-                      ? w('按名称选择状态', 'Choose a status by name')
-                      : w('名称未获取，请输入 ID', 'Names unavailable; enter an ID')}
+                    placeholder={namesLoading
+                      ? w('正在读取状态名称…', 'Loading status names…')
+                      : statusNameOptions.length > 0
+                        ? w('按名称选择状态', 'Choose a status by name')
+                        : w('名称未获取，请输入 ID', 'Names unavailable; enter an ID')}
                     ref={(element) => {
                       if (element) {
                         element.title = displayedStatusNames[row.statusId] ? row.statusId : '';
@@ -779,8 +790,10 @@ export default function TeambitionStatusMapping({
                   <li key={change.statusId}>
                     <div>
                       <span title={change.statusId}>
-                        {createStatusDisplayName(
+                        {createStatusDisplayNameForState(
+                          statusNamesState,
                           { ...displayedStatusNames, ...review.statusNames },
+                          loadingStatusName,
                           unavailableStatusName,
                           Object.keys(review.statusMap),
                         )(change.statusId)}

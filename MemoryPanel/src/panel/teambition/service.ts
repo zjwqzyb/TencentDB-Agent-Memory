@@ -119,7 +119,7 @@ const MAX_OAUTH_RESPONSE_BYTES = 64 * 1024;
 const REFRESH_AHEAD_MS = 30_000;
 const LEGACY_TASK_ID_PATTERN = /^task-(?!tb-)[A-Za-z0-9_-]{1,100}$/;
 const STATUS_NAME_TASK_LIMIT = 5;
-const STATUS_NAME_QUERY_TIMEOUT_MS = 10_000;
+const STATUS_NAME_QUERY_TIMEOUT_MS = 25_000;
 
 interface ResolvedTeambitionConfig {
   clientId: string;
@@ -201,6 +201,11 @@ interface LoadedGrant {
   record: TeambitionGrantRecord;
   secret: TeambitionGrantSecret;
   grant: TeambitionQueryGrant;
+}
+
+interface StatusNameTaskRow {
+  id: string;
+  tfsId: unknown;
 }
 
 type PanelTeambitionScope = TeambitionQueryScope & {
@@ -486,50 +491,32 @@ export class PanelTeambitionService {
       const page = await withStatusNamesTimeout(
         access.query.listTasks(projectId, { pageSize: 100 }),
         STATUS_NAME_QUERY_TIMEOUT_MS,
-      ) as { items?: unknown } | [];
-      if (Array.isArray(page)) return { project_id: projectId, status_names: {} };
-      if (!isStatusNamesRecord(page) || !Array.isArray(page.items)) {
+      );
+      if (Array.isArray(page) || !isStatusNamesRecord(page) || !Array.isArray(page.items)) {
         return { project_id: projectId, status_names: {} };
       }
-      const taskIds = page.items
+      const taskRows = page.items
         .filter(isStatusNamesRecord)
         .filter((row) => row.projectId === projectId)
-        .map((row) => row.id)
-        .filter((id): id is string => typeof id === 'string' && !!id);
-      const sampledTaskIds = sampleStatusNameTasks(taskIds, STATUS_NAME_TASK_LIMIT);
+        .map((row) => ({
+          id: row.id,
+          tfsId: row.tfsId,
+        }))
+        .filter((row): row is StatusNameTaskRow =>
+          typeof row.id === 'string' && !!row.id);
+      const configuredStatusIds = Object.keys(access.scope.statusMap ?? {});
+      const sampledTaskIds = selectStatusNameTasks(
+        taskRows,
+        configuredStatusIds,
+        STATUS_NAME_TASK_LIMIT,
+      );
       const remainingTimeoutMs = STATUS_NAME_QUERY_TIMEOUT_MS - (performance.now() - queryStartedAt);
       if (remainingTimeoutMs <= 0) return { project_id: projectId, status_names: {} };
-      const settled = await Promise.allSettled(
-        sampledTaskIds.map((taskId) =>
-          withStatusNamesTimeout(
-            access.callReadTool('teambition.task.tfs-query', { taskId }),
-            remainingTimeoutMs,
-          ),
-        ),
+      const statusNames = await collectStatusNames(
+        sampledTaskIds.map((taskId) => access.callReadTool('teambition.task.tfs-query', { taskId })),
+        configuredStatusIds,
+        remainingTimeoutMs,
       );
-      const statusNames: Record<string, string> = {};
-      for (const result of settled) {
-        if (result.status !== 'fulfilled') continue;
-        try {
-          const payload = unwrapTeambitionToolResult(result.value);
-          if (payload.code !== 200 || !Array.isArray(payload.result)) continue;
-          for (const status of payload.result) {
-            if (!isStatusNamesRecord(status) || status.isDeleted === true) continue;
-            const statusId = status.id;
-            const name = status.name;
-            if (
-              typeof statusId === 'string' &&
-              statusId &&
-              typeof name === 'string' &&
-              name.trim()
-            ) {
-              statusNames[statusId] ??= name.trim();
-            }
-          }
-        } catch {
-          // One malformed sample must not erase the names from other tasks.
-        }
-      }
       return { project_id: projectId, status_names: statusNames };
     } catch {
       return { project_id: projectId, status_names: {} };
@@ -4514,9 +4501,121 @@ function isStatusNamesRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function sampleStatusNameTasks<T>(items: readonly T[], limit: number): T[] {
+  if (limit <= 0) return [];
   if (items.length <= limit) return [...items];
+  if (limit === 1) return [items[Math.floor((items.length - 1) / 2)]!];
   const step = (items.length - 1) / (limit - 1);
   return Array.from({ length: limit }, (_, index) => items[Math.round(index * step)]!);
+}
+
+function selectStatusNameTasks(
+  rows: readonly StatusNameTaskRow[],
+  configuredStatusIds: readonly string[],
+  limit: number,
+): string[] {
+  if (rows.length === 0 || limit === 0) return [];
+  const configured = new Set(configuredStatusIds);
+  const selectedRows: StatusNameTaskRow[] = [];
+  const representedCurrentStatuses = new Set<string>();
+
+  const addRow = (row: StatusNameTaskRow): void => {
+    selectedRows.push(row);
+    if (typeof row.tfsId === 'string' && row.tfsId) {
+      representedCurrentStatuses.add(row.tfsId);
+    }
+  };
+
+  for (const row of rows) {
+    if (selectedRows.length === limit) break;
+    if (
+      typeof row.tfsId !== 'string' ||
+      !row.tfsId ||
+      representedCurrentStatuses.has(row.tfsId)
+    ) continue;
+    if (!configured.has(row.tfsId)) continue;
+    addRow(row);
+  }
+
+  for (const row of rows) {
+    if (selectedRows.length === limit) break;
+    if (
+      typeof row.tfsId !== 'string' ||
+      !row.tfsId ||
+      representedCurrentStatuses.has(row.tfsId)
+    ) continue;
+    addRow(row);
+  }
+
+  if (selectedRows.length < limit) {
+    const remainingRows = rows.filter((row) => !selectedRows.includes(row));
+    selectedRows.push(...sampleStatusNameTasks(remainingRows, limit - selectedRows.length));
+  }
+  return selectedRows.map((row) => row.id);
+}
+
+async function collectStatusNames(
+  queries: ReadonlyArray<Promise<unknown>>,
+  configuredStatusIds: readonly string[],
+  timeoutMs: number,
+): Promise<Record<string, string>> {
+  if (queries.length === 0) return {};
+
+  const statusNames: Record<string, string> = {};
+  const requiredStatusIds = new Set(configuredStatusIds);
+  let pending = queries.length;
+  let finished = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  return new Promise((resolve) => {
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      if (timer !== undefined) clearTimeout(timer);
+      resolve({ ...statusNames });
+    };
+
+    const coversConfiguredStatuses = () =>
+      requiredStatusIds.size > 0 &&
+      [...requiredStatusIds].every((statusId) => statusNames[statusId] !== undefined);
+
+    const mergeResult = (raw: unknown) => {
+      try {
+        const payload = unwrapTeambitionToolResult(raw);
+        if (payload.code !== 200 || !Array.isArray(payload.result)) return;
+        for (const status of payload.result) {
+          if (!isStatusNamesRecord(status) || status.isDeleted === true) continue;
+          const statusId = status.id;
+          const name = status.name;
+          if (
+            typeof statusId === 'string' &&
+            statusId &&
+            typeof name === 'string' &&
+            name.trim()
+          ) {
+            statusNames[statusId] ??= name.trim();
+          }
+        }
+      } catch {
+        // One malformed sample must not erase the names from other tasks.
+      }
+    };
+
+    for (const query of queries) {
+      void query.then(
+        (raw) => {
+          mergeResult(raw);
+          pending -= 1;
+          if (coversConfiguredStatuses() || pending === 0) finish();
+        },
+        () => {
+          pending -= 1;
+          if (pending === 0) finish();
+        },
+      );
+    }
+
+    timer = setTimeout(finish, timeoutMs);
+  });
 }
 
 async function withStatusNamesTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T | []> {

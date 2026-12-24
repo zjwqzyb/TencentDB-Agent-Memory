@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Alert, Button, Select } from 'tea-component';
-import { ArrowRightLeft, Settings2, X } from 'lucide-react';
+import { ArrowRightLeft, RefreshCw, Settings2, X } from 'lucide-react';
 import {
   teambitionStatusDefaultsApi,
   type TeambitionIssueStage,
@@ -9,28 +9,40 @@ import {
   type TeambitionStatusDefaultsView,
 } from '@/pages/WorkbenchPage/components/teambition-connection-api';
 import { getErrorMessage } from '@/lib/error-message';
-import { createStatusDisplayName } from './teambition-status-name';
+import {
+  createStatusDisplayNameForState,
+  type TeambitionStatusNamesState,
+} from './teambition-status-name';
 
 type PendingAction = {
   action: 'set' | 'clear';
   stage: TeambitionIssueStage;
 } | null;
 
+const STATUS_NAMES_RETRY_DELAY_MS = 12_000;
+
 export default function TeambitionStatusDefaults({
   teamId,
   statusNames = {},
+  statusNamesState = 'idle',
+  statusNamesAttempt,
   managementSource,
   onConfigureStage,
+  onRetryStatusNames,
 }: {
   teamId: string;
   statusNames?: Record<string, string>;
+  statusNamesState?: TeambitionStatusNamesState;
+  statusNamesAttempt: number;
   managementSource: TeambitionManagementStatus['management_source'];
   onConfigureStage: (stage: TeambitionIssueStage) => void;
+  onRetryStatusNames: () => void;
 }) {
   const { t } = useTranslation();
   const [view, setView] = useState<TeambitionStatusDefaultsView | null>(null);
   const [pending, setPending] = useState<PendingAction>(null);
   const [error, setError] = useState('');
+  const [statusNamesRetryReady, setStatusNamesRetryReady] = useState(false);
   const requestSequence = useRef(0);
   const activeRequest = useRef<AbortController | null>(null);
 
@@ -57,6 +69,16 @@ export default function TeambitionStatusDefaults({
       activeRequest.current?.abort();
     };
   }, [load]);
+
+  useEffect(() => {
+    setStatusNamesRetryReady(false);
+    if (statusNamesState !== 'loading') return;
+    const timeout = window.setTimeout(
+      () => setStatusNamesRetryReady(true),
+      STATUS_NAMES_RETRY_DELAY_MS,
+    );
+    return () => window.clearTimeout(timeout);
+  }, [statusNamesAttempt, statusNamesState]);
 
   async function changeDefault(stage: TeambitionIssueStage, statusId: string | null) {
     if (pending) return;
@@ -85,6 +107,11 @@ export default function TeambitionStatusDefaults({
     }
   }
 
+  function retryNames() {
+    setStatusNamesRetryReady(false);
+    onRetryStatusNames();
+  }
+
   if (!view && !error) {
     return (
       <p role="status" className="_memory-task-source-muted">
@@ -98,11 +125,15 @@ export default function TeambitionStatusDefaults({
     ...stage.candidates,
     ...(stage.default_status_id ? [stage.default_status_id] : []),
   ]);
-  const displayStatusName = createStatusDisplayName(
+  const displayStatusName = createStatusDisplayNameForState(
+    statusNamesState,
     statusNames,
+    t('team.taskSource.defaults.namesLoading'),
     t('team.taskSource.defaults.nameUnavailable'),
     allStatusIds,
   );
+  const namesLoading = statusNamesState === 'loading';
+  const namesIncomplete = allStatusIds.some((statusId) => !statusNames[statusId]?.trim());
 
   return (
     <section className="_memory-task-source-defaults" aria-labelledby="status-defaults-title">
@@ -111,6 +142,39 @@ export default function TeambitionStatusDefaults({
         <p>{t('team.taskSource.defaults.description')}</p>
       </div>
       {error && <Alert type="error">{error}</Alert>}
+      {statusNamesState === 'unauthorized' && (
+        <Alert type="info">{t('team.taskSource.defaults.namesUnauthorized')}</Alert>
+      )}
+      {!namesLoading && (
+        statusNamesState === 'empty' ||
+        statusNamesState === 'error' ||
+        (statusNamesState === 'ready' && namesIncomplete)
+      ) && (
+        <Alert type="warning">
+          <div className="_memory-task-source-management">
+            <span>{t('team.taskSource.defaults.namesRetryGuidance')}</span>
+            <Button onClick={retryNames}>
+              <RefreshCw size={15} />
+              {t('team.taskSource.defaults.namesRetry')}
+            </Button>
+          </div>
+        </Alert>
+      )}
+      {namesLoading && (
+        <Alert type="info">
+          {statusNamesRetryReady ? (
+            <div className="_memory-task-source-management">
+              <span role="status">{t('team.taskSource.defaults.namesReading')}</span>
+              <Button onClick={retryNames}>
+                <RefreshCw size={15} />
+                {t('team.taskSource.defaults.namesRetry')}
+              </Button>
+            </div>
+          ) : (
+            <span role="status">{t('team.taskSource.defaults.namesReading')}</span>
+          )}
+        </Alert>
+      )}
       <div className="_memory-task-source-default-list">
         {view?.stages.map((stage) => {
           const stageName = t(`team.taskSource.stage.${stage.stage}`);
@@ -185,7 +249,7 @@ export default function TeambitionStatusDefaults({
                       tooltip: statusId,
                     }))}
                     placeholder={t('team.taskSource.defaults.choose')}
-                    disabled={pending !== null}
+                    disabled={pending !== null || namesLoading}
                     ref={(element) => {
                       if (element) {
                         element.title = stage.default_effective ? (stage.default_status_id ?? '') : '';

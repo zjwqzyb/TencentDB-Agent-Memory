@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { teambitionStatusNamesApi } from "../web/src/components/team/teambition-status-mapping-api";
 import {
   createStatusDisplayName,
+  createStatusDisplayNameForState,
   statusDisplayName,
 } from "../web/src/components/team/teambition-status-name";
 
@@ -77,5 +78,26 @@ describe("Teambition status names Web contract", () => {
     ]);
     expect(format("a123456")).toBe("名称未获取 · a123456");
     expect(format("b123456")).toBe("名称未获取 · b123456");
+  });
+
+  it("distinguishes pending names from a terminal unavailable result", () => {
+    const loadingFormat = createStatusDisplayNameForState(
+      "loading",
+      {},
+      "读取中…",
+      "名称未获取",
+      ["2c0294"],
+    );
+
+    expect(loadingFormat("2c0294")).toBe("读取中…");
+    expect(loadingFormat("2c0294")).not.toContain("2c0294");
+    const failedFormat = createStatusDisplayNameForState(
+      "error",
+      {},
+      "读取中…",
+      "名称未获取",
+      ["2c0294"],
+    );
+    expect(failedFormat("2c0294")).toBe("名称未获取 · 2c0294");
   });
 });

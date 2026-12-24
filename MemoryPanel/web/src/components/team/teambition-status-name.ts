@@ -1,3 +1,22 @@
+export type TeambitionStatusNamesState =
+  | 'idle'
+  | 'loading'
+  | 'ready'
+  | 'empty'
+  | 'error'
+  | 'unauthorized';
+
+export function createStatusDisplayNameForState(
+  state: TeambitionStatusNamesState,
+  statusNames: Record<string, string>,
+  loadingLabel: string,
+  unavailableLabel: string,
+  statusIds: readonly string[] = [],
+): (statusId: string) => string {
+  if (state === 'loading') return () => loadingLabel;
+  return createStatusDisplayName(statusNames, unavailableLabel, statusIds);
+}
+
 export function statusIdTail(statusId: string, peerIds: readonly string[] = []): string {
   const normalized = statusId.trim();
   let length = Math.min(6, normalized.length);
