@@ -915,6 +915,12 @@ export interface TeambitionExecutionView {
   agent_started_at: string | null;
   /** Acceptance time, UTC ISO 8601. `null` until the task is completed. */
   agent_completed_at: string | null;
+  /**
+   * The user and personal Teambition account that claimed this execution.
+   * It is visible only to the same Memhub user, Agent and current Teambition
+   * account. Historical claims without an identity remain `null`.
+   */
+  claimant: TeambitionExecutionClaimantView | null;
   timezone: 'UTC';
   teambition: {
     /** No official tool exposes or accepts an actual start time. */
@@ -933,9 +939,33 @@ export interface TeambitionExecutionView {
   };
 }
 
+export type TeambitionExecutorAssignmentState =
+  | 'applied'
+  | 'already_assigned'
+  | 'conflict'
+  | 'skipped'
+  | 'failed'
+  | 'indeterminate';
+
+export interface TeambitionExecutorAssignmentView {
+  state: TeambitionExecutorAssignmentState;
+  /** Fixed snake_case cause, e.g. `write_disabled` or `executor_readback_failed`. */
+  detail?: string;
+}
+
+export interface TeambitionExecutionClaimantView {
+  agent_id: string;
+  tb_user_id: string;
+  assignment: TeambitionExecutorAssignmentView;
+  /** Result of mirroring the claim time into Teambition's startDate field. */
+  start_date_assignment: TeambitionStartDateAssignmentView;
+}
+
 export interface TeambitionClaimRecord {
   taskId: string;
   teamId: string;
+  /** Claim request that created this record. Absent on old records. */
+  requestId?: string;
   agentId: string;
   userId: string;
   /**
@@ -943,6 +973,12 @@ export interface TeambitionClaimRecord {
    * Absent on records written before cross-team claims were introduced.
    */
   scopeKey?: string;
+  /** Personal Teambition account that made this claim. Absent on old records. */
+  tbUserId?: string;
+  /** Result of mirroring that account as the Teambition task executor. */
+  executorAssignment?: TeambitionExecutorAssignmentRecord;
+  /** Result of mirroring the claim time into Teambition's startDate field. */
+  startDateAssignment?: TeambitionScheduleDateRecord;
   state: 'claimed' | 'released' | 'accepted';
   claimedAt: string;
   updatedAt: string;
@@ -959,10 +995,45 @@ export interface TeambitionClaimRelease {
   requestId: string;
 }
 
+export interface TeambitionExecutorAssignmentRecord {
+  state: TeambitionExecutorAssignmentState;
+  at: string;
+  detail?: string;
+}
+
+export type TeambitionScheduleDateState =
+  | 'applied'
+  | 'already_assigned'
+  | 'skipped'
+  | 'failed'
+  | 'indeterminate';
+
+export interface TeambitionScheduleDateRecord {
+  state: TeambitionScheduleDateState;
+  /** Claim time this operation intended to write, in UTC ISO 8601. */
+  value: string;
+  /**
+   * Due date observed before the startDate write. It is used only to verify
+   * that this operation did not change the unrelated field.
+   */
+  dueDate?: string | null;
+  at: string;
+  detail?: string;
+}
+
+export interface TeambitionStartDateAssignmentView {
+  state: TeambitionScheduleDateState;
+  /** Claim time this operation intended to write, in UTC ISO 8601. */
+  value: string;
+  detail?: string;
+}
+
 export interface TeambitionAcceptanceRecord {
   taskId: string;
   teamId: string;
   requestId: string;
+  /** Claim request this acceptance closed. Absent on old records. */
+  claimRequestId?: string;
   agentId: string;
   userId: string;
   state: 'accepted';
@@ -1082,6 +1153,10 @@ export interface TeambitionOperationReceipt {
   marker?: string;
   /** Hashes and target identifiers only; never field content. */
   intent?: {
+    /** The claim executor write was sent; retries reconcile instead of resending. */
+    executorAssignmentAttempted?: true;
+    /** The claim startDate write was sent; retries reconcile instead of resending. */
+    startDateAssignmentAttempted?: true;
     contentSha256?: string;
     noteSha256?: string;
     parentExternalId?: string | null;
@@ -1207,6 +1282,16 @@ export interface TeambitionWriteService {
     note?: string;
     /** `null` removes the parent; `undefined` leaves it unchanged. */
     parentTaskId?: string | null;
+    expectedUpdated: string;
+  }): Promise<TeambitionWriteResult>;
+  assignExecutor(input: {
+    taskId: string;
+    executorId: string;
+    expectedUpdated: string;
+  }): Promise<TeambitionWriteResult>;
+  setStartDate(input: {
+    taskId: string;
+    startDate: string;
     expectedUpdated: string;
   }): Promise<TeambitionWriteResult>;
   commentTask(input: {

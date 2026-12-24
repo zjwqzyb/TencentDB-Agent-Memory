@@ -3,7 +3,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
-  DEFAULT_UPDATED,
   INSTANCE,
   ORG,
   PROJECT,
@@ -22,6 +21,7 @@ const directories: string[] = [];
 interface ClaimedTask {
   harness: TeambitionHarness;
   taskId: string;
+  updated: string;
 }
 
 interface StoredCollaboration {
@@ -87,7 +87,11 @@ async function claimedTask(sharedStoreDirectory?: string): Promise<ClaimedTask> 
   });
   expect(claimed.response.status).toBe(200);
   expect(claimed.body.data!.work_item!.revision).toBe(1);
-  return { harness: created, taskId };
+  return {
+    harness: created,
+    taskId,
+    updated: claimed.body.data!.external!.updated,
+  };
 }
 
 function markOperationPending(harness: TeambitionHarness, requestId: string): void {
@@ -260,12 +264,12 @@ describe('Teambition claim release', () => {
   });
 
   it('keeps a bound administrator pending release unknown until the original record exists', async () => {
-    const { harness: created, taskId } = await claimedTask();
+    const { harness: created, taskId, updated } = await claimedTask();
     const bound = await created.post('bind', 'b', {
       agent_id: 'agent-b',
       project_id: PROJECT,
       external_id: EXTERNAL_ID,
-      updated: DEFAULT_UPDATED,
+      updated,
     });
     expect(bound.response.status).toBe(200);
     const body = {

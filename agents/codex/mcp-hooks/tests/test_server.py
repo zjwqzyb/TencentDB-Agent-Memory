@@ -67,6 +67,13 @@ class ServerSmokeTests(unittest.TestCase):
             task_tool = next(t for t in tools if t["name"] == "manage_project_task")
             props = task_tool["inputSchema"]["properties"]
             self.assertIn("untrusted_content", task_tool["description"])
+            self.assertIn("execution.claimant", task_tool["description"])
+            self.assertIn("external.executor_id", task_tool["description"])
+            self.assertIn("start_date_assignment.state", task_tool["description"])
+            self.assertIn("start_date_assignment.value", task_tool["description"])
+            self.assertIn("report partial success accurately", task_tool["description"])
+            self.assertIn("indeterminate requires retaining the original request_id", task_tool["description"])
+            self.assertIn("external.due_date", task_tool["description"])
             self.assertEqual(
                 props["operation"]["enum"],
                 [

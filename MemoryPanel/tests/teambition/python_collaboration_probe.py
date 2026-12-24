@@ -414,6 +414,9 @@ def main():
                 "request_id": "probe-claim-1",
                 "task_id": created_id,
                 "expected_revision": revision(prepared["data"] if prepared["ok"] else {}),
+                "teambition": {
+                    "updated": pick(prepared["data"], ("external", "updated"))
+                },
             },
         )
         step(
@@ -428,6 +431,42 @@ def main():
             and claimed["data"]["claim"]["agent_id"] == profile["agent_id"]
             and claimed["data"]["work_item"]["revision"] == 1,
             claimed.get("error"),
+        )
+        claim_request = next(
+            (
+                entry["request"]
+                for entry in control({"action": "issue_calls"})["issueCalls"]
+                if entry["request"].get("request_id") == "probe-claim-1"
+            ),
+            {},
+        )
+        check(
+            "claim records the claimant without accepting a caller-supplied person id",
+            claimed["ok"]
+            and claimed["data"]["execution"]["claimant"] == {
+                "agent_id": profile["agent_id"],
+                "tb_user_id": profile["tb_user_id"],
+                "assignment": {"state": "applied"},
+                "start_date_assignment": {
+                    "state": "applied",
+                    "value": claimed["data"]["claim"]["claimed_at"],
+                },
+            }
+            and claimed["data"]["external"]["executor_id"] == profile["tb_user_id"]
+            and claimed["data"]["external"]["start_date"]
+            == claimed["data"]["claim"]["claimed_at"]
+            and not any(
+                key in claim_request
+                for key in ("executor_id", "executorId", "tb_user_id", "user_id")
+            )
+            and claim_request.get("teambition", {}).get("updated")
+            == pick(prepared["data"], ("external", "updated")),
+            {
+                "claimant": claimed.get("data", {}).get("execution", {}).get("claimant"),
+                "executor_id": claimed.get("data", {}).get("external", {}).get("executor_id"),
+                "start_date": claimed.get("data", {}).get("external", {}).get("start_date"),
+                "request": claim_request,
+            },
         )
 
         comments_before_stale = len(comment_contents())
@@ -651,6 +690,7 @@ def main():
             and released["data"]["work_item"]["revision"] == 2,
             released.get("error"),
         )
+        before_reclaim = write_counts()
         reclaimed = call(
             "manage_project_task",
             {
@@ -661,12 +701,32 @@ def main():
             },
         )
         step("reclaim", reclaimed, revision=("work_item", "revision"))
+        after_reclaim = write_counts()
         check(
-            "the released task can be claimed again with the new revision",
+            "reclaim keeps the executor and overwrites the claim start date",
             reclaimed["ok"]
             and reclaimed["data"]["claim"]["agent_id"] == profile["agent_id"]
-            and reclaimed["data"]["work_item"]["revision"] == 3,
-            reclaimed.get("error"),
+            and reclaimed["data"]["work_item"]["revision"] == 3
+            and reclaimed["data"]["execution"]["claimant"]["assignment"]["state"]
+            == "already_assigned"
+            and reclaimed["data"]["external"]["executor_id"] == profile["tb_user_id"]
+            and reclaimed["data"]["execution"]["claimant"]["start_date_assignment"]
+            == {
+                "state": "applied",
+                "value": reclaimed["data"]["claim"]["claimed_at"],
+            }
+            and reclaimed["data"]["external"]["start_date"]
+            == reclaimed["data"]["claim"]["claimed_at"]
+            and after_reclaim.count("teambition.task.update")
+            == before_reclaim.count("teambition.task.update") + 1,
+            {
+                "error": reclaimed.get("error"),
+                "claimant": reclaimed.get("data", {}).get("execution", {}).get("claimant"),
+                "executor_id": reclaimed.get("data", {}).get("external", {}).get("executor_id"),
+                "start_date": reclaimed.get("data", {}).get("external", {}).get("start_date"),
+                "before": before_reclaim,
+                "after": after_reclaim,
+            },
         )
 
         before_update = call(
@@ -794,6 +854,19 @@ def main():
             and parent_after_acceptance["data"]["execution"]["teambition"]["actual_end"]["state"]
             == "observed",
             parent_after_acceptance.get("error"),
+        )
+        check(
+            "an independent get after completion still traces the claimant",
+            parent_after_acceptance["ok"]
+            and parent_after_acceptance["data"]["execution"]["claimant"]
+            == {
+                "agent_id": profile["agent_id"],
+                "tb_user_id": profile["tb_user_id"],
+                "assignment": {"state": "already_assigned"},
+            }
+            and parent_after_acceptance["data"]["external"]["executor_id"]
+            == profile["tb_user_id"],
+            parent_after_acceptance.get("data", {}).get("execution", {}).get("claimant"),
         )
 
         before = write_counts()

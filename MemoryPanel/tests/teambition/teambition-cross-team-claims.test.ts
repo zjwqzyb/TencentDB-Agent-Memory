@@ -17,6 +17,8 @@ const FIRST_TEAM = 'team-a';
 const SECOND_TEAM = 'team-b';
 const FIRST_USER: HarnessUser = 'a';
 const SECOND_USER: HarnessUser = 'b';
+const MANUAL_START = '2026-01-01T00:00:00.000Z';
+const MANUAL_DUE = '2099-12-31T00:00:00.000Z';
 const harnesses: TeambitionHarness[] = [];
 const sharedDirectories: string[] = [];
 
@@ -97,7 +99,15 @@ async function preparedPair(options: PairOptions = {}): Promise<PreparedPair> {
     teamId: FIRST_TEAM,
     scopes: [scope(FIRST_TEAM, firstProjectId)],
     sharedStoreDirectory: sharedDirectory,
-    sharedTasks: [taskFixture({ id: firstExternalId, projectId: firstProjectId, tfsId: 'start' })],
+    sharedTasks: [
+      taskFixture({
+        id: firstExternalId,
+        projectId: firstProjectId,
+        tfsId: 'start',
+        startDate: MANUAL_START,
+        dueDate: MANUAL_DUE,
+      }),
+    ],
   });
   await connect(first, FIRST_USER);
   const firstTaskId = await prepare(
@@ -116,7 +126,15 @@ async function preparedPair(options: PairOptions = {}): Promise<PreparedPair> {
     teamId: SECOND_TEAM,
     scopes: [scope(SECOND_TEAM, secondProjectId)],
     sharedStoreDirectory: sharedDirectory,
-    sharedTasks: [taskFixture({ id: secondExternalId, projectId: secondProjectId, tfsId: 'start' })],
+    sharedTasks: [
+      taskFixture({
+        id: secondExternalId,
+        projectId: secondProjectId,
+        tfsId: 'start',
+        startDate: MANUAL_START,
+        dueDate: MANUAL_DUE,
+      }),
+    ],
   });
   await connect(second, SECOND_USER);
   const secondTaskId = await prepare(
@@ -173,6 +191,35 @@ describe('cross-team Teambition claims', () => {
     expect((loser.body.data as { agent_id?: string }).agent_id).toBe(
       winner.body.data!.claim!.agent_id,
     );
+    const winnerIsFirst = firstClaim.response.status === 200;
+    const winnerHarness = winnerIsFirst ? pair.first : pair.second;
+    const winnerTaskUser = winnerIsFirst ? 'tb-a' : 'tb-b';
+    const claimedAt = winner.body.data!.claim!.claimed_at as string;
+    const winnerTask = winnerHarness.tasks
+      .get(winnerTaskUser)!
+      .find((item) => item.id === pair.firstExternalId)!;
+    expect(winner.body.data!.external).toMatchObject({
+      executor_id: winnerTaskUser,
+      start_date: claimedAt,
+      due_date: MANUAL_DUE,
+    });
+    expect(winner.body.data!.execution!.claimant).toMatchObject({
+      assignment: { state: 'applied' },
+      start_date_assignment: { state: 'applied', value: claimedAt },
+    });
+    expect(winnerTask).toMatchObject({
+      executorId: winnerTaskUser,
+      startDate: claimedAt,
+      dueDate: MANUAL_DUE,
+    });
+    expect(
+      winnerHarness.mcpCalls.filter((call) => call.tool === 'teambition.task.update'),
+    ).toHaveLength(2);
+    expect(
+      (winnerIsFirst ? pair.second : pair.first).mcpCalls.filter(
+        (call) => call.tool === 'teambition.task.update',
+      ),
+    ).toHaveLength(0);
 
     const observed = await pair.second.post('issue', SECOND_USER, {
       operation: 'get',

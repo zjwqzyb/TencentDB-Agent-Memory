@@ -58,6 +58,8 @@ import {
   type TeambitionClaimRecord,
   type TeambitionClaimRelease,
   type TeambitionCommentView,
+  type TeambitionExecutorAssignmentRecord,
+  type TeambitionScheduleDateRecord,
   type TeambitionIssueList,
   type TeambitionIssueStage,
   type TeambitionIssueView,
@@ -377,7 +379,7 @@ export class PanelTeambitionCollaborationService {
       case 'dependency':
         return this.addDependencies(access, request, receipt, writeStarted);
       case 'claim':
-        return this.claimIssue(access, request);
+        return this.claimIssue(access, request, receipt, writeStarted);
       case 'release':
         return this.releaseIssue(access, request);
       case 'complete':
@@ -1869,16 +1871,33 @@ export class PanelTeambitionCollaborationService {
   private async claimIssue(
     access: TeambitionAuthorizedAccess,
     request: TeambitionIssueRequest,
+    receipt: TeambitionOperationReceipt,
+    writeStarted: () => void,
   ): Promise<TeambitionIssueView> {
     const target = this.resolveTarget(access, request, {
       requireLink: false,
     });
     const detail = await access.readTask(target.record.externalId);
     access.assertGrantUnchanged();
+    if (request.updated !== undefined && (detail.updated ?? '') !== request.updated) {
+      throw new PanelTeambitionError('TB_REMOTE_CHANGED', 409, 'request_failed', {
+        current_updated: detail.updated ?? null,
+      });
+    }
     const scopeKey = this.claimScopeKey(target.record);
     const active = this.activeClaimFor(target.record);
     if (active) {
       if (active.agentId === request.agentId && active.teamId === target.record.teamId) {
+        if (
+          active.userId !== access.memhubUserId ||
+          active.tbUserId !== access.authorization.tbUserId
+        ) {
+          throw new PanelTeambitionError('TB_ALREADY_CLAIMED', 409, 'request_failed', {
+            agent_id: active.agentId,
+            reason:
+              active.tbUserId === undefined ? 'tb_identity_unverified' : 'tb_identity_changed',
+          });
+        }
         return this.buildView({
           access,
           caller: access.caller,
@@ -1924,12 +1943,16 @@ export class PanelTeambitionCollaborationService {
         });
     const link = this.linkFor(record, access, request.agentId, true);
     let latestDetail = detail;
+    let savedClaim: TeambitionClaimRecord | null = null;
     try {
       await this.store.withClaimLock(scopeKey, async () => {
         access.assertGrantUnchanged();
         const currentActive = this.activeClaimFor(target.record);
         if (currentActive) {
-          if (currentActive.agentId === request.agentId && currentActive.teamId === target.record.teamId) {
+          if (
+            currentActive.agentId === request.agentId &&
+            currentActive.teamId === target.record.teamId
+          ) {
             return;
           }
           throw new PanelTeambitionError('TB_ALREADY_CLAIMED', 409, 'request_failed', {
@@ -1955,6 +1978,12 @@ export class PanelTeambitionCollaborationService {
         }
         latestDetail = await access.readTask(record.externalId);
         access.assertGrantUnchanged();
+        if (request.updated !== undefined && (latestDetail.updated ?? '') !== request.updated) {
+          throw new PanelTeambitionError('TB_REMOTE_CHANGED', 409, 'request_failed', {
+            current_updated: latestDetail.updated ?? null,
+            expected_updated: request.updated,
+          });
+        }
         const currentReadiness = await this.readiness(
           access,
           latestDetail,
@@ -1967,12 +1996,22 @@ export class PanelTeambitionCollaborationService {
             reasons: currentReadiness.reasons,
           });
         }
+        const executorAssignment = this.initialExecutorAssignment(access, latestDetail);
+        const startDateAssignment = this.initialStartDateAssignment(
+          access,
+          latestDetail,
+          now,
+        );
         const claim: TeambitionClaimRecord = {
           taskId: target.record.taskId,
           teamId: target.record.teamId,
+          requestId: request.requestId,
           agentId: request.agentId,
           userId: access.memhubUserId,
+          tbUserId: access.authorization.tbUserId,
           scopeKey,
+          executorAssignment,
+          startDateAssignment,
           state: 'claimed',
           claimedAt: now,
           updatedAt: now,
@@ -1987,6 +2026,15 @@ export class PanelTeambitionCollaborationService {
             updatedAt: now,
           },
         );
+        savedClaim = claim;
+        latestDetail = await this.syncClaimantAssignments(
+          access,
+          record,
+          claim,
+          latestDetail,
+          receipt,
+          writeStarted,
+        );
       });
     } catch (error) {
       if (error instanceof TeambitionClaimLockError) {
@@ -1994,6 +2042,24 @@ export class PanelTeambitionCollaborationService {
       }
       throw error;
     }
+    if (!savedClaim) {
+      return this.buildView({
+        access,
+        caller: access.caller,
+        record,
+        link,
+        detail: latestDetail,
+        agentId: request.agentId,
+        userId: access.memhubUserId,
+        includeChildren: true,
+        readinessMode: 'full',
+      });
+    }
+    receipt.taskId = target.record.taskId;
+    receipt.resultRef = {
+      taskId: target.record.taskId,
+      remoteUpdated: latestDetail.updated ?? detail.updated ?? '',
+    };
     access.assertGrantUnchanged();
     return this.buildView({
       access,
@@ -2365,6 +2431,9 @@ export class PanelTeambitionCollaborationService {
           taskId: target.record.taskId,
           teamId: target.record.teamId,
           requestId: request.requestId!,
+          ...(currentClaim.requestId === undefined
+            ? {}
+            : { claimRequestId: currentClaim.requestId }),
           agentId: request.agentId,
           userId: access.memhubUserId,
           state: 'accepted',
@@ -2758,14 +2827,18 @@ export class PanelTeambitionCollaborationService {
       ...(request.projectId ? { projectId: request.projectId } : {}),
     };
     await this.store.saveOperation(receipt);
+    let pendingStartDateClaim: TeambitionIssueView | undefined;
     try {
       const view = await write(receipt, () => {
         upstreamWriteStarted = true;
       });
       if (
-        request.operation === 'complete' &&
-        (view.acceptance?.writeback.state === 'indeterminate' ||
-          view.acceptance?.transition?.state === 'indeterminate')
+        (request.operation === 'complete' &&
+          (view.acceptance?.writeback.state === 'indeterminate' ||
+            view.acceptance?.transition?.state === 'indeterminate')) ||
+        (request.operation === 'claim' &&
+          (view.execution.claimant?.assignment.state === 'indeterminate' ||
+            view.execution.claimant?.start_date_assignment.state === 'indeterminate'))
       ) {
         const unconfirmed: TeambitionOperationReceipt = {
           ...receipt,
@@ -2773,6 +2846,13 @@ export class PanelTeambitionCollaborationService {
           updatedAt: new Date(this.now()).toISOString(),
         };
         await this.store.saveOperation(unconfirmed);
+        if (
+          request.operation === 'claim' &&
+          receipt.intent?.startDateAssignmentAttempted &&
+          view.execution.claimant?.start_date_assignment.state === 'indeterminate'
+        ) {
+          pendingStartDateClaim = view;
+        }
         try {
           return await this.reconcile(access, request, unconfirmed);
         } catch (error) {
@@ -2792,6 +2872,37 @@ export class PanelTeambitionCollaborationService {
       });
       return view;
     } catch (error) {
+      // The claim and its indeterminate receipt are already durable. A failed
+      // reconciliation is not another write failure. Only a transport outage
+      // can fall back to the still-authorized, unchanged claim from this request.
+      if (pendingStartDateClaim) {
+        if (!(error instanceof PanelTeambitionError) || !TRANSPORT_FAILURE.has(error.code)) {
+          throw error;
+        }
+        await access.assertAgentOwned(request.agentId);
+        access.assertGrantUnchanged();
+        access.assertSourceUnchanged();
+        const { record } = this.resolveTarget(
+          access,
+          { ...request, taskId: pendingStartDateClaim.task_id },
+          { requireLink: true },
+        );
+        const claim = this.activeClaimFor(record, request.agentId);
+        if (
+          claim?.requestId !== requestId ||
+          claim.taskId !== pendingStartDateClaim.task_id ||
+          claim.userId !== access.memhubUserId ||
+          claim.tbUserId !== access.authorization.tbUserId ||
+          claim.startDateAssignment?.state !== 'indeterminate' ||
+          this.store.getWorkItem(record.taskId)?.revision !== pendingStartDateClaim.issue.revision
+        ) {
+          throw error;
+        }
+        return {
+          ...pendingStartDateClaim,
+          warnings: [...pendingStartDateClaim.warnings, 'TB_START_DATE_INDETERMINATE'],
+        };
+      }
       const code = error instanceof PanelTeambitionError ? error.code : 'TB_WRITE_FAILED';
       // Once an upstream write was issued, anything short of an explicit
       // upstream rejection leaves the outcome unknown and must be reconciled
@@ -3293,10 +3404,39 @@ export class PanelTeambitionCollaborationService {
     const detail = await access.readTask(record.externalId);
     access.assertGrantUnchanged();
     let confirmed = true;
+    let executorAssignmentSettled = true;
+    let startDateAssignmentSettled = true;
     if (request.operation === 'prepare') {
       confirmed = this.store.getWorkItem(taskId) !== null;
     } else if (request.operation === 'claim') {
-      confirmed = this.activeClaim(record, request.agentId) !== null;
+      const claimed =
+        this.effectiveClaims(record)
+          .find(
+            (claim) =>
+              claim.requestId === receipt.requestId &&
+              claim.taskId === record.taskId &&
+              claim.teamId === receipt.teamId &&
+              claim.userId === access.memhubUserId &&
+              claim.agentId === request.agentId &&
+              claim.tbUserId === access.authorization.tbUserId,
+          );
+      confirmed = claimed !== undefined;
+      if (claimed && confirmed && claimed.executorAssignment?.state === 'indeterminate') {
+        executorAssignmentSettled = await this.reconcileExecutorAssignment(
+          access,
+          claimed,
+          detail,
+          receipt.intent?.executorAssignmentAttempted === true,
+        );
+      }
+      if (claimed && confirmed && claimed.startDateAssignment?.state === 'indeterminate') {
+        startDateAssignmentSettled = await this.reconcileStartDateAssignment(
+          access,
+          claimed,
+          detail,
+          receipt.intent?.startDateAssignmentAttempted === true,
+        );
+      }
     } else if (request.operation === 'release') {
       confirmed = this.effectiveClaims(record).some(
         (claim) =>
@@ -3319,9 +3459,19 @@ export class PanelTeambitionCollaborationService {
       );
       confirmed = expected.every((externalId) => known.has(externalId));
     }
-    if (!confirmed) {
+    if (!confirmed || !executorAssignmentSettled || !startDateAssignmentSettled) {
       throw new PanelTeambitionError('TB_WRITE_INDETERMINATE', 409, 'request_failed', {
         reconciliation: 'not_found',
+        ...(
+          executorAssignmentSettled && startDateAssignmentSettled
+            ? {}
+            : {
+                pending: [
+                  ...(executorAssignmentSettled ? [] : ['executor_assignment']),
+                  ...(startDateAssignmentSettled ? [] : ['start_date_assignment']),
+                ],
+              }
+        ),
       });
     }
     await this.store.saveOperation({
@@ -3490,6 +3640,372 @@ export class PanelTeambitionCollaborationService {
     agentId: string,
   ): TeambitionClaimRecord | null {
     return this.activeClaimFor(record, agentId);
+  }
+
+  private async syncClaimantAssignments(
+    access: TeambitionAuthorizedAccess,
+    record: TeambitionBindingRecord,
+    claim: TeambitionClaimRecord,
+    detail: TeambitionTaskDetail,
+    receipt: TeambitionOperationReceipt,
+    writeStarted: () => void,
+  ): Promise<TeambitionTaskDetail> {
+    let latestDetail = detail;
+    if (claim.executorAssignment?.state === 'indeterminate') {
+      const write = this.writeFactory(access.callTool);
+      receipt.intent = {
+        ...receipt.intent,
+        executorAssignmentAttempted: true,
+      };
+      await this.store.saveOperation({
+        ...receipt,
+        state: 'pending',
+        updatedAt: new Date(this.now()).toISOString(),
+      });
+      let assignmentAfterError: Omit<TeambitionExecutorAssignmentRecord, 'at'> | undefined;
+      try {
+        access.assertGrantUnchanged();
+        writeStarted();
+        await write.assignExecutor({
+          taskId: record.externalId,
+          executorId: access.authorization.tbUserId,
+          expectedUpdated: latestDetail.updated ?? '',
+        });
+      } catch (error) {
+        if (error instanceof PanelTeambitionError && GRANT_LOST_CODES.has(error.code)) {
+          throw error;
+        }
+        assignmentAfterError = this.executorAssignmentAfterError(error);
+        await this.saveExecutorAssignment(record.taskId, claim, {
+          ...assignmentAfterError,
+          at: new Date(this.now()).toISOString(),
+        });
+      }
+      if (assignmentAfterError?.state !== 'failed') {
+        try {
+          latestDetail = await access.readTask(record.externalId);
+          access.assertGrantUnchanged();
+          await this.saveExecutorAssignment(record.taskId, claim, {
+            ...this.executorAssignmentAfterReadback(
+              latestDetail,
+              access.authorization.tbUserId,
+            ),
+            at: new Date(this.now()).toISOString(),
+          });
+        } catch (error) {
+          if (error instanceof PanelTeambitionError && GRANT_LOST_CODES.has(error.code)) {
+            throw error;
+          }
+          await this.saveExecutorAssignment(record.taskId, claim, {
+            state: 'indeterminate',
+            at: new Date(this.now()).toISOString(),
+            detail: 'executor_readback_unavailable',
+          });
+        }
+      }
+    }
+
+    if (claim.startDateAssignment?.state === 'indeterminate') {
+      const write = this.writeFactory(access.callTool);
+      receipt.intent = {
+        ...receipt.intent,
+        startDateAssignmentAttempted: true,
+      };
+      await this.store.saveOperation({
+        ...receipt,
+        state: 'pending',
+        updatedAt: new Date(this.now()).toISOString(),
+      });
+      let assignmentAfterError: Omit<TeambitionScheduleDateRecord, 'at'> | undefined;
+      try {
+        access.assertGrantUnchanged();
+        writeStarted();
+        await write.setStartDate({
+          taskId: record.externalId,
+          startDate: claim.claimedAt,
+          expectedUpdated: latestDetail.updated ?? '',
+        });
+      } catch (error) {
+        if (error instanceof PanelTeambitionError && GRANT_LOST_CODES.has(error.code)) {
+          throw error;
+        }
+        assignmentAfterError = this.startDateAssignmentAfterError(error);
+        await this.saveStartDateAssignment(record.taskId, claim, {
+          ...assignmentAfterError,
+          at: new Date(this.now()).toISOString(),
+        });
+      }
+      if (assignmentAfterError?.state !== 'failed') {
+        try {
+          latestDetail = await access.readTask(record.externalId);
+          access.assertGrantUnchanged();
+          await this.saveStartDateAssignment(record.taskId, claim, {
+            ...this.startDateAssignmentAfterReadback(latestDetail, claim),
+            at: new Date(this.now()).toISOString(),
+          });
+        } catch (error) {
+          if (error instanceof PanelTeambitionError && GRANT_LOST_CODES.has(error.code)) {
+            throw error;
+          }
+          await this.saveStartDateAssignment(record.taskId, claim, {
+            ...claim.startDateAssignment,
+            state: 'indeterminate',
+            at: new Date(this.now()).toISOString(),
+            detail: 'start_date_readback_unavailable',
+          });
+        }
+      }
+    }
+    return latestDetail;
+  }
+
+  private initialExecutorAssignment(
+    access: TeambitionAuthorizedAccess,
+    detail: TeambitionTaskDetail,
+  ): TeambitionExecutorAssignmentRecord {
+    const at = new Date(this.now()).toISOString();
+    if (detail.executorId === undefined) {
+      return { state: 'skipped', at, detail: 'executor_unknown' };
+    }
+    if (!this.config.writeEnabled) {
+      return { state: 'skipped', at, detail: 'write_disabled' };
+    }
+    if (!access.write) {
+      return { state: 'skipped', at, detail: 'write_reauthorization_required' };
+    }
+    if (detail.executorId === null || detail.executorId === '') {
+      return { state: 'indeterminate', at, detail: 'assignment_pending' };
+    }
+    if (detail.executorId === access.authorization.tbUserId) {
+      return { state: 'already_assigned', at };
+    }
+    return { state: 'indeterminate', at, detail: 'assignment_pending' };
+  }
+
+  private initialStartDateAssignment(
+    access: TeambitionAuthorizedAccess,
+    detail: TeambitionTaskDetail,
+    claimedAt: string,
+  ): TeambitionScheduleDateRecord {
+    const at = new Date(this.now()).toISOString();
+    const assignment = {
+      value: claimedAt,
+      dueDate: detail.dueDate,
+      at,
+    };
+    if (detail.executorId === undefined) {
+      return { ...assignment, state: 'skipped' as const, detail: 'executor_unknown' };
+    }
+    if (!this.config.writeEnabled) {
+      return { ...assignment, state: 'skipped' as const, detail: 'write_disabled' };
+    }
+    if (!access.write) {
+      return { ...assignment, state: 'skipped' as const, detail: 'write_reauthorization_required' };
+    }
+    if (this.sameScheduleValue(detail.startDate, claimedAt)) {
+      return { ...assignment, state: 'already_assigned' as const };
+    }
+    return { ...assignment, state: 'indeterminate' as const, detail: 'assignment_pending' };
+  }
+
+  private executorAssignmentAfterReadback(
+    detail: TeambitionTaskDetail,
+    tbUserId: string,
+  ): Omit<TeambitionExecutorAssignmentRecord, 'at'> {
+    if (detail.executorId === tbUserId) return { state: 'applied' };
+    if (detail.executorId === undefined) {
+      return { state: 'indeterminate', detail: 'executor_unknown' };
+    }
+    if (detail.executorId === null || detail.executorId === '') {
+      return { state: 'indeterminate', detail: 'executor_not_set_after_write' };
+    }
+    return { state: 'conflict', detail: 'executor_mismatch' };
+  }
+
+  private executorAssignmentAfterError(
+    error: unknown,
+  ): Omit<TeambitionExecutorAssignmentRecord, 'at'> {
+    if (
+      error instanceof PanelTeambitionError &&
+      (UPSTREAM_REJECTED.has(error.code) || error.code === 'TB_TOOL_NOT_ALLOWED')
+    ) {
+      return { state: 'failed', detail: error.code.toLowerCase() };
+    }
+    return { state: 'indeterminate', detail: 'tb_write_failed' };
+  }
+
+  private startDateAssignmentAfterReadback(
+    detail: TeambitionTaskDetail,
+    claim: TeambitionClaimRecord,
+  ): Omit<TeambitionScheduleDateRecord, 'at'> {
+    const assignment = claim.startDateAssignment;
+    if (!assignment) return { state: 'failed', value: claim.claimedAt, detail: 'intent_missing' };
+    if (!this.sameScheduleValue(detail.dueDate, assignment.dueDate)) {
+      return { ...assignment, state: 'failed', detail: 'due_date_changed' };
+    }
+    if (detail.startDate === undefined) {
+      return { ...assignment, state: 'indeterminate', detail: 'start_date_unknown_after_write' };
+    }
+    if (this.sameScheduleValue(detail.startDate, assignment.value)) {
+      return { ...assignment, state: 'applied', detail: undefined };
+    }
+    return { ...assignment, state: 'failed', detail: 'start_date_not_applied' };
+  }
+
+  private startDateAssignmentAfterError(
+    error: unknown,
+  ): Omit<TeambitionScheduleDateRecord, 'at'> {
+    if (
+      error instanceof PanelTeambitionError &&
+      (UPSTREAM_REJECTED.has(error.code) || error.code === 'TB_TOOL_NOT_ALLOWED')
+    ) {
+      return { state: 'failed', value: '', detail: error.code.toLowerCase() };
+    }
+    return { state: 'indeterminate', value: '', detail: 'tb_write_failed' };
+  }
+
+  private async saveExecutorAssignment(
+    taskId: string,
+    claim: TeambitionClaimRecord,
+    assignment: TeambitionExecutorAssignmentRecord,
+  ): Promise<void> {
+    const claims = this.store.getClaims(taskId);
+    const index = claims.findIndex(
+      (item) =>
+        item.taskId === claim.taskId &&
+        item.teamId === claim.teamId &&
+        item.agentId === claim.agentId &&
+        item.userId === claim.userId &&
+        item.tbUserId === claim.tbUserId &&
+        (claim.requestId === undefined
+          ? item.claimedAt === claim.claimedAt
+          : item.requestId === claim.requestId),
+    );
+    if (index < 0) throw new Error('Teambition claim disappeared during executor assignment');
+    claims[index] = { ...claims[index]!, executorAssignment: assignment, updatedAt: assignment.at };
+    await this.store.saveClaims(taskId, claims);
+  }
+
+  private async saveStartDateAssignment(
+    taskId: string,
+    claim: TeambitionClaimRecord,
+    assignment: TeambitionScheduleDateRecord,
+  ): Promise<void> {
+    const claims = this.store.getClaims(taskId);
+    const index = claims.findIndex(
+      (item) =>
+        item.taskId === claim.taskId &&
+        item.teamId === claim.teamId &&
+        item.agentId === claim.agentId &&
+        item.userId === claim.userId &&
+        item.tbUserId === claim.tbUserId &&
+        (claim.requestId === undefined
+          ? item.claimedAt === claim.claimedAt
+          : item.requestId === claim.requestId),
+    );
+    if (index < 0) throw new Error('Teambition claim disappeared during startDate assignment');
+    claims[index] = {
+      ...claims[index]!,
+      startDateAssignment: { ...assignment, value: assignment.value || claim.claimedAt },
+      updatedAt: assignment.at,
+    };
+    await this.store.saveClaims(taskId, claims);
+  }
+
+  private claimantClaim(input: {
+    access: TeambitionAuthorizedAccess | null;
+    userId: string;
+    agentId: string;
+    agentStartedAt: string | null;
+    activeClaim: TeambitionClaimRecord | null;
+    acceptance: TeambitionAcceptanceRecord | null;
+    claims: TeambitionClaimRecord[];
+  }): TeambitionClaimRecord | null {
+    if (!input.access) return null;
+    const tbUserId = input.access.authorization.tbUserId;
+    const ownClaim = (claim: TeambitionClaimRecord) =>
+      claim.userId === input.userId &&
+      claim.agentId === input.agentId &&
+      claim.tbUserId === tbUserId;
+    if (input.activeClaim && ownClaim(input.activeClaim)) return input.activeClaim;
+    if (input.acceptance?.claimRequestId) {
+      return (
+        input.claims.find(
+          (claim) =>
+            ownClaim(claim) && claim.requestId === input.acceptance?.claimRequestId,
+        ) ?? null
+      );
+    }
+    if (input.agentStartedAt === null) return null;
+    return (
+      input.claims.find(
+        (claim) => ownClaim(claim) && claim.claimedAt === input.agentStartedAt,
+      ) ?? null
+    );
+  }
+
+  private async reconcileExecutorAssignment(
+    access: TeambitionAuthorizedAccess,
+    claim: TeambitionClaimRecord,
+    detail: TeambitionTaskDetail,
+    writeAttempted: boolean,
+  ): Promise<boolean> {
+    const afterReadback = writeAttempted
+      ? this.executorAssignmentAfterReadback(detail, access.authorization.tbUserId)
+      : detail.executorId === access.authorization.tbUserId
+        ? { state: 'already_assigned' as const }
+        : detail.executorId === undefined
+          ? { state: 'skipped' as const, detail: 'executor_unknown' }
+          : detail.executorId === null || detail.executorId === ''
+            ? { state: 'failed' as const, detail: 'executor_not_attempted' }
+            : { state: 'conflict' as const, detail: 'executor_mismatch' };
+    const assignment: TeambitionExecutorAssignmentRecord = {
+      ...afterReadback,
+      at: new Date(this.now()).toISOString(),
+    };
+    await this.saveExecutorAssignment(claim.taskId, claim, assignment);
+    return assignment.state !== 'indeterminate';
+  }
+
+  private async reconcileStartDateAssignment(
+    access: TeambitionAuthorizedAccess,
+    claim: TeambitionClaimRecord,
+    detail: TeambitionTaskDetail,
+    writeAttempted: boolean,
+  ): Promise<boolean> {
+    const assignment = claim.startDateAssignment;
+    if (!assignment) return true;
+    const afterReadback = writeAttempted
+      ? this.startDateAssignmentAfterReadback(detail, claim)
+      : this.sameScheduleValue(detail.startDate, assignment.value)
+        ? { ...assignment, state: 'already_assigned' as const }
+        : detail.startDate === undefined
+          ? { ...assignment, state: 'skipped' as const, detail: 'start_date_unknown' }
+          : { ...assignment, state: 'failed' as const, detail: 'start_date_not_attempted' };
+    const nextAssignment: TeambitionScheduleDateRecord = {
+      ...afterReadback,
+      at: new Date(this.now()).toISOString(),
+    };
+    await this.saveStartDateAssignment(claim.taskId, claim, nextAssignment);
+    return nextAssignment.state !== 'indeterminate';
+  }
+
+  private sameScheduleValue(
+    actual: string | null | undefined,
+    expected: string | null | undefined,
+  ): boolean {
+    if (actual === expected) return true;
+    if (
+      actual === undefined ||
+      expected === undefined ||
+      actual === null ||
+      expected === null
+    ) {
+      return false;
+    }
+    const actualMs = Date.parse(actual);
+    const expectedMs = Date.parse(expected);
+    return Number.isFinite(actualMs) && Number.isFinite(expectedMs) && actualMs === expectedMs;
   }
 
   /**
@@ -3843,6 +4359,40 @@ export class PanelTeambitionCollaborationService {
       ? this.startedAtFor(ownAcceptance, claims)
       : activeClaim?.claimedAt ?? null;
     const agentCompletedAt = ownAcceptance?.submittedAt ?? null;
+    const claimantClaim = this.claimantClaim({
+      access: input.access,
+      userId: input.userId,
+      agentId: input.agentId,
+      agentStartedAt,
+      activeClaim,
+      acceptance: ownAcceptance,
+      claims,
+    });
+    const claimant = claimantClaim?.executorAssignment
+      ? {
+          agent_id: claimantClaim.agentId,
+          tb_user_id: claimantClaim.tbUserId!,
+          assignment: {
+            state: claimantClaim.executorAssignment.state,
+            ...(claimantClaim.executorAssignment.detail === undefined
+              ? {}
+              : { detail: claimantClaim.executorAssignment.detail }),
+          },
+          start_date_assignment: claimantClaim.startDateAssignment
+            ? {
+                state: claimantClaim.startDateAssignment.state,
+                value: claimantClaim.startDateAssignment.value,
+                ...(claimantClaim.startDateAssignment.detail === undefined
+                  ? {}
+                  : { detail: claimantClaim.startDateAssignment.detail }),
+              }
+            : {
+                state: 'skipped' as const,
+                value: claimantClaim.claimedAt,
+                detail: 'start_date_assignment_missing',
+              },
+        }
+      : null;
     const viewedAt = new Date(this.now()).toISOString();
     // Only a detail that carries the field says anything about the
     // Teambition completion time; a missing field is unknown, never a
@@ -3905,6 +4455,19 @@ export class PanelTeambitionCollaborationService {
     }
     if (transition?.state === 'applied' && accomplishment.state === 'not_set') {
       warnings.push('TB_ACCOMPLISH_TIME_NOT_SET');
+    }
+    if (claimant?.assignment.state === 'conflict') warnings.push('TB_EXECUTOR_CONFLICT');
+    if (claimant?.assignment.state === 'failed') {
+      warnings.push('TB_EXECUTOR_ASSIGNMENT_FAILED');
+    }
+    if (claimant?.assignment.state === 'indeterminate') {
+      warnings.push('TB_EXECUTOR_ASSIGNMENT_INDETERMINATE');
+    }
+    if (claimant?.start_date_assignment.state === 'failed') {
+      warnings.push('TB_START_DATE_ASSIGNMENT_FAILED');
+    }
+    if (claimant?.start_date_assignment.state === 'indeterminate') {
+      warnings.push('TB_START_DATE_ASSIGNMENT_INDETERMINATE');
     }
     if (attachments.remote.some((item) => item.state === 'indeterminate')) {
       warnings.push('TB_ATTACHMENT_INDETERMINATE');
@@ -4030,6 +4593,7 @@ export class PanelTeambitionCollaborationService {
       execution: {
         agent_started_at: agentStartedAt,
         agent_completed_at: agentCompletedAt,
+        claimant,
         timezone: 'UTC',
         teambition: {
           actual_start: { state: 'unsupported', reason: 'teambition_no_actual_start_field' },

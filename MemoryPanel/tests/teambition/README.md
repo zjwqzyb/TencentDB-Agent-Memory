@@ -61,7 +61,7 @@ npx tsx tests/teambition/start-harness.ts --out /tmp/tb-harness/connection.json
 | --- | --- |
 | `teambition.user.me` | `{ orgId, userId, isDisabled }` |
 | `teambition.project.query` | `{ result: [{ id, organizationId, name, uniqueIdPrefix, isArchived, isSuspended }] }` |
-| `teambition.project.task-query` | `{ result: [{ id, projectId, content, note, updated, executorId, isArchived, isDone, tfsId, uniqueId, ancestorIds, parentTaskId }], nextPageToken }` |
+| `teambition.project.task-query` | `{ result: [{ id, projectId, content, note, updated, startDate, dueDate, accomplishTime, executorId, isArchived, isDone, tfsId, uniqueId, ancestorIds, parentTaskId }], nextPageToken }` |
 | `teambition.task.query` | `{ result: [{ ...任务字段, taskId }] }`，只返回该 token 对应 TB 用户可见的任务 |
 
 ### 可编程控制项

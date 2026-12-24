@@ -167,7 +167,20 @@ async function claimed(h: TeambitionHarness) {
   return { taskId: prepared.task_id as string, startedAt: claimedView.execution.agent_started_at! };
 }
 
-function expectPlanUntouched(h: TeambitionHarness, current: TeambitionIssueView) {
+function expectClaimScheduleSynced(h: TeambitionHarness, current: TeambitionIssueView) {
+  const claimedAt = current.execution.agent_started_at;
+  expect(current.external).toMatchObject({ start_date: claimedAt, due_date: DUE });
+  expect(fixture(h)).toMatchObject({ startDate: claimedAt, dueDate: DUE });
+  const updates = calls(h, 'teambition.task.update');
+  expect(updates.every((call) =>
+    call.args.executorId !== undefined || call.args.startDate !== undefined,
+  )).toBe(true);
+  expect(updates.every((call) => call.args.dueDate === undefined)).toBe(true);
+  expect(updates.filter((call) => call.args.startDate !== undefined)).toHaveLength(1);
+  expect(updates.filter((call) => call.args.executorId !== undefined)).toHaveLength(1);
+}
+
+function expectScheduleUnchanged(h: TeambitionHarness, current: TeambitionIssueView) {
   expect(current.external).toMatchObject({ start_date: START, due_date: DUE });
   expect(fixture(h)).toMatchObject({ startDate: START, dueDate: DUE });
   expect(calls(h, 'teambition.task.update')).toHaveLength(0);
@@ -197,7 +210,7 @@ describe('Teambition Agent execution times on claim and complete', () => {
     });
     expect(claimedView.execution.teambition.actual_end.checked_at).toMatch(UTC_ISO);
     expect(claimedView.external).toMatchObject({
-      start_date: START,
+      start_date: at(),
       due_date: DUE,
       accomplish_time: null,
     });
@@ -206,11 +219,32 @@ describe('Teambition Agent execution times on claim and complete', () => {
     expect(claimedView.trace.claims).toEqual([
       { agent_id: 'agent-a', state: 'claimed', at: at(), claimed_at: at() },
     ]);
-    // A claim never reaches Teambition.
+    // A claim mirrors the executor and claim time, but never writes Agent
+    // execution times or the unrelated due date.
+    expect(calls(h, 'teambition.task.update')).toEqual([
+      expect.objectContaining({
+        args: expect.objectContaining({
+          taskId: EXTERNAL_ID,
+          executorId: 'tb-a',
+        }),
+      }),
+      expect.objectContaining({
+        args: expect.objectContaining({
+          taskId: EXTERNAL_ID,
+          startDate: at(),
+        }),
+      }),
+    ]);
+    expect(claimedView.execution.claimant).toMatchObject({
+      agent_id: 'agent-a',
+      tb_user_id: 'tb-a',
+      assignment: { state: 'applied' },
+      start_date_assignment: { state: 'applied', value: at() },
+    });
     expect(calls(h, 'teambition.task.comment')).toHaveLength(0);
     expect(calls(h, 'teambition.task.tfs-available')).toHaveLength(0);
     expect(calls(h, 'teambition.task.update-status')).toHaveLength(0);
-    expectPlanUntouched(h, claimedView);
+    expectClaimScheduleSynced(h, claimedView);
 
     const listed = view(
       await h.post('issue', 'a', {
@@ -220,7 +254,11 @@ describe('Teambition Agent execution times on claim and complete', () => {
       }),
     ) as unknown as TeambitionIssueList;
     const row = listed.items.find((item) => item.task_id === prepared.task_id)!;
-    expect(row.external).toMatchObject({ start_date: START, due_date: DUE, accomplish_time: null });
+    expect(row.external).toMatchObject({
+      start_date: at(),
+      due_date: DUE,
+      accomplish_time: null,
+    });
   });
 
   it('keeps the Agent times, transitions once after the summary version change and reads native completion separately', async () => {
@@ -304,7 +342,7 @@ describe('Teambition Agent execution times on claim and complete', () => {
         args: { taskId: EXTERNAL_ID, taskflowstatusId: 'done' },
       },
     ]);
-    expectPlanUntouched(h, completed);
+    expectClaimScheduleSynced(h, completed);
 
     // A later independent get keeps both Agent times and the native time.
     h.advance(5 * MINUTE);
@@ -431,7 +469,7 @@ describe('Teambition Agent execution times on claim and complete', () => {
     expect(calls(h, 'teambition.task.comment')).toHaveLength(0);
     expect(calls(h, 'teambition.task.tfs-available')).toHaveLength(0);
     expect(calls(h, 'teambition.task.update-status')).toHaveLength(0);
-    expectPlanUntouched(h, completed);
+    expectScheduleUnchanged(h, completed);
   });
 
   it('reconciles a lost comment response on the same request_id without a second comment or new times', async () => {
@@ -758,7 +796,7 @@ describe('Teambition Agent execution times on claim and complete', () => {
     });
     expect(calls(h, 'teambition.task.comment')).toHaveLength(1);
     expect(calls(h, 'teambition.task.update-status')).toHaveLength(1);
-    expectPlanUntouched(h, after);
+    expectClaimScheduleSynced(h, after);
   });
 
   it('refuses a completion dated before the first claim as clock skew and writes nothing', async () => {
@@ -814,7 +852,7 @@ describe('Teambition Agent execution times on claim and complete', () => {
     expect(refused.trace.claims).toEqual([]);
     expect(calls(h, 'teambition.task.comment')).toHaveLength(0);
     expect(calls(h, 'teambition.task.update-status')).toHaveLength(0);
-    expectPlanUntouched(h, refused);
+    expectScheduleUnchanged(h, refused);
   });
 
   it('still exposes the local Agent times from trace once Teambition is disabled', async () => {

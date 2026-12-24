@@ -101,6 +101,42 @@ export class OfficialTeambitionWriteService implements TeambitionWriteService {
     );
   }
 
+  /**
+   * Separate from `updateTask` so the generic update surface cannot carry the
+   * executor. The official API has no compare-and-swap precondition; callers
+   * must verify the live task immediately before and after this call.
+   */
+  async assignExecutor(input: {
+    taskId: string;
+    executorId: string;
+    expectedUpdated: string;
+  }): Promise<TeambitionWriteResult> {
+    return normalizeWrite(
+      await this.callTool('teambition.task.update', {
+        taskId: input.taskId,
+        executorId: input.executorId,
+      }),
+    );
+  }
+
+  /**
+   * Separate from `updateTask` so the generic update surface cannot carry the
+   * schedule field. The official API has no compare-and-swap precondition;
+   * callers must verify the live task immediately before and after this call.
+   */
+  async setStartDate(input: {
+    taskId: string;
+    startDate: string;
+    expectedUpdated: string;
+  }): Promise<TeambitionWriteResult> {
+    return normalizeWrite(
+      await this.callTool('teambition.task.update', {
+        taskId: input.taskId,
+        startDate: input.startDate,
+      }),
+    );
+  }
+
   async commentTask(input: {
     taskId: string;
     content: string;

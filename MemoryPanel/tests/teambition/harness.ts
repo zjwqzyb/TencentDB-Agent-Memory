@@ -1040,7 +1040,7 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
             priority: 0,
           };
         } else if (tool === 'teambition.task.update') {
-          assertNoScheduleWrite(tool, args);
+          assertNoProtectedScheduleWrite(tool, args);
           assertOfficialWriteArgs(tool, args);
           const task = findTask(String(args.taskId));
           if (!task) structuredContent = { error: 'not_found' };
@@ -1049,6 +1049,10 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
             if (args.note !== undefined) {
               task.note = typeof args.note === 'string' ? args.note : null;
             }
+            if (args.executorId !== undefined) {
+              task.executorId = String(args.executorId);
+            }
+            if (args.startDate !== undefined) task.startDate = String(args.startDate);
             task.updated = nextVersion();
             structuredContent = {
               taskId: task.id,
@@ -1352,10 +1356,7 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
     throw new Error(`unexpected outbound request: ${url}`);
   };
 
-  /**
-   * The Teambition schedule and system completion time are read-only for
-   * Panel; any write attempt fails the test.
-   */
+  /** Task creation must not carry a schedule field. */
   function assertNoScheduleWrite(tool: string, args: Record<string, unknown>): void {
     for (const key of [
       'startDate',
@@ -1366,6 +1367,24 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
       'accomplish_time',
     ]) {
       if (args[key] !== undefined) throw new Error(`${tool} must not write the schedule: ${key}`);
+    }
+  }
+
+  /**
+   * Panel may set only startDate on the controlled claim path. DueDate and
+   * Teambition's system completion time stay read-only.
+   */
+  function assertNoProtectedScheduleWrite(tool: string, args: Record<string, unknown>): void {
+    for (const key of [
+      'dueDate',
+      'start_date',
+      'due_date',
+      'accomplishTime',
+      'accomplish_time',
+    ]) {
+      if (args[key] !== undefined) {
+        throw new Error(`${tool} must not write the protected schedule field: ${key}`);
+      }
     }
   }
 
@@ -1413,6 +1432,24 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
     }
     if (tool === 'teambition.task.update' && 'parentTaskId' in args) {
       throw new Error(`${tool} received non-official argument: parentTaskId`);
+    }
+    if (tool === 'teambition.task.update' && args.startDate !== undefined) {
+      const keys = Object.keys(args);
+      if (keys.some((key) => key !== 'taskId' && key !== 'startDate')) {
+        throw new Error(`${tool} startDate write must be standalone: ${keys.join(',')}`);
+      }
+      const startDate = args.startDate;
+      const isUtcIso =
+        typeof startDate === 'string' &&
+        /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(startDate);
+      if (!isUtcIso) {
+        throw new Error(`${tool} requires a UTC ISO timestamp for startDate`);
+      }
+    }
+    if (tool === 'teambition.task.update' && args.executorId !== undefined) {
+      if (typeof args.executorId !== 'string' || !args.executorId) {
+        throw new Error(`${tool} requires a non-empty executorId to assign an executor`);
+      }
     }
     if (tool === 'teambition.task.dependency-create') {
       for (const key of ['fromTaskId', 'kind', 'toTaskId']) {

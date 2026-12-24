@@ -700,13 +700,15 @@ describe('Teambition schedule, mapped stage and closure separation', () => {
     });
     expect(boundPredecessor.response.status).toBe(200);
     await prepare(h, taskId);
-    expect((await claim(h, taskId)).response.status).toBe(200);
+    const claimed = await claim(h, taskId);
+    expect(claimed.response.status).toBe(200);
+    const currentUpdated = claimed.body.data!.external!.updated as string;
     const dependency = await h.post('issue', 'a', {
       operation: 'dependency',
       agent_id: 'agent-a',
       task_id: taskId,
       issue: { blocked_by: [cancelledTaskId] },
-      teambition: { updated: created.external!.updated },
+      teambition: { updated: currentUpdated },
       expected_revision: 1,
       request_id: 'dependency-cancelled',
     });

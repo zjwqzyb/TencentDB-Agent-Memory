@@ -373,8 +373,9 @@ describe('Teambition graph completeness and reconciliation', () => {
     const created = await createTask(h, 'Lost update');
     const taskId = created.task_id as string;
     await prepare(h, taskId, [{ text: 'A', done: false }]);
-    expect((await claim(h, taskId)).response.status).toBe(200);
-    const updated = created.external!.updated as string;
+    const claimed = await claim(h, taskId);
+    expect(claimed.response.status).toBe(200);
+    const updated = claimed.body.data!.external!.updated as string;
 
     h.failNext.set('teambition.task.update', 'lost');
     const body = {
@@ -395,9 +396,22 @@ describe('Teambition graph completeness and reconciliation', () => {
     const retry = await h.post('issue', 'a', body);
     expect(retry.response.status).toBe(200);
     expect(retry.body.data!.title).toBe('Lost update applied');
+    const executorAssignments = h.mcpCalls.filter(
+      (call) => call.tool === 'teambition.task.update' && call.args.executorId !== undefined,
+    );
+    const startDateAssignments = h.mcpCalls.filter(
+      (call) => call.tool === 'teambition.task.update' && call.args.startDate !== undefined,
+    );
     expect(
-      h.mcpCalls.filter((call) => call.tool === 'teambition.task.update'),
+      h.mcpCalls.filter(
+        (call) =>
+          call.tool === 'teambition.task.update' &&
+          call.args.executorId === undefined &&
+          call.args.startDate === undefined,
+      ),
     ).toHaveLength(1);
+    expect(executorAssignments).toHaveLength(1);
+    expect(startDateAssignments).toHaveLength(1);
   });
 
   it('reconciles a lost comment response and refuses when comment read-back is unavailable', async () => {
@@ -405,8 +419,9 @@ describe('Teambition graph completeness and reconciliation', () => {
     const created = await createTask(h, 'Lost comment');
     const taskId = created.task_id as string;
     await prepare(h, taskId, [{ text: 'A', done: false }]);
-    expect((await claim(h, taskId)).response.status).toBe(200);
-    const updated = created.external!.updated as string;
+    const claimed = await claim(h, taskId);
+    expect(claimed.response.status).toBe(200);
+    const updated = claimed.body.data!.external!.updated as string;
 
     h.failNext.set('teambition.task.comment', 'lost');
     const lost = await h.post('issue', 'a', {

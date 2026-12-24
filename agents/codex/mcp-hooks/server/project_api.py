@@ -237,7 +237,7 @@ def api(path, body):
             # Panel uploads each image to Teambition before it writes the comment or
             # description. The online proxy keeps such a request open for 65 s.
             timeout = 60
-        elif body.get("operation") in ("get", "list", "trace", "complete"):
+        elif body.get("operation") in ("get", "list", "trace", "claim", "complete"):
             timeout = 45
     return panel_request(path, json.dumps(body, ensure_ascii=False).encode(),
                          {"Content-Type": "application/json"},
