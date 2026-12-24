@@ -1343,7 +1343,7 @@ export class PanelTeambitionCollaborationService {
       }
       access.assertGrantUnchanged();
       const beforeTransition = detail;
-      const transition = await write.updateStatus({
+      await write.updateStatus({
         taskId: detail.id,
         statusId,
         expectedUpdated: detail.updated ?? '',
@@ -1351,7 +1351,7 @@ export class PanelTeambitionCollaborationService {
       detail = await access.readTask(detail.id);
       if (statusTarget?.stage === 'done' && !createdDone) {
         const sync = await this.syncDueDateAfterCompletion(access, detail, statusId, {
-          receipt, write, before: beforeTransition, updated: transition.updated,
+          receipt, write, before: beforeTransition,
         });
         detail = sync.detail;
         receipt.dueDateAssignment = sync.assignment;
@@ -1591,7 +1591,6 @@ export class PanelTeambitionCollaborationService {
         updated = responseUpdated ?? updated;
       }
     }
-    let transitionUpdated: string | undefined;
     if (statusId !== undefined && !statusAlreadyCurrent) {
       access.assertGrantUnchanged();
       writeStarted();
@@ -1600,7 +1599,6 @@ export class PanelTeambitionCollaborationService {
         statusId,
         expectedUpdated: updated,
       });
-      transitionUpdated = result.updated;
       updated = result.updated ?? updated;
     }
     let after = await access.readTask(target.record.externalId);
@@ -1615,7 +1613,7 @@ export class PanelTeambitionCollaborationService {
     access.assertGrantUnchanged();
     if (statusTarget?.stage === 'done' && !beforeDone && statusId !== undefined) {
       const sync = await this.syncDueDateAfterCompletion(access, after, statusId, {
-        receipt, write, before: latest, updated: transitionUpdated,
+        receipt, write, before: latest,
       });
       after = sync.detail;
       receipt.dueDateAssignment = sync.assignment;
@@ -2701,15 +2699,13 @@ export class PanelTeambitionCollaborationService {
     // instead of sending a second transition.
     receipt.intent = { ...receipt.intent, statusId, completionTransitionAttempted: true };
     await this.store.saveOperation(receipt);
-    let transitionUpdated: string | undefined;
     try {
       access.assertGrantUnchanged();
-      const result = await write.updateStatus({
+      await write.updateStatus({
         taskId: externalId,
         statusId,
         expectedUpdated: latest.updated ?? '',
       });
-      transitionUpdated = result.updated;
     } catch (error) {
       if (error instanceof PanelTeambitionError && GRANT_LOST_CODES.has(error.code)) {
         throw error;
@@ -2747,7 +2743,7 @@ export class PanelTeambitionCollaborationService {
       return settle({ state: 'indeterminate', status_id: statusId, detail: reason }, after);
     }
     const dueDate = await this.syncDueDateAfterCompletion(access, after, statusId, {
-      receipt, write, before: latest, updated: transitionUpdated, startedAt,
+      receipt, write, before: latest, startedAt,
     });
     return {
       transition: { state: 'applied', status_id: statusId, at: at() },
@@ -2770,7 +2766,6 @@ export class PanelTeambitionCollaborationService {
       receipt: TeambitionOperationReceipt;
       write: TeambitionWriteService;
       before: TeambitionTaskDetail;
-      updated?: string;
       startedAt?: string;
     } | {
       watchedTaskId: string;
@@ -2805,8 +2800,11 @@ export class PanelTeambitionCollaborationService {
     }
     const completionTimeSha256 = sha256(String(Date.parse(value)));
     if ('receipt' in context) {
+      // A status receipt version is not the authoritative task detail version.
       if (after.id !== context.before.id || after.projectId !== context.before.projectId ||
-          (context.updated !== undefined && context.updated !== after.updated)) {
+          !this.sameScheduleValue(after.startDate, context.before.startDate) ||
+          !this.sameScheduleValue(after.dueDate, context.before.dueDate) ||
+          (after.executorId ?? null) !== (context.before.executorId ?? null)) {
         return result('skipped', 'remote_changed_after_transition');
       }
       if (this.sameScheduleValue(context.before.accomplishTime, value)) {
@@ -2835,7 +2833,8 @@ export class PanelTeambitionCollaborationService {
         current.updated !== after.updated || !this.completionConfirmed(current, statusId, access) ||
         !this.sameScheduleValue(current.accomplishTime, value) ||
         !this.sameScheduleValue(current.dueDate, after.dueDate) ||
-        !this.sameScheduleValue(current.startDate, after.startDate)) {
+        !this.sameScheduleValue(current.startDate, after.startDate) ||
+        (current.executorId ?? null) !== (after.executorId ?? null)) {
       return result('skipped', 'remote_changed_before_due_date', current);
     }
     access.assertSourceUnchanged();
@@ -2882,16 +2881,40 @@ export class PanelTeambitionCollaborationService {
         !this.sameScheduleValue(latest.accomplishTime, value)) {
       return result('indeterminate', 'completion_changed_after_write', latest);
     }
-    if (responseUpdated !== undefined && latest.updated !== responseUpdated) {
-      return result('failed', 'remote_version_changed_after_due_date', latest);
-    }
     if (!this.sameScheduleValue(latest.startDate, after.startDate)) {
       return result('failed', 'start_date_changed', latest);
     }
+    if ((latest.executorId ?? null) !== (after.executorId ?? null)) {
+      return result('failed', 'executor_changed_after_due_date', latest);
+    }
     if (latest.dueDate === undefined) return result('indeterminate', 'due_date_unknown_after_write', latest);
-    return this.sameScheduleValue(latest.dueDate, value)
-      ? result('applied', undefined, latest)
-      : result('failed', 'due_date_not_applied', latest);
+    if (!this.sameScheduleValue(latest.dueDate, value)) {
+      return result('failed', 'due_date_not_applied', latest);
+    }
+    if (responseUpdated !== undefined && latest.updated !== responseUpdated) {
+      let confirmed: TeambitionTaskDetail;
+      try {
+        confirmed = await access.readTask(after.id);
+        access.assertGrantUnchanged();
+      } catch (error) {
+        if (error instanceof PanelTeambitionError && GRANT_LOST_CODES.has(error.code)) throw error;
+        return result('indeterminate', 'due_date_readback_unconfirmed', latest);
+      }
+      if (
+        confirmed.updated !== latest.updated ||
+        confirmed.id !== latest.id ||
+        confirmed.projectId !== latest.projectId ||
+        !this.completionConfirmed(confirmed, statusId, access) ||
+        !this.sameScheduleValue(confirmed.accomplishTime, value) ||
+        !this.sameScheduleValue(confirmed.startDate, after.startDate) ||
+        !this.sameScheduleValue(confirmed.dueDate, value) ||
+        (confirmed.executorId ?? null) !== (after.executorId ?? null)
+      ) {
+        return result('indeterminate', 'due_date_readback_unstable', confirmed);
+      }
+      return result('applied', undefined, confirmed);
+    }
+    return result('applied', undefined, latest);
   }
 
   /** Read-only recovery. A later completion must never verify an older request. */

@@ -2,6 +2,8 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { OfficialTeambitionWriteService } from '../../src/panel/teambition/official-mcp-write.js';
+import type { TeambitionWriteServiceFactory } from '../../src/panel/teambition/contracts.js';
 import { ORG, PROJECT, TEAM, createTeambitionHarness, type TeambitionHarness } from './harness.js';
 
 type User = 'a' | 'b';
@@ -33,8 +35,11 @@ function requestId(prefix: string): string {
   return `${prefix}-${requestCounter}`;
 }
 
-async function connected(scopes = [SHARED_MAPPING]): Promise<TeambitionHarness> {
-  const h = createTeambitionHarness({ writeEnabled: true, scopes });
+async function connected(
+  scopes = [SHARED_MAPPING],
+  writeFactory?: TeambitionWriteServiceFactory,
+): Promise<TeambitionHarness> {
+  const h = createTeambitionHarness({ writeEnabled: true, scopes, writeFactory });
   harnesses.push(h);
   const response = await h.callback(await h.start('a'));
   expect(response.headers.get('location')).toBe('/#/?teambition=connected');
@@ -65,7 +70,12 @@ async function connectedPair(): Promise<[TeambitionHarness, TeambitionHarness]> 
   return [first, second];
 }
 
-async function createTask(h: TeambitionHarness, title: string, user: User = 'a') {
+async function createTask(
+  h: TeambitionHarness,
+  title: string,
+  user: User = 'a',
+  prepareWorkItem = true,
+) {
   const result = await h.post('issue', user, {
     operation: 'create',
     agent_id: agentFor(user),
@@ -76,6 +86,7 @@ async function createTask(h: TeambitionHarness, title: string, user: User = 'a')
   });
   expect(result.response.status).toBe(200);
   const taskId = result.body.data!.task_id as string;
+  if (!prepareWorkItem) return result.body.data!;
   // A work item makes the local stage observable next to the remote status.
   const prepared = await h.post('issue', user, {
     operation: 'prepare',
@@ -92,6 +103,23 @@ async function createTask(h: TeambitionHarness, title: string, user: User = 'a')
   expect(prepared.response.status).toBe(200);
   return prepared.body.data!;
 }
+
+const receiptVersionsDiffer: TeambitionWriteServiceFactory = (callTool) => {
+  const writes = new OfficialTeambitionWriteService(callTool);
+  const wrapped = Object.assign(
+    Object.create(Object.getPrototypeOf(writes)),
+    writes,
+  ) as OfficialTeambitionWriteService;
+  wrapped.updateStatus = async (input) => ({
+    ...(await writes.updateStatus(input)),
+    updated: 'status-receipt-version',
+  });
+  wrapped.setDueDate = async (input) => ({
+    ...(await writes.setDueDate(input)),
+    updated: 'due-date-receipt-version',
+  });
+  return wrapped;
+};
 
 async function get(h: TeambitionHarness, taskId: string, user: User = 'a') {
   const result = await h.post('issue', user, { operation: 'get', agent_id: agentFor(user), task_id: taskId });
@@ -114,7 +142,7 @@ async function updateStage(
     operation: 'update',
     agent_id: agentFor(user),
     task_id: taskId,
-    expected_revision: current.work_item.revision,
+    expected_revision: current.work_item?.revision ?? current.issue.revision,
     teambition: { updated: current.external.updated },
     issue,
     request_id: requestId('update'),
@@ -316,6 +344,70 @@ describe('Teambition writeback status targets', () => {
         args: { taskId: externalId, dueDate: task.accomplishTime },
       },
     ]);
+  });
+
+  it('writes the dueDate when stable receipt versions differ from the detail version', async () => {
+    const h = await connected([SHARED_MAPPING], receiptVersionsDiffer);
+    const taskId = (await createTask(h, 'Stable receipt versions', 'a', false)).task_id as string;
+    const externalId = (await get(h, taskId)).external.external_id as string;
+    const before = await get(h, taskId);
+    expect(before.work_item).toBeNull();
+    expect(before.issue.revision).toBe(0);
+    expect(before.external).toMatchObject({ start_date: null, due_date: null });
+
+    const result = await updateStage(h, taskId, { stage: 'done' });
+
+    expect(result.response.status).toBe(200);
+    const after = await get(h, taskId);
+    const task = h.tasks.get('tb-a')!.find((item) => item.id === externalId)!;
+    expect(result.body.data!.due_date_assignment).toMatchObject({
+      state: 'applied',
+      value: task.accomplishTime,
+    });
+    expect(after.external).toMatchObject({
+      tfs_id: 'done',
+      is_done: true,
+      start_date: null,
+      due_date: task.accomplishTime,
+    });
+    expect(h.mcpCalls.filter((call) => call.args.dueDate !== undefined)).toHaveLength(1);
+  });
+
+  it('does not overwrite a dueDate changed concurrently after the status transition', async () => {
+    const h = await connected();
+    const taskId = (await createTask(h, 'Concurrent dueDate', 'a', false)).task_id as string;
+    const externalId = (await get(h, taskId)).external.external_id as string;
+    const concurrentDueDate = '2026-12-25T12:00:00.000Z';
+    const concurrentUpdated = '2026-12-24T08:29:00.000Z';
+    let concurrentChangeApplied = false;
+    h.beforeTool.set('teambition.task.update-status', () => {
+      h.beforeTool.set('teambition.task.query', () => {
+        const task = h.tasks.get('tb-a')!.find((item) => item.id === externalId)!;
+        expect(task.tfsId).toBe('done');
+        h.upsertTask({
+          ...task,
+          dueDate: concurrentDueDate,
+          updated: concurrentUpdated,
+        });
+        concurrentChangeApplied = true;
+      });
+    });
+
+    const result = await updateStage(h, taskId, { stage: 'done' });
+
+    expect(result.response.status).toBe(200);
+    expect(concurrentChangeApplied).toBe(true);
+    expect(result.body.data!.due_date_assignment).toMatchObject({
+      state: 'skipped',
+      detail: 'remote_changed_after_transition',
+    });
+    expect(h.mcpCalls.filter((call) => call.args.dueDate !== undefined)).toHaveLength(0);
+    const after = await get(h, taskId);
+    expect(after.external).toMatchObject({
+      tfs_id: 'done',
+      is_done: true,
+      due_date: concurrentDueDate,
+    });
   });
 
   it('does not rewrite the dueDate when a normal update names the current done status', async () => {
