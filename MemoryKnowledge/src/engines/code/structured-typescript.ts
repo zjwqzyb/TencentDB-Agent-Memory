@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto';
 import { closeSync, constants, fstatSync, openSync, readSync, realpathSync, statSync } from 'node:fs';
 import { isAbsolute, posix, relative, resolve, sep } from 'node:path';
-import type Database from 'better-sqlite3';
 import type { EdgeRow, NodeRow } from './structured-mode-context.js';
+import type { StructuredDatabase } from './structured.js';
 
 interface Source {
   content: string;
@@ -11,7 +11,7 @@ interface Source {
   bindings: { name: string; type: string; line: number }[];
 }
 interface Options {
-  db: Database.Database;
+  db: StructuredDatabase;
   projectRoot: string;
   sourceBytes: number;
   takeRow(): boolean;

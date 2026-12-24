@@ -1,6 +1,6 @@
-import type Database from 'better-sqlite3';
 import type { CodeGraphAction, CodeGraphRequest } from '../../contracts/code-graph.js';
 import type { NodeRow } from './structured-mode-context.js';
+import type { StructuredDatabase } from './structured.js';
 
 /** All positions belong to the dispatcher-owned, immutable index snapshot. */
 export interface SearchState { stage: number; after: number; key?: string; equalDone?: boolean }
@@ -21,7 +21,7 @@ function prefixEnd(prefix: string): string | undefined {
 }
 
 /** An index name alone does not prove its expression, collation or coverage. */
-function hasIndex(db: Database.Database, name: string, column: string, expression = false): boolean {
+function hasIndex(db: StructuredDatabase, name: string, column: string, expression = false): boolean {
   const listed = (db.prepare('PRAGMA index_list(nodes)').all() as { name: string; partial: number }[]).find(i => i.name === name);
   if (!listed || listed.partial) return false;
   const keys = (db.prepare(`PRAGMA index_xinfo(${name})`).all() as { name: string | null; cid: number; key: number; desc: number; coll: string }[]).filter(i => i.key);
@@ -31,7 +31,7 @@ function hasIndex(db: Database.Database, name: string, column: string, expressio
   return keys[0].cid === -2 && !!definition && /\bon\s+"?nodes"?\s*\(\s*lower\s*\(\s*"?name"?\s*\)\s*\)\s*;?\s*$/i.test(definition.sql);
 }
 
-export function querySearch(db: Database.Database, action: CodeGraphAction, request: CodeGraphRequest, saved: SearchState | undefined, maxRows: number): {
+export function querySearch(db: StructuredDatabase, action: CodeGraphAction, request: CodeGraphRequest, saved: SearchState | undefined, maxRows: number): {
   rows: NodeRow[]; rowsRead: number; continuation?: SearchState; reason?: 'node_budget' | 'scan_budget';
 } {
   const scope = request.scopePath?.replace(/\/$/, '') ?? '';

@@ -1,13 +1,12 @@
-import type Database from 'better-sqlite3';
 import type { CodeGraphEdge, CodeGraphNode, CodeGraphRequest, CodeGraphResponse } from '../../contracts/code-graph.js';
-import type { StructuredContext } from './structured.js';
+import type { StructuredContext, StructuredDatabase } from './structured.js';
 export interface NodeRow { id: string; kind: string; name: string; qualified_name: string; file_path: string; language: string; start_line: number; end_line: number; signature?: string | null; rowid?: number }
 export interface EdgeRow { id: number; source: string; target: string; kind: string; line: number | null; col: number | null; metadata?: string | null; provenance?: string | null }
 export interface UnresolvedRow { id: number; from_node_id: string; reference_name: string; reference_kind: string; file_path: string; line: number; col: number | null }
 export type EdgeValidationBudget = 'source_byte_budget' | 'scan_budget';
 /** Dispatcher owns snapshot/transaction/cursor. Mode implementations own only bounded query state. */
 export interface StructuredModeContext {
-  db: Database.Database;
+  db: StructuredDatabase;
   ctx: StructuredContext;
   request: CodeGraphRequest;
   result: CodeGraphResponse;
