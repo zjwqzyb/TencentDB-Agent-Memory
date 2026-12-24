@@ -133,8 +133,8 @@ function objectValue(value: unknown, label: string): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
-function stringValue(value: unknown, label: string): string {
-  if (typeof value !== 'string' || !value.trim()) {
+function stringValue(value: unknown, label: string, allowEmpty = false): string {
+  if (typeof value !== 'string' || (!allowEmpty && !value.trim())) {
     throw new Error(`Invalid Teambition migration response field: ${label}`);
   }
   return value;
@@ -238,7 +238,7 @@ function parsePreview(value: unknown, expectedProjectIds: string[]): TeambitionM
     id: stringValue(project.id, 'project.id'),
     organization_id: stringValue(project.organization_id, 'project.organization_id'),
     name: stringValue(project.name, 'project.name'),
-    unique_id_prefix: stringValue(project.unique_id_prefix, 'project.unique_id_prefix'),
+    unique_id_prefix: stringValue(project.unique_id_prefix, 'project.unique_id_prefix', true),
   };
   const organizationId = stringValue(preview.organization_id, 'organization_id');
   if (

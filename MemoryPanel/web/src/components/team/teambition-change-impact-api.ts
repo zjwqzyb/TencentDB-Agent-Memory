@@ -177,8 +177,8 @@ function objectValue(value: unknown, label: string): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
-function stringValue(value: unknown, label: string): string {
-  if (typeof value !== 'string' || !value) {
+function stringValue(value: unknown, label: string, allowEmpty = false): string {
+  if (typeof value !== 'string' || (!allowEmpty && !value)) {
     throw new Error(`Invalid Teambition change response field: ${label}`);
   }
   return value;
@@ -215,7 +215,7 @@ function parseProject(value: unknown, label: string) {
     id: stringValue(project.id, `${label}.id`),
     organization_id: stringValue(project.organization_id, `${label}.organization_id`),
     name: stringValue(project.name, `${label}.name`),
-    unique_id_prefix: stringValue(project.unique_id_prefix, `${label}.unique_id_prefix`),
+    unique_id_prefix: stringValue(project.unique_id_prefix, `${label}.unique_id_prefix`, true),
   };
 }
 
