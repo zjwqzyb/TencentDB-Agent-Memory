@@ -89,10 +89,14 @@ export interface TbProjectFixture {
   organizationId?: string;
   /** Teambition user ids that can see this project. Undefined means everyone. */
   accessibleTo?: string[];
+  /** Explicit project owners returned by `teambition.project.query`. */
+  ownerIds?: string[];
 }
 
 export interface TbTaskflowStatusFixture {
   id: string;
+  taskflowId?: string;
+  isDeleted?: boolean;
   kind: 'start' | 'normal' | 'end';
   name: string;
 }
@@ -608,9 +612,34 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
   function defaultTaskStatuses(task: TbTaskFixture): TbTaskflowStatusFixture[] {
     return Object.entries(statusMapFor(task)).map(([id, stage]) => ({
       id,
+      taskflowId: `workflow-${task.projectId}`,
+      isDeleted: false,
       kind: stage === 'todo' ? 'start' : stage === 'done' || stage === 'cancelled' ? 'end' : 'normal',
       name: id,
     }));
+  }
+
+  function withWorkflowFixtureDefaults(
+    status: string | TbTaskflowStatusFixture | Record<string, unknown>,
+    taskId: string,
+  ): TbTaskflowStatusFixture | Record<string, unknown> {
+    if (typeof status === 'string') {
+      return {
+        id: status,
+        taskflowId: `workflow-${taskId}`,
+        isDeleted: false,
+        kind: 'normal' as const,
+        name: status,
+      };
+    }
+    const record = status as Record<string, unknown>;
+    return {
+      ...record,
+      taskflowId: typeof record.taskflowId === 'string' && record.taskflowId
+        ? record.taskflowId
+        : `workflow-${taskId}`,
+      isDeleted: record.isDeleted === undefined ? false : record.isDeleted,
+    };
   }
 
   function upsertTask(task: TbTaskFixture): void {
@@ -870,9 +899,10 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
         } else if (tool === 'teambition.project.query') {
           const project = projects.get(String(args.projectId));
           if (projectQueryMode === 'empty') {
-            structuredContent = { result: [] };
+            structuredContent = { code: 200, result: [] };
           } else if (projectQueryMode === 'multiple') {
             structuredContent = {
+              code: 200,
               result: [
                 {
                   id: args.projectId,
@@ -896,9 +926,10 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
             project?.accessibleTo &&
             !project.accessibleTo.includes(tbUserId)
           ) {
-            structuredContent = { result: [] };
+            structuredContent = { code: 200, result: [] };
           } else {
             structuredContent = {
+              code: 200,
               result: [{
                 id: projectQueryMode === 'wrong-id' ? `${args.projectId}-other` : args.projectId,
                 organizationId: projectQueryMode === 'wrong-organization'
@@ -908,6 +939,7 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
                 uniqueIdPrefix: 'P',
                 isArchived: project?.isArchived ?? false,
                 isSuspended: project?.isSuspended ?? false,
+                ...(project?.ownerIds === undefined ? {} : { ownerIds: project.ownerIds }),
               }],
             };
           }
@@ -1025,7 +1057,11 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
           if (!task) structuredContent = { error: 'not_found' };
           else {
             const responseCode = workflowStatusResponseCodes.get(task.id) ?? 200;
-            const result = workflowTaskStatuses.get(task.id) ?? defaultTaskStatuses(task);
+            // Test-only compatibility: an available-status fixture is also a
+            // complete workflow when no explicit workflow fixture was set.
+            const result = workflowTaskStatuses.get(task.id)
+              ?? availableTaskStatuses.get(task.id)
+              ?? defaultTaskStatuses(task);
             structuredContent = {
               code: responseCode,
               result: responseCode === 200 ? result : [],
@@ -1771,21 +1807,13 @@ export function createTeambitionHarness(options: HarnessOptions = {}): Teambitio
       }
       availableTaskStatuses.set(
         taskId,
-        statuses.map((status) =>
-          typeof status === 'string'
-            ? { id: status, kind: 'normal' as const, name: status }
-            : status,
-        ),
+        statuses.map((status) => withWorkflowFixtureDefaults(status, taskId)),
       );
     },
     setWorkflowStatuses(taskId, statuses) {
       workflowTaskStatuses.set(
         taskId,
-        statuses.map((status) =>
-          typeof status === 'string'
-            ? { id: status, kind: 'normal' as const, name: status }
-            : status,
-        ),
+        statuses.map((status) => withWorkflowFixtureDefaults(status, taskId)),
       );
     },
     setWorkflowStatusResponseCode(taskId, code) {

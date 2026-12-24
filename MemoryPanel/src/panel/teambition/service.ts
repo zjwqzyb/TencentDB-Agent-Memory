@@ -103,6 +103,7 @@ import {
   type TeambitionProjectManagementVerifier,
   type TeambitionStatusMappingContext,
 } from './status-mapping-service.js';
+import { createTeambitionProjectManagementVerifier } from './project-management-verifier.js';
 
 interface ManagementMigrationProjectCheckState {
   check: TeambitionManagementMigrationProjectCheck;
@@ -286,7 +287,8 @@ export class PanelTeambitionService {
     this.bindingStoreOverride = dependencies.bindingStore;
     this.attachmentRoot = dependencies.attachmentRoot ?? './data/task-attachments';
     this.writeFactory = dependencies.writeFactory;
-    this.projectManagementVerifier = dependencies.projectManagementVerifier;
+    this.projectManagementVerifier = dependencies.projectManagementVerifier
+      ?? createTeambitionProjectManagementVerifier();
     try {
       this.resolvedConfig = this.config.enabled ? resolveConfig(this.config) : null;
     } catch {

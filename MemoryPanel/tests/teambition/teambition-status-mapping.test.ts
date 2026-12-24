@@ -14,6 +14,26 @@ import {
 
 const harnesses: TeambitionHarness[] = [];
 const sharedDirectories: string[] = [];
+const TODO_STATUS_ID = 'tb-status-todo-open';
+const DEV_STATUS_ID = 'tb-status-dev';
+const DONE_STATUS_ID = 'tb-status-done';
+const THREE_STATUS_MAP = {
+  [TODO_STATUS_ID]: 'todo',
+  [DEV_STATUS_ID]: 'in_progress',
+  [DONE_STATUS_ID]: 'done',
+};
+const WRITE_TOOLS = new Set([
+  'teambition.task.create',
+  'teambition.task.update',
+  'teambition.task.update-parent',
+  'teambition.task.update-status',
+  'teambition.task.comment',
+  'teambition.task.dependency-create',
+]);
+
+function assertNoTeambitionWrites(h: TeambitionHarness) {
+  expect(h.mcpCalls.filter((call) => WRITE_TOOLS.has(call.tool))).toEqual([]);
+}
 
 function harness(): TeambitionHarness {
   const created = createTeambitionHarness({ scopes: [], writeEnabled: true });
@@ -125,6 +145,181 @@ describe('Teambition shared status mapping', () => {
     ]);
   });
 
+  it('publishes when the current status is only in the complete workflow', async () => {
+    const h = createTeambitionHarness({
+      scopes: [],
+      writeEnabled: true,
+      projectManagers: { 'tb-a': [PROJECT] },
+    });
+    harnesses.push(h);
+    await activate(h);
+    await h.callback(await h.start('a'));
+    h.setTaskStatus('task-tb-a', { tfsId: TODO_STATUS_ID });
+    h.setAvailableStatuses('task-tb-a', [DEV_STATUS_ID, DONE_STATUS_ID]);
+    h.setWorkflowStatuses('task-tb-a', [
+      { id: TODO_STATUS_ID, taskflowId: 'workflow-project-a', isDeleted: false, kind: 'start', name: '未完成' },
+      { id: DEV_STATUS_ID, taskflowId: 'workflow-project-a', isDeleted: false, kind: 'normal', name: '开发中' },
+      { id: DONE_STATUS_ID, taskflowId: 'workflow-project-a', isDeleted: false, kind: 'end', name: '已完成' },
+    ]);
+
+    const published = await h.post('admin/status-mapping/publish', 'a', {
+      expected_revision: 0,
+      request_id: 'mapping-current-status-in-complete-workflow',
+      status_map: THREE_STATUS_MAP,
+    });
+
+    expect(published.response.status).toBe(200);
+    expect(published.body.data).toMatchObject({
+      published: true,
+      revision: 1,
+      status_map: THREE_STATUS_MAP,
+    });
+    const tools = h.mcpCalls.map((call) => call.tool);
+    expect(tools).toContain('teambition.task.tfs-query');
+    expect(tools).not.toContain('teambition.task.tfs-available');
+  });
+
+  it('verifies three statuses without publishing or auditing them', async () => {
+    const h = createTeambitionHarness({ scopes: [], writeEnabled: true });
+    harnesses.push(h);
+    h.projects.set(PROJECT, {
+      name: 'Project A',
+      isArchived: false,
+      isSuspended: false,
+      ownerIds: ['tb-a'],
+    });
+    await activate(h);
+    await h.callback(await h.start('a'));
+    h.setTaskStatus('task-tb-a', { tfsId: TODO_STATUS_ID });
+    h.setAvailableStatuses('task-tb-a', [DEV_STATUS_ID, DONE_STATUS_ID]);
+    h.setWorkflowStatuses('task-tb-a', [
+      { id: TODO_STATUS_ID, taskflowId: 'workflow-project-a', isDeleted: false, kind: 'start', name: '未完成' },
+      { id: DEV_STATUS_ID, taskflowId: 'workflow-project-a', isDeleted: false, kind: 'normal', name: '开发中' },
+      { id: DONE_STATUS_ID, taskflowId: 'workflow-project-a', isDeleted: false, kind: 'end', name: '已完成' },
+    ]);
+    const before = await h.post('status-mapping', 'a', {});
+
+    const verified = await h.post('admin/status-mapping/verify', 'a', {
+      expected_revision: 0,
+      status_map: THREE_STATUS_MAP,
+    });
+
+    expect(verified.response.status).toBe(200);
+    expect(verified.body.data).toEqual({
+      project_id: PROJECT,
+      revision: 0,
+      verified: true,
+    });
+    const after = await h.post('status-mapping', 'a', {});
+    expect(after.body.data).toEqual(before.body.data);
+    const audit = await h.post('admin/status-mapping/audit', 'a', {});
+    expect(audit.body.data!.items).toEqual([]);
+    const tools = h.mcpCalls.map((call) => call.tool);
+    expect(tools).toContain('teambition.task.tfs-query');
+    expect(tools).toContain('teambition.project.query');
+    expect(tools).not.toContain('teambition.task.tfs-available');
+    assertNoTeambitionWrites(h);
+  });
+
+  it('rejects verification when project ownerIds are absent', async () => {
+    const h = createTeambitionHarness({ scopes: [], writeEnabled: true });
+    harnesses.push(h);
+    h.projects.set(PROJECT, {
+      name: 'Project A',
+      isArchived: false,
+      isSuspended: false,
+    });
+    await activate(h);
+    await h.callback(await h.start('a'));
+    h.setWorkflowStatuses('task-tb-a', [
+      { id: TODO_STATUS_ID, taskflowId: 'workflow-project-a', isDeleted: false, kind: 'start', name: '未完成' },
+      { id: DEV_STATUS_ID, taskflowId: 'workflow-project-a', isDeleted: false, kind: 'normal', name: '开发中' },
+      { id: DONE_STATUS_ID, taskflowId: 'workflow-project-a', isDeleted: false, kind: 'end', name: '已完成' },
+    ]);
+    const before = await h.post('status-mapping', 'a', {});
+
+    const verified = await h.post('admin/status-mapping/verify', 'a', {
+      expected_revision: 0,
+      status_map: THREE_STATUS_MAP,
+    });
+
+    expect(verified.response.status).toBe(403);
+    expect(verified.body.message).toBe('TB_PROJECT_MANAGEMENT_UNVERIFIED');
+    const after = await h.post('status-mapping', 'a', {});
+    expect(after.body.data).toEqual(before.body.data);
+    const audit = await h.post('admin/status-mapping/audit', 'a', {});
+    expect(audit.body.data!.items).toEqual([]);
+    assertNoTeambitionWrites(h);
+  });
+
+  it('rejects deleted, unknown, multi-workflow, and failed status queries', async () => {
+    const h = createTeambitionHarness({ scopes: [], writeEnabled: true });
+    harnesses.push(h);
+    h.projects.set(PROJECT, {
+      name: 'Project A',
+      isArchived: false,
+      isSuspended: false,
+      ownerIds: ['tb-a'],
+    });
+    await activate(h);
+    await h.callback(await h.start('a'));
+    const before = await h.post('status-mapping', 'a', {});
+
+    h.setWorkflowStatuses('task-tb-a', [
+      { id: TODO_STATUS_ID, taskflowId: 'workflow-project-a', isDeleted: true, kind: 'start', name: '未完成' },
+      { id: DEV_STATUS_ID, taskflowId: 'workflow-project-a', isDeleted: false, kind: 'normal', name: '开发中' },
+      { id: DONE_STATUS_ID, taskflowId: 'workflow-project-a', isDeleted: false, kind: 'end', name: '已完成' },
+    ]);
+    const deleted = await h.post('admin/status-mapping/verify', 'a', {
+      expected_revision: 0,
+      status_map: THREE_STATUS_MAP,
+    });
+    expect(deleted.response.status).toBe(409);
+    expect(deleted.body.message).toBe('TB_STATUS_WORKFLOW_UNVERIFIED');
+
+    h.setWorkflowStatuses('task-tb-a', [
+      { id: TODO_STATUS_ID, taskflowId: 'workflow-project-a', isDeleted: false, kind: 'start', name: '未完成' },
+      { id: DEV_STATUS_ID, taskflowId: 'workflow-project-a', isDeleted: false, kind: 'normal', name: '开发中' },
+    ]);
+    const unknown = await h.post('admin/status-mapping/verify', 'a', {
+      expected_revision: 0,
+      status_map: THREE_STATUS_MAP,
+    });
+    expect(unknown.response.status).toBe(409);
+    expect(unknown.body.message).toBe('TB_STATUS_WORKFLOW_UNVERIFIED');
+
+    h.setWorkflowStatuses('task-tb-a', [
+      { id: TODO_STATUS_ID, taskflowId: 'workflow-project-a', isDeleted: false, kind: 'start', name: '未完成' },
+      { id: DEV_STATUS_ID, taskflowId: 'workflow-project-b', isDeleted: false, kind: 'normal', name: '开发中' },
+      { id: DONE_STATUS_ID, taskflowId: 'workflow-project-a', isDeleted: false, kind: 'end', name: '已完成' },
+    ]);
+    const multiWorkflow = await h.post('admin/status-mapping/verify', 'a', {
+      expected_revision: 0,
+      status_map: THREE_STATUS_MAP,
+    });
+    expect(multiWorkflow.response.status).toBe(409);
+    expect(multiWorkflow.body.message).toBe('TB_STATUS_WORKFLOW_UNVERIFIED');
+
+    h.setWorkflowStatuses('task-tb-a', [
+      { id: TODO_STATUS_ID, taskflowId: 'workflow-project-a', isDeleted: false, kind: 'start', name: '未完成' },
+      { id: DEV_STATUS_ID, taskflowId: 'workflow-project-a', isDeleted: false, kind: 'normal', name: '开发中' },
+      { id: DONE_STATUS_ID, taskflowId: 'workflow-project-a', isDeleted: false, kind: 'end', name: '已完成' },
+    ]);
+    h.setWorkflowStatusResponseCode('task-tb-a', 500);
+    const queryFailed = await h.post('admin/status-mapping/verify', 'a', {
+      expected_revision: 0,
+      status_map: THREE_STATUS_MAP,
+    });
+    expect(queryFailed.response.status).toBe(409);
+    expect(queryFailed.body.message).toBe('TB_STATUS_WORKFLOW_UNVERIFIED');
+
+    const after = await h.post('status-mapping', 'a', {});
+    expect(after.body.data).toEqual(before.body.data);
+    const audit = await h.post('admin/status-mapping/audit', 'a', {});
+    expect(audit.body.data!.items).toEqual([]);
+    assertNoTeambitionWrites(h);
+  });
+
   it('requires one member to hold both team and project management', async () => {
     const projectManagers: Record<string, string[]> = { 'tb-a': [PROJECT] };
     const h = createTeambitionHarness({
@@ -135,8 +330,8 @@ describe('Teambition shared status mapping', () => {
     harnesses.push(h);
     await activate(h);
     await h.callback(await h.start('a'));
-    h.setAvailableStatuses('task-tb-a', ['start', 'dev', 'done', 'cancelled']);
-    h.setAvailableStatuses('task-tb-b', ['start', 'dev', 'done', 'cancelled']);
+    h.setWorkflowStatuses('task-tb-a', ['start', 'dev', 'done', 'cancelled']);
+    h.setWorkflowStatuses('task-tb-b', ['start', 'dev', 'done', 'cancelled']);
     const statusMap = {
       start: 'todo',
       dev: 'in_progress',
@@ -270,9 +465,9 @@ describe('Teambition shared status mapping', () => {
     await first.callback(await first.start('b'));
     await second.callback(await second.start('b'));
     for (const h of [first, second]) {
-      h.setAvailableStatuses('task-tb-a', ['start', 'dev', 'done', 'cancelled']);
-      h.setAvailableStatuses('task-tb-b', ['start', 'dev', 'done', 'cancelled']);
-      h.setAvailableStatuses('mapping-shared', ['start', 'dev', 'done', 'cancelled']);
+      h.setWorkflowStatuses('task-tb-a', ['start', 'dev', 'done', 'cancelled']);
+      h.setWorkflowStatuses('task-tb-b', ['start', 'dev', 'done', 'cancelled']);
+      h.setWorkflowStatuses('mapping-shared', ['start', 'dev', 'done', 'cancelled']);
     }
     const statusMap = {
       start: 'todo',
@@ -321,7 +516,7 @@ describe('Teambition shared status mapping', () => {
     harnesses.push(h);
     await activate(h);
     await h.callback(await h.start('a'));
-    h.setAvailableStatuses('task-tb-a', ['start', 'done', 'cancelled']);
+    h.setWorkflowStatuses('task-tb-a', ['start', 'done', 'cancelled']);
     const input = {
       expected_revision: 0,
       request_id: 'mapping-failed-retry',
@@ -337,7 +532,7 @@ describe('Teambition shared status mapping', () => {
     expect(failed.response.status).toBe(409);
     expect(failed.body.message).toBe('TB_STATUS_WORKFLOW_UNVERIFIED');
 
-    h.setAvailableStatuses('task-tb-a', ['start', 'dev', 'done', 'cancelled']);
+    h.setWorkflowStatuses('task-tb-a', ['start', 'dev', 'done', 'cancelled']);
     const replay = await h.post('admin/status-mapping/publish', 'a', input);
     expect(replay.response.status).toBe(409);
     expect(replay.body.message).toBe('TB_STATUS_WORKFLOW_UNVERIFIED');
@@ -385,7 +580,7 @@ describe('Teambition shared status mapping', () => {
     expect(noTask.body.data).toMatchObject({ reason: 'no_task_available' });
 
     h.upsertTask(taskFixture({ id: 'task-tb-a', content: 'Workflow task' }));
-    h.setAvailableStatuses('task-tb-a', null);
+    h.setWorkflowStatuses('task-tb-a', [{}]);
     const unrecognizedShape = await h.post('admin/status-mapping/publish', 'a', {
       ...input,
       request_id: 'mapping-workflow-unrecognized',
@@ -394,7 +589,7 @@ describe('Teambition shared status mapping', () => {
     expect(unrecognizedShape.body.message).toBe('TB_STATUS_WORKFLOW_UNVERIFIED');
     expect(unrecognizedShape.body.data).toMatchObject({ reason: 'status_shape_unrecognized' });
 
-    h.setAvailableStatuses('task-tb-a', ['start', 'done', 'cancelled']);
+    h.setWorkflowStatuses('task-tb-a', ['start', 'done', 'cancelled']);
     const notOffered = await h.post('admin/status-mapping/publish', 'a', {
       ...input,
       request_id: 'mapping-workflow-not-offered',
@@ -430,14 +625,14 @@ describe('Teambition shared status mapping', () => {
     await activate(second, 'team-b');
     await first.callback(await first.start('a'));
     await second.callback(await second.start('b'));
-    first.setAvailableStatuses('task-tb-a', [
+    first.setWorkflowStatuses('task-tb-a', [
       'start',
       'dev',
       'joint',
       'done',
       'cancelled',
     ]);
-    first.setAvailableStatuses('mapping-shared', [
+    first.setWorkflowStatuses('mapping-shared', [
       'start',
       'dev',
       'joint',
@@ -540,8 +735,8 @@ describe('Teambition shared status mapping', () => {
     await first.callback(await first.start('a'));
     await second.callback(await second.start('b'));
     for (const h of [first, second]) {
-      h.setAvailableStatuses('task-tb-a', ['start', 'dev', 'joint', 'done', 'cancelled']);
-      h.setAvailableStatuses('task-tb-b', ['start', 'dev', 'joint', 'done', 'cancelled']);
+      h.setWorkflowStatuses('task-tb-a', ['start', 'dev', 'joint', 'done', 'cancelled']);
+      h.setWorkflowStatuses('task-tb-b', ['start', 'dev', 'joint', 'done', 'cancelled']);
     }
     const statusMap = {
       start: 'todo',
@@ -603,7 +798,7 @@ describe('Teambition shared status mapping', () => {
     harnesses.push(h);
     await activate(h);
     await h.callback(await h.start('a'));
-    h.setAvailableStatuses('task-tb-a', ['start', 'dev', 'joint', 'done', 'cancelled']);
+    h.setWorkflowStatuses('task-tb-a', ['start', 'dev', 'joint', 'done', 'cancelled']);
     const first = await h.post('admin/status-mapping/publish', 'a', {
       expected_revision: 0,
       request_id: 'mapping-default-first',

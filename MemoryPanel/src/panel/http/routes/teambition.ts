@@ -312,6 +312,16 @@ export function registerTeambitionRoutes(api: Hono, deps: PanelDeps): void {
     );
   });
 
+  api.post('/teambition/admin/status-mapping/verify', auth, async (c) => {
+    const body = await readBody(c);
+    return run(c, deps, async () =>
+      deps.teambition!.statusMappings.verify(callerFrom(c, body), {
+        expectedRevision: requiredExpectedRevision(body),
+        statusMap: requiredStatusMap(body),
+      }),
+    );
+  });
+
   api.post('/teambition/admin/status-mapping/audit', auth, async (c) => {
     const body = await readBody(c);
     return run(c, deps, async () =>

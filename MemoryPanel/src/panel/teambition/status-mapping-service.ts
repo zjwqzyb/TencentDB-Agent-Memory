@@ -6,10 +6,7 @@ import type {
 } from './contracts.js';
 import { PanelTeambitionError } from './contracts.js';
 import { unwrapTeambitionToolResult } from './official-mcp.js';
-import {
-  availableStatusIds,
-  type TeambitionStatusMapping,
-} from './status-target.js';
+import type { TeambitionStatusMapping } from './status-target.js';
 import {
   statusDefaultImpact,
   statusMappingDiff,
@@ -18,9 +15,15 @@ import type { FileTeambitionStatusMappingStore } from './status-mapping-store.js
 
 const STAGES = new Set(['backlog', 'todo', 'in_progress', 'in_review', 'done', 'cancelled']);
 const ID = /^[^\s]{1,200}$/;
+const WORKFLOW_PAGE_SIZE = 50;
+const WORKFLOW_MAX_PAGES = 5;
+const WORKFLOW_MAX_TASK_QUERIES = 50;
+const WORKFLOW_QUERY_BATCH_SIZE = 5;
+const WORKFLOW_VERIFICATION_TIMEOUT_MS = 10_000;
 
 export type TeambitionProjectManagementVerifier = (input: {
   caller: TeambitionCaller;
+  access: TeambitionAuthorizedAccess;
   tbUserId: string;
   organizationId: string;
   projectId: string;
@@ -55,6 +58,12 @@ export interface TeambitionStatusMappingView {
 
 export interface TeambitionStatusMappingPublishResult extends TeambitionStatusMappingView {
   previous_revision: number;
+}
+
+export interface TeambitionStatusMappingVerifyResult {
+  project_id: string;
+  revision: number;
+  verified: true;
 }
 
 export interface TeambitionStatusMappingAuditView {
@@ -313,6 +322,46 @@ export class PanelTeambitionStatusMappingService {
     return this.deps.store.withMappingLock(update);
   }
 
+  async verify(
+    caller: TeambitionCaller,
+    input: {
+      expectedRevision: number;
+      statusMap: Record<string, string>;
+    },
+  ): Promise<TeambitionStatusMappingVerifyResult> {
+    const statusMap = normalizeStatusMap(input.statusMap);
+    const context = await this.deps.context(caller);
+    const { organizationId, projectId } = this.requirePageManagedScope(context);
+    const revision = this.deps.store.get(
+      caller.instanceId,
+      organizationId,
+      projectId,
+    )?.revision ?? 0;
+    if (revision !== input.expectedRevision) {
+      throw new PanelTeambitionError('TB_STATUS_MAPPING_CHANGED', 409, 'request_failed', {
+        current_revision: revision,
+      });
+    }
+
+    await this.verifyLive(caller, context, statusMap);
+
+    const currentRevision = this.deps.store.get(
+      caller.instanceId,
+      organizationId,
+      projectId,
+    )?.revision ?? 0;
+    if (currentRevision !== revision) {
+      throw new PanelTeambitionError('TB_STATUS_MAPPING_CHANGED', 409, 'request_failed', {
+        current_revision: currentRevision,
+      });
+    }
+    return {
+      project_id: projectId,
+      revision,
+      verified: true,
+    };
+  }
+
   async publish(
     caller: TeambitionCaller,
     input: {
@@ -368,26 +417,7 @@ export class PanelTeambitionStatusMappingService {
           replay.errorDetails,
         );
       }
-      const access = await this.deps.access(caller);
-      if (Object.keys(statusMap).length > 0) {
-        await this.verifyWorkflowStatuses(access, projectId, statusMap);
-      }
-      if (!this.deps.projectManagementVerifier) {
-        throw new PanelTeambitionError('TB_PROJECT_MANAGEMENT_UNVERIFIED', 403, 'request_failed', {
-          reason: 'project_management_evidence_unavailable',
-        });
-      }
-      const verified = await this.deps.projectManagementVerifier({
-        caller,
-        tbUserId: access.authorization.tbUserId,
-        organizationId,
-        projectId,
-      });
-      if (!verified) {
-        throw new PanelTeambitionError('TB_PROJECT_MANAGEMENT_UNVERIFIED', 403, 'request_failed', {
-          reason: 'project_management_permission_not_granted',
-        });
-      }
+      await this.verifyLive(caller, context, statusMap);
       const { record, previousRevision } = await this.deps.store.publish({
         instanceId: caller.instanceId,
         teamId: caller.teamId,
@@ -480,27 +510,121 @@ export class PanelTeambitionStatusMappingService {
     projectId: string,
     statusMap: Record<string, TeambitionIssueStage>,
   ): Promise<void> {
-    const page = await access.query.listTasks(projectId, { pageSize: 100 }) as {
-      items?: Array<{ id?: unknown }>;
-    };
-    const first = page.items?.[0];
-    const taskId = typeof first?.id === 'string' ? first.id : null;
-    if (!taskId) {
-      throw new PanelTeambitionError('TB_STATUS_WORKFLOW_UNVERIFIED', 409, 'request_failed', {
-        reason: 'no_task_available',
-      });
+    const requiredStatusIds = new Set(Object.keys(statusMap));
+    const legalStatusIds = new Set<string>();
+    const seenTaskIds = new Set<string>();
+    const seenPageTokens = new Set<string>();
+    const deadline = performance.now() + WORKFLOW_VERIFICATION_TIMEOUT_MS;
+    let pageToken: string | undefined;
+    let pages = 0;
+
+    let listedTaskCount = 0;
+    let queriedTaskCount = 0;
+    while (pages < WORKFLOW_MAX_PAGES && queriedTaskCount < WORKFLOW_MAX_TASK_QUERIES) {
+      const remainingMs = deadline - performance.now();
+      if (remainingMs <= 0) {
+        throw this.workflowUnverified('status_query_timeout');
+      }
+      const page = await this.withWorkflowTimeout(
+        access.query.listTasks(projectId, { pageSize: WORKFLOW_PAGE_SIZE, pageToken }),
+        remainingMs,
+        'task_page_timeout',
+      );
+      if (!isRecord(page) || !Array.isArray(page.items) || page.items.length > WORKFLOW_PAGE_SIZE) {
+        throw this.workflowUnverified('status_shape_unrecognized');
+      }
+      pages += 1;
+      const taskIds: string[] = [];
+      for (const item of page.items) {
+        if (!isRecord(item)) {
+          throw this.workflowUnverified('status_shape_unrecognized');
+        }
+        const taskId = item.id;
+        const itemProjectId = item.projectId;
+        if (
+          typeof taskId !== 'string' ||
+          !ID.test(taskId) ||
+          typeof itemProjectId !== 'string' ||
+          itemProjectId !== projectId ||
+          seenTaskIds.has(taskId)
+        ) {
+          throw this.workflowUnverified('status_shape_unrecognized');
+        }
+        seenTaskIds.add(taskId);
+        taskIds.push(taskId);
+        listedTaskCount += 1;
+      }
+
+      if (taskIds.length > 0) {
+        const firstTaskId = taskIds[0]!;
+        const firstRemainingMs = deadline - performance.now();
+        if (firstRemainingMs <= 0) {
+          throw this.workflowUnverified('status_query_timeout');
+        }
+        const firstRaw = await this.withWorkflowTimeout(
+          access.callReadTool('teambition.task.tfs-query', { taskId: firstTaskId }),
+          firstRemainingMs,
+          'status_query_timeout',
+        );
+        this.mergeWorkflowStatuses(firstRaw, legalStatusIds);
+        queriedTaskCount += 1;
+        if (this.coversStatuses(legalStatusIds, requiredStatusIds)) return;
+      }
+
+      for (
+        let offset = 1;
+        offset < taskIds.length && queriedTaskCount < WORKFLOW_MAX_TASK_QUERIES;
+        offset += WORKFLOW_QUERY_BATCH_SIZE
+      ) {
+        const remainingSlots = WORKFLOW_MAX_TASK_QUERIES - queriedTaskCount;
+        const batch = taskIds
+          .slice(offset, offset + WORKFLOW_QUERY_BATCH_SIZE)
+          .slice(0, remainingSlots);
+        const remainingQueryMs = deadline - performance.now();
+        if (remainingQueryMs <= 0) {
+          throw this.workflowUnverified('status_query_timeout');
+        }
+        const rawResults = await Promise.all(batch.map((taskId) =>
+          this.withWorkflowTimeout(
+            access.callReadTool('teambition.task.tfs-query', { taskId }),
+            remainingQueryMs,
+            'status_query_timeout',
+          ),
+        ));
+        for (const raw of rawResults) {
+          this.mergeWorkflowStatuses(raw, legalStatusIds);
+        }
+        queriedTaskCount += batch.length;
+        if (this.coversStatuses(legalStatusIds, requiredStatusIds)) return;
+      }
+
+      const nextPageToken = page.nextPageToken;
+      if (nextPageToken === null || nextPageToken === '') {
+        break;
+      }
+      if (
+        typeof nextPageToken !== 'string' ||
+        !nextPageToken ||
+        seenPageTokens.has(nextPageToken)
+      ) {
+        throw this.workflowUnverified(nextPageToken === undefined
+          ? 'status_shape_unrecognized'
+          : 'pagination_loop');
+      }
+      seenPageTokens.add(nextPageToken);
+      pageToken = nextPageToken;
     }
-    const raw = await access.callReadTool('teambition.task.tfs-available', {
-      taskId,
-    });
-    const payload = unwrapTeambitionToolResult(raw);
-    const available = availableStatusIds(payload);
-    if (!available) {
-      throw new PanelTeambitionError('TB_STATUS_WORKFLOW_UNVERIFIED', 409, 'request_failed', {
-        reason: 'status_shape_unrecognized',
-      });
+
+    if (pages >= WORKFLOW_MAX_PAGES && pageToken !== undefined) {
+      throw this.workflowUnverified('task_page_limit_exceeded');
     }
-    const missing = Object.keys(statusMap).filter((statusId) => !available.options.includes(statusId));
+    if (listedTaskCount === 0) {
+      throw this.workflowUnverified('no_task_available');
+    }
+    if (queriedTaskCount >= WORKFLOW_MAX_TASK_QUERIES) {
+      throw this.workflowUnverified('task_query_limit_exceeded');
+    }
+    const missing = Object.keys(statusMap).filter((statusId) => !legalStatusIds.has(statusId));
     if (missing.length > 0) {
       throw new PanelTeambitionError('TB_STATUS_WORKFLOW_UNVERIFIED', 409, 'request_failed', {
         reason: 'status_not_offered_by_workflow',
@@ -508,6 +632,180 @@ export class PanelTeambitionStatusMappingService {
       });
     }
   }
+
+  private mergeWorkflowStatuses(
+    raw: unknown,
+    legalStatusIds: Set<string>,
+  ): void {
+    const payload = unwrapTeambitionToolResult(raw);
+    if (!isRecord(payload) || payload.code !== 200 || !Array.isArray(payload.result)) {
+      throw this.workflowUnverified('status_shape_unrecognized');
+    }
+    let taskflowId: string | null = null;
+    for (const status of payload.result) {
+      if (!isRecord(status)) {
+        throw this.workflowUnverified('status_shape_unrecognized');
+      }
+      if (status.isDeleted === true) continue;
+      if (typeof status.isDeleted !== 'boolean') {
+        throw this.workflowUnverified('status_shape_unrecognized');
+      }
+      const statusId = status.id;
+      const statusTaskflowId = status.taskflowId;
+      if (
+        typeof statusId !== 'string' ||
+        !ID.test(statusId) ||
+        typeof statusTaskflowId !== 'string' ||
+        !ID.test(statusTaskflowId)
+      ) {
+        throw this.workflowUnverified('status_shape_unrecognized');
+      }
+      if (taskflowId === null) taskflowId = statusTaskflowId;
+      else if (taskflowId !== statusTaskflowId) {
+        throw this.workflowUnverified('status_shape_unrecognized');
+      }
+      legalStatusIds.add(statusId);
+    }
+  }
+
+  private coversStatuses(
+    legalStatusIds: ReadonlySet<string>,
+    requiredStatusIds: ReadonlySet<string>,
+  ): boolean {
+    if (requiredStatusIds.size === 0) return true;
+    for (const statusId of requiredStatusIds) {
+      if (!legalStatusIds.has(statusId)) return false;
+    }
+    return true;
+  }
+
+  private workflowUnverified(reason: string): PanelTeambitionError {
+    return new PanelTeambitionError('TB_STATUS_WORKFLOW_UNVERIFIED', 409, 'request_failed', {
+      reason,
+    });
+  }
+
+  private async withWorkflowTimeout<T>(
+    promise: Promise<T>,
+    timeoutMs: number,
+    reason: string,
+  ): Promise<T> {
+    void promise.catch(() => undefined);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        promise,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            reject(this.workflowUnverified(reason));
+          }, timeoutMs);
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+
+  private requirePageManagedScope(
+    context: TeambitionStatusMappingContext,
+  ): { organizationId: string; projectId: string } {
+    if (!context.canManage) {
+      throw new PanelTeambitionError('TB_MANAGEMENT_FORBIDDEN', 403);
+    }
+    if (context.managementSource !== 'page') {
+      throw new PanelTeambitionError('TB_STATUS_MAPPING_PAGE_MANAGED_REQUIRED', 409);
+    }
+    if (!context.scope?.projectId) {
+      throw new PanelTeambitionError('TB_PROJECT_NOT_AUTHORIZED', 403);
+    }
+    return {
+      organizationId: context.scope.organizationId,
+      projectId: context.scope.projectId,
+    };
+  }
+
+  private async verifyLive(
+    caller: TeambitionCaller,
+    initialContext: TeambitionStatusMappingContext,
+    statusMap: Record<string, TeambitionIssueStage>,
+  ): Promise<void> {
+    const { organizationId, projectId } = this.requirePageManagedScope(initialContext);
+    const access = await this.deps.access(caller);
+    this.assertAccessMatches(access, caller, initialContext, organizationId, projectId);
+    if (Object.keys(statusMap).length > 0) {
+      await this.verifyWorkflowStatuses(access, projectId, statusMap);
+    }
+    if (!this.deps.projectManagementVerifier) {
+      throw new PanelTeambitionError('TB_PROJECT_MANAGEMENT_UNVERIFIED', 403, 'request_failed', {
+        reason: 'project_management_evidence_unavailable',
+      });
+    }
+    const verified = await this.deps.projectManagementVerifier({
+      caller,
+      access,
+      tbUserId: access.authorization.tbUserId,
+      organizationId,
+      projectId,
+    });
+    if (!verified) {
+      throw new PanelTeambitionError('TB_PROJECT_MANAGEMENT_UNVERIFIED', 403, 'request_failed', {
+        reason: 'project_management_permission_not_granted',
+      });
+    }
+    const currentContext = await this.deps.context(caller);
+    this.assertContextUnchanged(initialContext, currentContext, organizationId, projectId);
+    this.assertAccessMatches(access, caller, initialContext, organizationId, projectId);
+    access.assertGrantUnchanged();
+    access.assertSourceUnchanged();
+  }
+
+  private assertAccessMatches(
+    access: TeambitionAuthorizedAccess,
+    caller: TeambitionCaller,
+    context: TeambitionStatusMappingContext,
+    organizationId: string,
+    projectId: string,
+  ): void {
+    if (
+      access.caller.instanceId !== caller.instanceId ||
+      access.caller.userKey !== caller.userKey ||
+      access.caller.teamId !== caller.teamId ||
+      access.memhubUserId !== context.memhubUserId ||
+      access.scope.instanceId !== caller.instanceId ||
+      access.scope.teamId !== caller.teamId ||
+      access.scope.memhubUserId !== context.memhubUserId ||
+      access.scope.organizationId !== organizationId ||
+      !access.scope.projectIds.includes(projectId)
+    ) {
+      throw new PanelTeambitionError('TB_PROJECT_NOT_AUTHORIZED', 403);
+    }
+  }
+
+  private assertContextUnchanged(
+    expected: TeambitionStatusMappingContext,
+    current: TeambitionStatusMappingContext,
+    organizationId: string,
+    projectId: string,
+  ): void {
+    if (!current.canManage) {
+      throw new PanelTeambitionError('TB_MANAGEMENT_FORBIDDEN', 403);
+    }
+    if (current.managementSource !== 'page') {
+      throw new PanelTeambitionError('TB_STATUS_MAPPING_PAGE_MANAGED_REQUIRED', 409);
+    }
+    if (
+      current.memhubUserId !== expected.memhubUserId ||
+      !current.scope ||
+      current.scope.organizationId !== organizationId ||
+      current.scope.projectId !== projectId
+    ) {
+      throw new PanelTeambitionError('TB_PROJECT_NOT_AUTHORIZED', 403);
+    }
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function normalizeStatusMap(value: Record<string, string>): Record<string, TeambitionIssueStage> {

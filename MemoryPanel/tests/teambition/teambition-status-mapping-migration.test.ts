@@ -184,6 +184,7 @@ describe('Teambition status mapping migration service', () => {
     teamId: string,
     statusIds: string[],
   ): TeambitionAuthorizedAccess {
+    const workflowId = `workflow-${PROJECT_ID}`;
     return {
       caller: callerFor(teamId),
       memhubUserId: `usr-${teamId}`,
@@ -196,18 +197,58 @@ describe('Teambition status mapping migration service', () => {
         statusMap: {},
       },
       query: {
-        listTasks: async () => ({ items: [{ id: 'task-1' }] }),
+        listTasks: async (
+          projectId: string,
+          page?: { pageSize?: number; pageToken?: string },
+        ) => {
+          expect(projectId).toBe(PROJECT_ID);
+          expect(page).toEqual({ pageSize: 50 });
+          return {
+            items: [{
+              id: 'task-1',
+              projectId: PROJECT_ID,
+              content: 'Status mapping migration task',
+              note: null,
+              startDate: null,
+              dueDate: null,
+              updated: '2026-12-24T01:00:00.000Z',
+              executorId: null,
+              isArchived: false,
+              isDone: false,
+              tfsId: statusIds[0] ?? null,
+              uniqueId: 'T-1',
+              ancestorIds: [],
+            }],
+            nextPageToken: null,
+            hasMore: false,
+            truncated: false,
+            pages: 1,
+          };
+        },
       },
       authorization: {
         tbUserId: `tb-${teamId}`,
       },
       write: true,
       callTool: async () => ({}),
-      callReadTool: async () => ({
-        structuredContent: {
-          options: statusIds.map((statusId) => ({ taskflowstatusId: statusId })),
-        },
-      }),
+      callReadTool: async (tool: string, args: Record<string, unknown>) => {
+        expect(tool).toBe('teambition.task.tfs-query');
+        expect(args).toEqual({ taskId: 'task-1' });
+        return {
+          structuredContent: {
+            code: 200,
+            result: statusIds.map((statusId) => ({
+              id: statusId,
+              taskflowId: workflowId,
+              isDeleted: false,
+              kind: 'normal',
+              name: statusId,
+            })),
+          },
+        };
+      },
+      assertGrantUnchanged: () => undefined,
+      assertSourceUnchanged: () => undefined,
     } as unknown as TeambitionAuthorizedAccess;
   }
 
