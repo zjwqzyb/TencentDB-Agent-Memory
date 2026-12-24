@@ -1,6 +1,7 @@
 /** Bounded, read-only adapter for the verified CodeGraph 1.6.2 SQLite schema. */
 import Database from 'better-sqlite3';
 import { createHash, randomUUID } from 'node:crypto';
+import { createRequire } from 'node:module';
 import { closeSync, constants, fstatSync, openSync, readSync, realpathSync, statSync } from 'node:fs';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import type { StructuredModeContext, NodeRow, EdgeRow, UnresolvedRow } from './structured-mode-context.js';
@@ -12,10 +13,61 @@ import type { CodeGraphAction, CodeGraphCapabilities, CodeGraphEdge, CodeGraphNo
 
 export const GRAPH_LIMITS = { nodes: 100, edges: 300, maxNodes: 500, maxEdges: 1500, depth: 5, rows: 2000, sourceBytes: 2 * 1024 * 1024, sourceLines: 300 } as const;
 export interface StructuredContext { assetId: string; projectRoot: string; databasePath: string; sdkVersion: string; version: number; commit: string | null; indexedAt: string | null; branch: string; indexVersion?: string }
+export interface StructuredStatement {
+  all(...parameters: unknown[]): unknown[];
+  get(...parameters: unknown[]): unknown;
+}
+export interface StructuredDatabase {
+  prepare(sql: string): StructuredStatement;
+  transaction<T>(fn: () => T): () => T;
+  close(): void;
+}
 interface Cursor { asset: string; version: string; fingerprint: string; expires: number; searchState?: SearchState; modeState?: unknown }
 const cursors = new Map<string, Cursor>();
 const MAX_CURSORS = 128;
 const CURSOR_TTL = 10 * 60 * 1000;
+
+function isBetterSqliteAbiMismatch(error: unknown): boolean {
+  return error instanceof Error
+    && (error as NodeJS.ErrnoException).code === 'ERR_DLOPEN_FAILED'
+    && error.message.includes('NODE_MODULE_VERSION');
+}
+
+function supportsNodeSqliteReadOnly(): boolean {
+  const [major, minor] = process.versions.node.split('.').map(Number);
+  if (major === 22) return minor >= 12;
+  if (major === 23) return minor >= 2;
+  return major >= 24;
+}
+
+function openReadonlyDatabase(databasePath: string): StructuredDatabase {
+  try {
+    const database = new Database(databasePath, { readonly: true, fileMustExist: true });
+    return database;
+  } catch (error) {
+    if (!isBetterSqliteAbiMismatch(error)) throw error;
+    if (!supportsNodeSqliteReadOnly()) {
+      throw error;
+    }
+    const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite');
+    const sqlite = new DatabaseSync(databasePath, { readOnly: true });
+    return {
+      prepare: (sql: string) => sqlite.prepare(sql),
+      transaction: <T>(fn: () => T): (() => T) => () => {
+        sqlite.exec('BEGIN');
+        try {
+          const result = fn();
+          sqlite.exec('COMMIT');
+          return result;
+        } catch (error) {
+          try { sqlite.exec('ROLLBACK'); } catch { /* preserve the original transaction error */ }
+          throw error;
+        }
+      },
+      close: () => sqlite.close(),
+    };
+  }
+}
 
 export function capabilities(version: string): CodeGraphCapabilities {
   const verified = version === '1.6.2';
@@ -84,11 +136,11 @@ function snapshot(ctx: StructuredContext): string {
   };
   return createHash('sha256').update(`${ctx.assetId}:${ctx.version}:${ctx.indexedAt}:${identity(ctx.databasePath)}:${identity(ctx.databasePath + '-wal', true)}`).digest('hex').slice(0, 32);
 }
-function indexedColumns(db: Database.Database, name: string, expected: string[]): boolean {
+function indexedColumns(db: StructuredDatabase, name: string, expected: string[]): boolean {
   const columns = (db.prepare(`PRAGMA index_info(${name})`).all() as { seqno: number; name: string }[]).sort((a,b) => a.seqno-b.seqno).map(row => row.name);
   return expected.every((column,i) => columns[i] === column);
 }
-function validateSchema(db: Database.Database): boolean {
+function validateSchema(db: StructuredDatabase): boolean {
   const columns: Record<string, string[]> = {
     nodes: ['id', 'kind', 'name', 'qualified_name', 'file_path', 'language', 'start_line', 'end_line'],
     edges: ['id', 'source', 'target', 'kind', 'line', 'col'], files: ['path', 'content_hash'],
@@ -128,7 +180,7 @@ export function queryStructured(ctx: StructuredContext, action: CodeGraphAction,
       return { ...result, state: 'version_expired', warnings: ['cursor_expired_or_query_changed'] };
     }
   }
-  const db = new Database(ctx.databasePath, { readonly: true, fileMustExist: true });
+  const db = openReadonlyDatabase(ctx.databasePath);
   try {
     if (!validateSchema(db)) return { ...result, state: 'unsupported', capabilities: { ...result.capabilities, modes: Object.fromEntries(Object.keys(result.capabilities.modes).map(key => [key, { supported: false, reason: 'unsupported_index_schema' }])) as CodeGraphCapabilities['modes'] }, warnings: ['unsupported_index_schema'] };
     return db.transaction((): CodeGraphResponse => {

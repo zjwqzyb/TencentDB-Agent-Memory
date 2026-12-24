@@ -1,13 +1,13 @@
 import { createHash } from 'node:crypto';
 import { closeSync, constants, fstatSync, openSync, readSync, realpathSync, statSync } from 'node:fs';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
-import type Database from 'better-sqlite3';
 import type { EdgeRow, NodeRow } from './structured-mode-context.js';
 import { maskJavaNonCode, parseJavaImports } from './java-import-declarations.js';
+import type { StructuredDatabase } from './structured.js';
 
 interface Header { packageName: string; imports: ReturnType<typeof parseJavaImports>; unicodeEscapes: boolean; sourceLines: string[]; code: string; lineStarts: number[] }
 interface Options {
-  db: Database.Database;
+  db: StructuredDatabase;
   projectRoot: string;
   sourceBytes: number;
   takeRow(): boolean;
