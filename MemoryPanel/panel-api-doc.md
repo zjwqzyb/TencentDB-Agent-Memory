@@ -82,7 +82,7 @@
 |---|---|---|
 | GET | `/health` | 健康检查（无鉴权，裸 JSON） |
 | GET | `/api/v1/meta/instances` | 实例列表（无鉴权，裸 JSON） |
-| POST | `/api/v1/meta/*` | 元数据透明代理（53 个 action，见 §3.2） |
+| POST | `/api/v1/meta/*` | 元数据透明代理（54 个 action，见 §3.2） |
 | POST | `/api/v1/skill/*` | Skill 数据面透明代理（15 个 action，见 §3.3） |
 | POST | `/api/v1/chat-memory/team-assets` | 团队记忆资产列表 |
 | POST | `/api/v1/chat-memory/agent-fixed` | 指定 Agent 的固定资产记忆 |
@@ -165,14 +165,14 @@
 - 路径最后一段即 action 名（如 `POST /meta/agent/list` → 内核 `agent/list`）。
 - 白名单之外 action 返回 `404 UNKNOWN_META_ACTION`；`agent-fixed-asset/*` 返回 `501 NOT_IN_SCOPE`（该类操作由 Panel 业务路由内部直调，见 §3.4/§3.10）。
 
-**开放 action 清单（53 条）**：
+**开放 action 清单（54 条）**：
 
 | 实体 | action |
 |---|---|
 | user | create、create-with-key、get、delete、list |
 | user-key | create、list、get、revoke、update |
 | team | create、get、update、delete、list |
-| team-member | add、remove、list、get |
+| team-member | create-user、add、remove、list、get |
 | agent | create、get、update、delete、list、archive、set-default-template、get-default-template |
 | task | create、get、update、delete、list、archive |
 | task-agent | link、unlink、list |
@@ -189,10 +189,11 @@
 
 | action | 行为 |
 |---|---|
-| `user/create`、`user/create-with-key`、`team/create`、`agent/create`、`task/create` | 先按 name/username/title 查重，重名返回 `409` 中文提示 |
+| `user/create`、`user/create-with-key`、`team-member/create-user`、`team/create`、`agent/create`、`task/create` | 先按 name/username/title 查重，重名返回 `409` 中文提示 |
 | `agent/set-default-template` | **不转发内核**，Panel 本地写模板文件；需 `system_admin` 权限，否则 `403 permission_denied`；缺 `team_id`/`template` 返回 `400 INVALID_PARAM` |
 | `agent/get-default-template` | **不转发内核**，Panel 本地读模板文件 |
 | `team-member/add` | 成功后异步为默认 Agent 复制模板资产（best-effort） |
+| `team-member/create-user` | 受限创建并入队：团队 owner、active team admin 或 system_admin 可在 active team 创建 normal member；archived team 或已存在的 `api_key/username` 外部身份返回 `409`。服务端固定 `auth_provider=api_key`、`external_id=username`，且不接受调用方指定角色。初始 `default_user_key` 只在成功响应中返回一次；成功后异步为默认 Agent 复制模板资产（best-effort） |
 | `user/list` | 隐藏内部 `knowledge-service` 计费用户 |
 
 **示例**（`agent/create`）：

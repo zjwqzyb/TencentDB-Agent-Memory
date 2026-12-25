@@ -1290,7 +1290,7 @@ export const zhCN = {
   'member.subtitle':
     '「{{name}}」的人类成员；admin 可管理 team 资产，member 可使用资产并创建 task · 点击卡片查看详情',
   'member.add': '添加成员',
-  'member.add.tooltip': '按 user_id 邀请成员加入',
+  'member.add.tooltip': '添加已有用户，或新建普通用户并加入当前团队',
   'member.remove.confirm': '移除成员 {{userId}}？',
   'member.remove.desc': '此操作仅将该用户移出当前团队，不会删除用户账号。',
   'member.remove.ok': '移除',
@@ -1300,11 +1300,12 @@ export const zhCN = {
 
   // ===== AddMemberDialog =====
   'addMember.caption': '添加成员到「{{name}}」',
-  'addMember.adminOnlyHint': '仅 team admin 可授予 admin 角色',
+  'addMember.adminOnlyHint': '仅当前团队 owner/admin 或全局 system_admin 可创建新用户；普通成员不能创建账号。',
   'addMember.mode': '方式',
   'addMember.mode.existing': '添加已有用户',
   'addMember.mode.new': '新建用户并加入团队',
-  'addMember.mode.hint': '添加已有用户（按 user_id 邀请加入团队）。新建用户账号须全局 admin 权限。',
+  'addMember.mode.hint':
+    '添加已有用户（按 user_id 加入当前团队）。新建普通用户账号仅限当前团队 owner/admin 或全局 system_admin。',
   'addMember.userId': 'user_id *',
   'addMember.userId.placeholder': '例如 usr-xxxxxxxxxxxx',
   'addMember.userId.hint': '可让对方在「我的资料」里复制发给你',
@@ -1313,8 +1314,9 @@ export const zhCN = {
   'addMember.username.invalid': '仅支持英文字母、数字、下划线，不能包含空格或其他符号',
   'addMember.username.hint': '英文字母、数字、下划线，创建后不可修改',
   'addMember.role': '角色',
-  'addMember.role.default': 'member（默认）',
-  'addMember.role.hint': '新成员默认角色为 member。',
+  'addMember.role.default': 'member（固定）',
+  'addMember.role.hint': '添加已有用户时，其在当前团队的角色固定为 member。',
+  'addMember.role.newHint': '新账号只会以 member 身份加入当前团队，不会获得 team admin 或 system_admin 权限。',
   'addMember.existing.submit': '添加',
   'addMember.new.submit': '新建并添加',
   'addMember.cancel': '取消',
@@ -1628,14 +1630,14 @@ export const zhCN = {
   'onboarding.guide.team.title': '新建 / 切换团队',
   'onboarding.guide.team.desc':
     '点击左上角切换当前团队。团队是资产、Agent 和 Task 的主要边界；作为管理员，你可以在这里新建团队。',
-  // Admin：新建成员，发放 user key（member 无此权限）
+  // Admin：新建普通成员，发放 user key（member 无此权限）
   'onboarding.guide.memberAdmin.title': '新建成员，发放 user_key',
   'onboarding.guide.memberAdmin.desc':
-    '作为管理员，你可以在「成员管理」中新建用户账号并发放专属 user_key（仅展示一次），也可以把已有用户拉入团队。普通成员无法创建用户，只能邀请已有用户。',
-  // Member：邀请成员（不能创建用户）
+    '团队 owner/admin 或全局 system_admin 可在「成员管理」中创建普通用户并加入当前团队，初始 user_key 仅向创建者展示一次；也可按 user_id 添加已有用户。新账号固定为 member，不会获得 system_admin 权限。',
+  // Member：不能创建用户或添加成员
   'onboarding.guide.member.title': '邀请团队成员',
   'onboarding.guide.member.desc':
-    '在「成员管理」中可按 user_id 邀请已有用户加入当前团队（你无法创建新用户账号，创建用户需管理员操作）。请让对方在「我的资料」里复制 user_id 发给你。',
+    '普通成员不能创建用户或添加成员。需要新账号时，请联系当前团队 owner/admin；对方创建后会获得仅展示一次的初始 user_key。已有用户的入团队操作也由团队管理员完成。',
   // Agent 管理（Admin 与 Member 一致，均可编辑）
   'onboarding.guide.agent.title': '创建并编辑 Agent',
   'onboarding.guide.agent.desc':

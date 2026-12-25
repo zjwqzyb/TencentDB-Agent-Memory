@@ -96,6 +96,17 @@ export const userCreateWithKeySchema = z.object({
   display_name: z.string().min(1).optional(),
   email: z.string().email().optional(),
 });
+
+// Restricted team-management endpoint. The server derives user_id, external_id,
+// auth_provider, user_type and the fixed member role; unknown fields are rejected.
+export const teamMemberCreateUserSchema = z
+  .object({
+    team_id: nonEmpty,
+    username: nonEmpty,
+    user_key: nonEmpty.optional(),
+  })
+  .strict();
+
 export const initAdminSchema = z.object({
   username: nonEmpty,
   user_key: z.string().min(1).optional(),
@@ -613,6 +624,7 @@ export const V3_SCHEMAS = {
   "/v3/meta/team/delete": teamDeleteSchema,
   "/v3/meta/team/list": teamListSchema,
   "/v3/meta/team-member/add": teamMemberAddSchema,
+  "/v3/meta/team-member/create-user": teamMemberCreateUserSchema,
   "/v3/meta/team-member/remove": teamMemberRemoveSchema,
   "/v3/meta/team-member/list": teamMemberListSchema,
   "/v3/meta/team-member/get": teamMemberGetSchema,

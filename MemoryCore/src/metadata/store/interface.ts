@@ -28,6 +28,8 @@ import type {
   AgentFixedAssetCountRow,
   AclEntity,
   CreateUserInput,
+  CreateUserWithTeamMembershipInput,
+  CreateUserWithTeamMembershipResult,
   CreateUserKeyInput,
   CreateTeamInput,
   AddTeamMemberInput,
@@ -75,6 +77,16 @@ export class DuplicateUserKeyError extends Error {
   }
 }
 
+/** A composite write cannot safely run without backend transactions. */
+export class TransactionsRequiredError extends Error {
+  readonly code = "transactions_required";
+
+  constructor(message = "backend transactions are required for this composite write") {
+    super(message);
+    this.name = "TransactionsRequiredError";
+  }
+}
+
 export interface IMetadataStore {
   /** 初始化存储（建表/建索引/建连接）。幂等。 */
   init(): MaybePromise<void>;
@@ -86,6 +98,9 @@ export interface IMetadataStore {
 
   // ── User ──
   createUser(input: CreateUserInput): MaybePromise<UserEntity>;
+  createUserWithTeamMembership(
+    input: CreateUserWithTeamMembershipInput,
+  ): MaybePromise<CreateUserWithTeamMembershipResult>;
   getUserById(userId: string): MaybePromise<UserEntity | null>;
   getUserByKey(userKey: string): MaybePromise<UserEntity | null>;
   getUserByEmail(email: string): MaybePromise<UserEntity | null>;

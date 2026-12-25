@@ -178,6 +178,13 @@ const DUP_CHECK_MAP: Record<string, DupCheckConfig> = {
     matchValue: (b) => (typeof b.username === 'string' ? b.username : undefined),
     entityLabel: '用户',
   },
+  'team-member/create-user': {
+    listAction: 'user/list',
+    listBody: (b) => ({ team_id: b.team_id }),
+    filterParam: 'username',
+    matchValue: (b) => (typeof b.username === 'string' ? b.username : undefined),
+    entityLabel: '用户',
+  },
   'team/create': {
     listAction: 'team/list',
     listBody: (b) => ({ user_id: b.owner_user_id }),
@@ -351,9 +358,16 @@ export function registerMetaProxyRoutes(api: Hono, deps: PanelDeps): void {
 
     const envelope = await deps.metaKernel.invoke(action, body, ctx);
 
-    // team-member/add 成功后，为默认 Agent 复制模板资产（best-effort，异步不阻塞响应）
-    if (action === 'team-member/add' && envelope.code === 0) {
-      void cloneDefaultAgentForNewMember(body, ctx, deps);
+    // team-member/add and the restricted create-user flow share post-join setup.
+    if (
+      (action === 'team-member/add' || action === 'team-member/create-user')
+      && envelope.code === 0
+    ) {
+      const data = envelope.data as { user_id?: string } | null | undefined;
+      const postJoinBody = action === 'team-member/create-user' && data?.user_id
+        ? { ...body, user_id: data.user_id }
+        : body;
+      void cloneDefaultAgentForNewMember(postJoinBody, ctx, deps);
     }
 
     if (action === 'instance-upstream/extraction/enable' && envelope.code === 0) {

@@ -41,6 +41,16 @@ export const teamsApi = {
   delete: (teamId: string) => metaPost<{ ok: boolean }>('team/delete', { team_ids: [teamId] }),
 };
 
+export interface CreateTeamMemberUserResult {
+  user_id: string;
+  user_type: 'normal';
+  username: string;
+  created_at: string;
+  /** 默认 API 密钥明文，仅此次响应返回。 */
+  default_user_key: string;
+  team_member: TeamMember;
+}
+
 export const membersApi = {
   /** 列出 team 成员 */
   list: (teamId: string) => metaListAll<TeamMember>('team-member/list', { team_id: teamId }),
@@ -56,6 +66,17 @@ export const membersApi = {
    */
   add: (teamId: string, data: { user_id: string; role: 'admin' | 'member' | 'reviewer' }) =>
     metaPost<TeamMember>('team-member/add', { team_id: teamId, user_id: data.user_id, role: data.role }),
+
+  /**
+   * 创建普通用户并加入当前 team。团队角色由服务端固定为 member，
+   * 调用方不能通过此接口指定 team admin 或 system_admin。
+   */
+  createUser: (teamId: string, data: { username: string; user_key?: string }) =>
+    metaPost<CreateTeamMemberUserResult>('team-member/create-user', {
+      team_id: teamId,
+      username: data.username,
+      ...(data.user_key !== undefined ? { user_key: data.user_key } : {}),
+    }),
 
   /** 移除成员 */
   remove: async (teamId: string, userId: string) => {

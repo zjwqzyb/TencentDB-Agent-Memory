@@ -42,6 +42,8 @@ import type {
   FixedAssetBindingEntity,
   AclEntity,
   CreateUserInput,
+  CreateUserWithTeamMembershipInput,
+  CreateUserWithTeamMembershipResult,
   CreateUserKeyInput,
   CreateTeamInput,
   AddTeamMemberInput,
@@ -630,6 +632,63 @@ export class SqliteMetadataStore implements IMetadataStore {
       } catch (err) {
         // 调用方显式指定 default_key_value 时命中 UNIQUE：翻译为业务错(HTTP 409)。
         // 不 retry：随机 key_value 生成场景下 192bit 熵不可能碰撞，能到这里的只有显式指定。
+        if (isUserKeyValueCollision(err)) {
+          throw new DuplicateUserKeyError(defaultKeyValue);
+        }
+        if (isPkCollision(err) && !input.user_id) continue;
+        throw err;
+      }
+    }
+    throw new Error("PK collision after max retries");
+  }
+
+  createUserWithTeamMembership(
+    input: CreateUserWithTeamMembershipInput,
+  ): CreateUserWithTeamMembershipResult {
+    const now = nowIso();
+    const defaultKeyValue = input.default_key_value ?? generateUserKey();
+    for (let attempt = 0; attempt < PK_RETRY_LIMIT; attempt++) {
+      const userId = input.user_id ?? generateId(ID_PREFIX.user);
+      try {
+        return this.tx(() => {
+          this.run(
+            `INSERT INTO meta_users
+              (user_id, password, auth_provider, external_id, username,
+               display_name, email, raw_profile_json, status, user_type, created_at, updated_at, metadata_json)
+             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+            userId,
+            input.password ?? null,
+            input.auth_provider as string,
+            input.external_id as string,
+            input.username as string,
+            input.display_name ?? null,
+            input.email ?? null,
+            input.raw_profile_json ?? "{}",
+            input.status ?? "active",
+            input.user_type ?? "normal",
+            now,
+            now,
+            input.metadata_json ?? "{}",
+          );
+          const defaultUserKey = this.insertUserKeyRow({
+            user_id: userId,
+            key_value: defaultKeyValue,
+            is_default: true,
+            created_at: now,
+          });
+          const member = this.addTeamMember({
+            team_id: input.team_id,
+            user_id: userId,
+            role: "member",
+            status: "active",
+          });
+          return {
+            user: this.getUserById(userId)!,
+            default_user_key: defaultUserKey,
+            member,
+          };
+        });
+      } catch (err) {
         if (isUserKeyValueCollision(err)) {
           throw new DuplicateUserKeyError(defaultKeyValue);
         }
