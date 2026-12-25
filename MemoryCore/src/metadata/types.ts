@@ -354,6 +354,8 @@ export interface CreateUserInput {
 
 /** Restricted team-admin flow: create a normal user and join one team atomically. */
 export interface CreateUserWithTeamMembershipInput extends CreateUserInput {
+  auth_provider: string;
+  external_id: string;
   team_id: string;
 }
 
