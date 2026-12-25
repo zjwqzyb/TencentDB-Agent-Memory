@@ -76,6 +76,9 @@ function panelDescription(action: string): string {
   if (action === 'team-member/add') {
     return '透明代理；团队 admin。禁对自己 add、禁 demote owner。响应 TeamMemberEntity **不含** username（v3.2.2+）；添加后请 team-member/list 获取展示名。v3.2.3+：active 同 role 重复 add → 409 member_already_exists。';
   }
+  if (action === 'team-member/create-user') {
+    return '受限创建并入队；团队 owner、active team admin 或 system_admin 可在 active 团队创建 normal 用户并加入目标团队；archived 团队返回 409。body 仅 team_id、username、可选 user_key；role/user_id/auth_provider/external_id/system_admin 不可传入，服务端固定 api_key/username 外部身份。已存在的 api_key/username 外部身份返回 409。成功响应仅在本次返回 default_user_key，日志脱敏。';
+  }
   if (action === 'team-member/remove') {
     return '透明代理；团队 admin。禁移除 team owner（403 cannot remove team owner）。物理删除成员行。须 Header 双凭证。';
   }

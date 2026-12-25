@@ -519,6 +519,36 @@ paths:
           $ref: "#/components/responses/KernelUnavailable"
         '504':
           $ref: "#/components/responses/KernelTimeout"
+  /api/v1/meta/team-member/create-user:
+    post:
+      tags: ["Meta · Team Member"]
+      operationId: meta_team-member_create-user
+      summary: team-member/create-user
+      description: "受限创建并入队；团队 owner、active team admin 或 system_admin 可在 active 团队创建 normal 用户并加入目标团队；archived 团队返回 409。body 仅 team_id、username、可选 user_key；role/user_id/auth_provider/external_id/system_admin 不可传入，服务端固定 api_key/username 外部身份。已存在的 api_key/username 外部身份返回 409。成功响应仅在本次返回 default_user_key，日志脱敏。"
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/TdaiServiceId'
+        - $ref: '#/components/parameters/TdaiUserKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '200':
+          description: 内核风格信封（业务成败优先看 body.code）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiResponse'
+        '400':
+          $ref: "#/components/responses/ControlBadRequest"
+        '502':
+          $ref: "#/components/responses/KernelUnavailable"
+        '504':
+          $ref: "#/components/responses/KernelTimeout"
   /api/v1/meta/team-member/add:
     post:
       tags: ["Meta · Team Member"]

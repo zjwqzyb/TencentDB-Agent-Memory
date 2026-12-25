@@ -16,7 +16,11 @@ import { IssueService } from "../issue/issue-service.js";
 import { MemoryInjectionService } from "./memory-injection-service.js";
 import { assetMetadata, MEMORY_INJECTION_KEY } from "../../core/profile/injection-policy.js";
 import { taskMetadata, listTeamTasks } from "../issue/issue-model.js";
-import { DuplicateUserKeyError, type IMetadataStore } from "../store/interface.js";
+import {
+  DuplicateUserKeyError,
+  TransactionsRequiredError,
+  type IMetadataStore,
+} from "../store/interface.js";
 // UserSessionDefaultService (v3.3): 值 import, 用于 MetadataService.userSessionDefault
 // 懒初始化。循环 import 风险: 该 service 回头 import MetadataError (值) + MetadataService
 // (类型), MetadataError 是本模块的 class, 顶层 class 声明在 import 之前已完成 hoisting,
@@ -72,9 +76,11 @@ import type {
   SummarizeAgentFixedAssetsParams,
   AclEntity,
   CreateUserInput,
+  CreateUserWithTeamMembershipInput,
   InitAdminInput,
   InitAdminResult,
   CreateUserApiResult,
+  CreateTeamMemberUserApiResult,
   CreateTeamInput,
   AddTeamMemberInput,
   CreateAgentInput,
@@ -150,6 +156,10 @@ const DEFAULT_AGENT_METADATA_JSON = JSON.stringify({
     rules_prompt: DEFAULT_AGENT_RULES_PROMPT,
   },
 });
+
+// Legacy Panel account creation used this fixed API-key identity pair. Keep it
+// server-derived so callers cannot choose an arbitrary external identity.
+const TEAM_MEMBER_USER_AUTH_PROVIDER = "api_key";
 
 /** 业务校验错误，带可映射到 HTTP 状态的 code。 */
 export class MetadataError extends Error {
@@ -760,6 +770,67 @@ export class MetadataService {
     }
   }
 
+  /**
+   * Restricted team-management flow. Unlike user/create, this does not grant
+   * global user-management capability: the caller must own or actively administer
+   * the target team, and the created account is always a normal active member.
+   */
+  async createTeamMemberUserForCaller(
+    input: { team_id: string; username: string; user_key?: string },
+    ctx: V3AuthContext,
+  ): Promise<CreateTeamMemberUserApiResult> {
+    await this.assertCallerCanCreateTeamUser(ctx, input.team_id);
+
+    const existingExternalIdentity = await this.store.getUserByExternalId(
+      TEAM_MEMBER_USER_AUTH_PROVIDER,
+      input.username,
+    );
+    if (existingExternalIdentity) {
+      throw new MetadataError(
+        "external_id_already_exists",
+        `api_key external identity already exists: ${input.username}`,
+      );
+    }
+
+    if (input.user_key) {
+      const existing = await this.store.getUserByKey(input.user_key);
+      if (existing) {
+        throw new MetadataError("duplicate_user_key", "user_key already exists");
+      }
+    }
+
+    await this.assertUserQuota();
+    const storeInput: CreateUserWithTeamMembershipInput = {
+      username: input.username,
+      auth_provider: TEAM_MEMBER_USER_AUTH_PROVIDER,
+      external_id: input.username,
+      default_key_value: input.user_key,
+      password: null,
+      user_type: "normal",
+      team_id: input.team_id,
+    };
+
+    try {
+      const created = await this.store.createUserWithTeamMembership(storeInput);
+      return {
+        user_id: created.user.user_id,
+        user_type: created.user.user_type,
+        username: created.user.username,
+        created_at: created.user.created_at,
+        default_user_key: created.default_user_key.key_value,
+        team_member: created.member,
+      };
+    } catch (err) {
+      if (err instanceof DuplicateUserKeyError) {
+        throw new MetadataError("duplicate_user_key", "user_key already exists");
+      }
+      if (err instanceof TransactionsRequiredError) {
+        throw new MetadataError("transactions_required", err.message);
+      }
+      throw err;
+    }
+  }
+
   /** 未传 auth_provider / external_id 时补默认值（local / user_id）。 */
   private resolveCreateUserInput(
     input: CreateUserInput,
@@ -979,6 +1050,28 @@ export class MetadataService {
   assertCanManageUsers(ctx: V3AuthContext): void {
     if (!canManageUsers(ctx)) {
       throw new MetadataError("permission_denied", "user management requires system admin");
+    }
+  }
+
+  private async assertCallerCanCreateTeamUser(ctx: V3AuthContext, teamId: string): Promise<void> {
+    const callerId = this.requireCallerId(ctx);
+    const team = await this.getTeamById(teamId);
+    if (!team) throw new MetadataError("team_not_found", `team not found: ${teamId}`);
+    if (team.status === "archived") {
+      throw new MetadataError("team_archived", `team is archived: ${teamId}`);
+    }
+
+    const caller = await this.getUserById(callerId);
+    if (!caller || caller.status !== "active") {
+      throw new MetadataError("permission_denied", "caller is not an active user");
+    }
+
+    if (ctx.isSystemAdmin) return;
+    if (team.owner_user_id === callerId) return;
+
+    const membership = await this.store.getTeamMember(teamId, callerId);
+    if (!membership || membership.status !== "active" || membership.role !== "admin") {
+      throw new MetadataError("permission_denied", "caller is not team owner or active team admin");
     }
   }
 

@@ -1,5 +1,5 @@
 /**
- * v3 元数据路由（/v3/meta/*，55 接口）。
+ * v3 元数据路由（/v3/meta/*，56 接口）。
  *
  * 对应设计文档 §7 + 实施计划 M3.3。镜像 v2-router 的 dispatch 模式：
  *   - 仅 POST，前缀 /v3/meta
@@ -110,7 +110,7 @@ function orNotFound<T>(entity: T | null, code: string, id: string): T {
 
 const OK = { ok: true } as const;
 
-// ── Route table（55 接口）──
+// ── Route table（56 接口）──
 const routeTable: Record<string, Handler> = {
   [`${V3_PREFIX}/prototype/project/create`]: bind(P.projectCreate, (d,c,s) => createProject(s,c,d)),
   [`${V3_PREFIX}/prototype/project/list`]: bind(P.team, (d,c,s) => listProjects(s,c,d.team_id)),
@@ -201,6 +201,9 @@ const routeTable: Record<string, Handler> = {
   }),
 
   // TeamMember
+  [`${V3_PREFIX}/team-member/create-user`]: bind(S.teamMemberCreateUserSchema, (d, c, s) =>
+    s.createTeamMemberUserForCaller(d, c),
+  ),
   [`${V3_PREFIX}/team-member/add`]: bind(S.teamMemberAddSchema, async (d, c, s) => {
     await requireEntity(s, EntityType.User, d.user_id);
     return s.addTeamMemberForCaller(d, c);
@@ -518,6 +521,8 @@ function mapErrorCode(code: string): number {
     case "prototype_conflict":
     case "issue_conflict":
     case "duplicate_entry":
+    case "external_id_already_exists":
+    case "team_archived":
     case "duplicate_user_key":
     case "key_limit_exceeded":
     case "user_limit_exceeded":
@@ -539,6 +544,8 @@ function mapErrorCode(code: string): number {
       return 400;
     case "user_inactive":
       return 403;
+    case "transactions_required":
+      return 503;
     case "user_key_not_found":
       return 404;
     // ── v2 InstanceUpstream 错误码(§6.E)──

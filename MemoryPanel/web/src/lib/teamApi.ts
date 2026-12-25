@@ -35,7 +35,7 @@ export {
 } from './api/auth';
 
 // ── Teams + Members ──
-export { teamsApi, membersApi } from './api/teams';
+export { teamsApi, membersApi, type CreateTeamMemberUserResult } from './api/teams';
 
 // ── Agents ──
 export {

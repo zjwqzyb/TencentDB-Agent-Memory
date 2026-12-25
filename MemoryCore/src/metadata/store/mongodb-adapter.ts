@@ -40,6 +40,8 @@ import type {
   FixedAssetBindingEntity,
   AclEntity,
   CreateUserInput,
+  CreateUserWithTeamMembershipInput,
+  CreateUserWithTeamMembershipResult,
   CreateUserKeyInput,
   CreateTeamInput,
   AddTeamMemberInput,
@@ -82,7 +84,7 @@ import {
 import { DEFAULT_PAGINATION } from "../pagination.js";
 import { buildChatMemoryAssetId } from "../utils/chat-memory-asset.js";
 import { assertIssueGraphUnchanged, IssueWriteConflictError, type IssueGraphSnapshot } from "./issue-write-guard.js";
-import { DuplicateUserKeyError, type IMetadataStore } from "./interface.js";
+import { DuplicateUserKeyError, TransactionsRequiredError, type IMetadataStore } from "./interface.js";
 import { MongoPrototypeStore } from "../prototype/store.mongodb.js";
 
 function nowIso(): string {
@@ -474,6 +476,7 @@ export class MongoMetadataStore implements IMetadataStore {
     expires_at?: string | null;
     created_at?: string;
     metadata_json?: string;
+    session?: ClientSession;
   }): Promise<UserKeyEntity> {
     const now = input.created_at ?? nowIso();
     for (let attempt = 0; attempt < PK_RETRY_LIMIT; attempt++) {
@@ -491,7 +494,8 @@ export class MongoMetadataStore implements IMetadataStore {
         metadata_json: input.metadata_json ?? "{}",
       };
       try {
-        await this.col("meta_user_keys").insertOne({ ...doc });
+        const options = input.session ? { session: input.session } : undefined;
+        await this.col("meta_user_keys").insertOne({ ...doc }, options);
         return doc;
       } catch (err) {
         if (isPkCollision(err)) continue;
@@ -560,6 +564,68 @@ export class MongoMetadataStore implements IMetadataStore {
           throw new DuplicateUserKeyError(defaultKeyValue);
         }
         if (isPkCollision(err) && !input.user_id) continue;
+        throw err;
+      }
+    }
+    throw new Error("PK collision after max retries");
+  }
+
+  async createUserWithTeamMembership(
+    input: CreateUserWithTeamMembershipInput,
+  ): Promise<CreateUserWithTeamMembershipResult> {
+    if (!this.useTransactions) {
+      throw new TransactionsRequiredError(
+        "MongoDB multi-document transactions are required to create a user and team member atomically",
+      );
+    }
+
+    const now = nowIso();
+    const defaultKeyValue = input.default_key_value ?? generateUserKey();
+    for (let attempt = 0; attempt < PK_RETRY_LIMIT; attempt++) {
+      const userId = input.user_id ?? generateId(ID_PREFIX.user);
+      const relationId = generateRelationId();
+      const user: UserEntity = {
+        user_id: userId,
+        password: input.password ?? null,
+        auth_provider: input.auth_provider,
+        external_id: input.external_id,
+        username: input.username,
+        display_name: input.display_name ?? null,
+        email: input.email ?? null,
+        raw_profile_json: input.raw_profile_json ?? "{}",
+        status: input.status ?? "active",
+        user_type: input.user_type ?? "normal",
+        created_at: now,
+        updated_at: now,
+        metadata_json: input.metadata_json ?? "{}",
+      };
+      const member: TeamMemberEntity = {
+        id: relationId,
+        team_id: input.team_id,
+        user_id: userId,
+        role: "member",
+        joined_at: now,
+        status: "active",
+      };
+
+      try {
+        return await this.withTx(async (session) => {
+          await this.col("meta_users").insertOne({ ...user }, { session });
+          const defaultUserKey = await this.insertUserKeyDoc({
+            user_id: userId,
+            key_value: defaultKeyValue,
+            is_default: true,
+            created_at: now,
+            session,
+          });
+          await this.col("meta_team_members").insertOne({ ...member }, { session });
+          return { user, default_user_key: defaultUserKey, member };
+        });
+      } catch (err) {
+        if (isUserKeyValueCollision(err)) {
+          throw new DuplicateUserKeyError(defaultKeyValue);
+        }
+        if (isStorePkCollision(err) && !input.user_id) continue;
         throw err;
       }
     }

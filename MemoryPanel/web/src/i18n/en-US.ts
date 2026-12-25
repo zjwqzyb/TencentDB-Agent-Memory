@@ -1310,7 +1310,7 @@ export const enUS = {
   'member.subtitle':
     'Human members of "{{name}}". Admins manage team assets, members use assets and create tasks · Click cards for details',
   'member.add': 'Add Member',
-  'member.add.tooltip': 'Invite a member by user_id',
+  'member.add.tooltip': 'Add an existing user or create a regular user and add them to this team',
   'member.remove.confirm': 'Remove member {{userId}}?',
   'member.remove.desc':
     'This only removes the user from the current team. The user account will not be deleted.',
@@ -1321,12 +1321,13 @@ export const enUS = {
 
   // ===== AddMemberDialog =====
   'addMember.caption': 'Add Member to "{{name}}"',
-  'addMember.adminOnlyHint': 'Only team admins can grant admin roles',
+  'addMember.adminOnlyHint':
+    'Only this team\'s owner/admins or a global system_admin can create users. Regular members cannot create accounts.',
   'addMember.mode': 'Mode',
   'addMember.mode.existing': 'Add Existing User',
   'addMember.mode.new': 'Create New User & Add to Team',
   'addMember.mode.hint':
-    'Add existing user (invite by user_id). Creating new user accounts requires global admin permission.',
+    'Add an existing user by user_id. Only this team\'s owner/admins or a global system_admin can create a regular user and add them to this team.',
   'addMember.userId': 'user_id *',
   'addMember.userId.placeholder': 'e.g. usr-xxxxxxxxxxxx',
   'addMember.userId.hint': 'Ask the person to copy it from "My Profile"',
@@ -1336,8 +1337,10 @@ export const enUS = {
     'Only letters, numbers, and underscores are supported. No spaces or other symbols.',
   'addMember.username.hint': 'Letters, numbers, underscores. Cannot be changed after creation.',
   'addMember.role': 'Role',
-  'addMember.role.default': 'member (default)',
-  'addMember.role.hint': 'New members default to the member role.',
+  'addMember.role.default': 'member (fixed)',
+  'addMember.role.hint': 'Existing users are added to this team with the fixed member role.',
+  'addMember.role.newHint':
+    'The new account joins this team as a member only. It receives neither team admin nor system_admin privileges.',
   'addMember.existing.submit': 'Add',
   'addMember.new.submit': 'Create & Add',
   'addMember.cancel': 'Cancel',
@@ -1659,14 +1662,14 @@ export const enUS = {
   'onboarding.guide.team.title': 'Create / switch team',
   'onboarding.guide.team.desc':
     'Click the top-left corner to switch the active team. A team is the primary boundary of assets, Agents and Tasks; as an administrator you can create new teams here.',
-  // Admin: create members and issue user_key (not available to member)
+  // Admin: create regular members and issue user_key (not available to member)
   'onboarding.guide.memberAdmin.title': 'Create members and issue user_key',
   'onboarding.guide.memberAdmin.desc':
-    'As an administrator you can create new user accounts in "Members" and issue a one-time user_key (shown only once), or invite existing users into the team. Regular members cannot create users — they can only invite existing ones.',
-  // Member: invite teammates (cannot create users)
+    'A team owner/admin or global system_admin can create a regular user in "Members" and add them to the current team. The initial user_key is shown only to the creator, once. They can also add existing users by user_id. New accounts always have the member role and never receive system_admin privileges.',
+  // Member: cannot create users or add members
   'onboarding.guide.member.title': 'Invite team members',
   'onboarding.guide.member.desc':
-    'In "Members" you can invite existing users into the current team by user_id (you cannot create new user accounts — that requires an administrator). Ask them to copy their user_id from "My Profile".',
+    'Regular members cannot create users or add members. Ask the current team owner/admin when a new account is needed. They will receive the initial user_key, which is shown only once. Team administrators also add existing users.',
   // Agent management (same for Admin and Member, both can edit)
   'onboarding.guide.agent.title': 'Create and edit Agents',
   'onboarding.guide.agent.desc':

@@ -8,7 +8,7 @@ import { Alert, Button, Copy, Form, Input, Modal, Segment, Select, Switch, Tag }
 import { useTranslation } from 'react-i18next';
 import { AddIcon, CloseIcon } from 'tea-icons-react';
 import { isTeamAdmin, invalidateBackendCache, type Team } from '@/services';
-import { membersApi, usersApi } from '@/lib/teamApi';
+import { membersApi } from '@/lib/teamApi';
 import { tea } from '@/lib/tea-bridge';
 import { canRemoveMember } from './types';
 
@@ -155,7 +155,7 @@ function MemberCard({
 /**
  * 添加用户 — 两种模式：
  *   - 添加已有用户：按已知 user_id 加入 team
- *   - 新建用户并加入团队：调 meta/user/create 创建用户账号，再自动加入 team
+ *   - 新建用户并加入团队：调受限的 team-member/create-user 一次完成
  */
 export function AddMemberDialog({
   team,
@@ -180,14 +180,12 @@ export function AddMemberDialog({
 
   // 新建用户表单
   const [newUsername, setNewUsername] = useState('');
-  // 自定义 user_key 开关（仅新建用户模式生效）：默认关 → 内核自动生成；开启 → 走 user/create-with-key
+  // 自定义 user_key 开关（仅新建用户模式生效）：默认关 → 服务端自动生成。
   const [customKeyEnabled, setCustomKeyEnabled] = useState(false);
   const [customKey, setCustomKey] = useState('');
 
-  const canGrantAdmin = isTeamAdmin(team, currentUser) || _globalAdmin;
-  // user/create 须 system_admin 权限（见 docs/api/metadata-api.md §1.4），
-  // 非 全局 admin 调了必 403 —— 这里直接隐藏"新建用户"选项，避免用户操作后才报错。
-  const canCreateUser = _globalAdmin;
+  // 受限创建接口允许当前 team owner/admin 创建普通成员，并保留全局 admin 的现有能力。
+  const canCreateUser = _globalAdmin || isTeamAdmin(team, currentUser);
 
 
 
@@ -234,26 +232,18 @@ export function AddMemberDialog({
     setSubmitting(true);
     setError(null);
     try {
-      // Step 1: 创建用户
-      //   - 默认走 meta/user/create（内核自动生成 default_user_key）
-      //   - 开启「自定义 user_key」→ 走 meta/user/create-with-key，把 key 交给内核作为默认 key
-      const created = customKeyEnabled
-        ? await usersApi.createWithKey({ username, user_key: trimmedKey })
-        : await usersApi.create({
-            username,
-            auth_provider: 'api_key',
-            external_id: username,
-          });
-      const keyValue = created.default_user_key ?? '';
-      // Step 3: 自动加入当前 team
-      await membersApi.add(team.team_id, { user_id: created.user_id, role });
+      // 服务端在一次请求中创建普通用户并以 member 身份加入当前 team。
+      const created = await membersApi.createUser(team.team_id, {
+        username,
+        ...(customKeyEnabled ? { user_key: trimmedKey } : {}),
+      });
       invalidateBackendCache();
-      // Step 4: 关闭添加弹窗，通过回调让父组件展示密钥弹窗
+      // 初始密钥只交给创建者现有的单次展示弹窗。
       onClose();
       onCreatedUser?.({
         username,
         userId: created.user_id,
-        keyValue,
+        keyValue: created.default_user_key,
       });
     } catch (err) {
       tea.notify.error(err);
@@ -283,7 +273,7 @@ export function AddMemberDialog({
       disableEscape={submitting}
     >
       <Modal.Body>
-        {!canGrantAdmin && <Alert type="info">{t('addMember.adminOnlyHint')}</Alert>}
+        {!canCreateUser && <Alert type="info">{t('addMember.adminOnlyHint')}</Alert>}
         <Form>
       <Form.Item label={t('addMember.mode')}>
         {canCreateUser ? (
@@ -348,11 +338,7 @@ export function AddMemberDialog({
             </div>
           </Form.Item>
 
-          {/*
-            自定义 user_key 开关：
-            - 关（默认）：走 user/create，内核自动生成 default_user_key（现有行为）
-            - 开：走 user/create-with-key，把用户指定的 key 作为默认 key
-          */}
+          {/* 自定义与自动生成的 key 都通过同一个受限创建接口提交。 */}
           <Form.Item label={t('addMember.customKey.label')}>
             <div>
               <Switch
@@ -396,7 +382,9 @@ export function AddMemberDialog({
             { value: 'member', text: t('addMember.role.default') },
           ]}
         />
-        <div className="_memory-field-hint">{t('addMember.role.hint')}</div>
+        <div className="_memory-field-hint">
+          {t(mode === 'new' ? 'addMember.role.newHint' : 'addMember.role.hint')}
+        </div>
       </Form.Item>
           {error && <Form.Item><Alert type="error">{error}</Alert></Form.Item>}
         </Form>

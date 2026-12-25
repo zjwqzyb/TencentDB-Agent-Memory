@@ -352,6 +352,26 @@ export interface CreateUserInput {
   password?: string | null;
 }
 
+/** Restricted team-admin flow: create a normal user and join one team atomically. */
+export interface CreateUserWithTeamMembershipInput extends CreateUserInput {
+  team_id: string;
+}
+
+export interface CreateUserWithTeamMembershipResult {
+  user: UserEntity;
+  default_user_key: UserKeyEntity;
+  member: TeamMemberEntity;
+}
+
+export interface CreateTeamMemberUserApiResult {
+  user_id: string;
+  user_type: UserType;
+  username: string;
+  created_at: string;
+  default_user_key: string;
+  team_member: TeamMemberEntity;
+}
+
 export interface CreateUserKeyInput {
   user_id: string;
   key_value?: string;
